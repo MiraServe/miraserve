@@ -55,17 +55,19 @@ Downloads and checksums: <https://miraserve.org/download/> (same files on the Gi
 | Debian 11+/Ubuntu 20.04+ on x86_64 (recommended for servers) | `miraserve_<version>_amd64.deb` |
 | Other Linux x86_64 with glibc 2.30 or newer | `miraserve-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | macOS on Apple Silicon | `miraserve-v<version>-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 (development use only: no kernel sandbox) | `miraserve-v<version>-x86_64-pc-windows-msvc.zip` |
+| Windows x86_64 (development use) | `miraserve-v<version>-x86_64-pc-windows-msvc.zip` |
 | Container | `miraserve/miraserve:<version>` on Docker Hub (x86_64 and arm64) |
 
 Always verify the download against `SHA256SUMS` from the same folder before installing:
 
 ```sh
 V=0.1.8
-curl -fLO https://miraserve.org/dl/v$V/miraserve_${V}_amd64.deb
-curl -fLO https://miraserve.org/dl/v$V/SHA256SUMS
-sha256sum --ignore-missing -c SHA256SUMS      # must print: miraserve_0.1.8_amd64.deb: OK
-sudo dpkg -i miraserve_${V}_amd64.deb
+set -e
+pkg="miraserve_${V}_amd64.deb"
+curl -fLO "https://miraserve.org/dl/v$V/$pkg"
+curl -fLO "https://miraserve.org/dl/v$V/SHA256SUMS"
+awk -v f="$pkg" '$2 == f || $2 == "*" f' SHA256SUMS | sha256sum --check --strict -
+sudo dpkg -i "./$pkg"
 ```
 
 What the package sets up:
@@ -85,7 +87,7 @@ existed and holds files other accounts read, they lose access; check before inst
 Start it and check:
 
 ```sh
-sudo systemctl enable --now miraserve
+sudo -u miraserve miraserve check --fs --strict --acme-dir /var/lib/miraserve/acme /etc/miraserve/conf/miraserve.kdl && sudo systemctl enable --now miraserve
 systemctl is-active miraserve                 # active
 curl -sk -o /dev/null -w '%{http_code}\n' https://localhost/     # 200
 curl -s  -o /dev/null -w '%{http_code}\n' http://localhost/      # 308 (redirect to HTTPS)
@@ -319,6 +321,7 @@ Stage and validate the configuration before replacing the active file: write the
 active one, check it, then move it into place, keeping the owner and mode:
 
 ```sh
+set -e
 sudo install -o root -g miraserve -m 0640 new.kdl /etc/miraserve/conf/miraserve.kdl.new
 sudo -u miraserve miraserve check --fs --strict --acme-dir /var/lib/miraserve/acme /etc/miraserve/conf/miraserve.kdl.new
 sudo mv /etc/miraserve/conf/miraserve.kdl.new /etc/miraserve/conf/miraserve.kdl
@@ -345,8 +348,8 @@ reload failed: restart required: path(s) outside the startup Landlock policy: /v
 
 Then either restart (`sudo systemctl restart miraserve`, a short interruption), or, better, list the
 parent folders once in the `sandbox` block (`read-tree "/var/www"`, `socket-tree "/run/php"`), restart
-once, and from then on new sites under those folders need only a reload. Only list trees whose whole
-content the web server may read.
+once. After adding a site, reload and check the reported outcome, quarantined sites and restart
+requirement. Only list trees whose whole content the web server may read.
 
 **After every restart, check that the server really came up.** `systemctl restart` returns 0 even when
 the server then refuses to start, and the unit keeps retrying every few seconds:
@@ -391,13 +394,12 @@ sudo systemctl daemon-reload
 sudo systemctl restart miraserve; sleep 2; systemctl is-active miraserve
 ```
 
-or generate a complete unit, which differs from the packaged one in that same line, and save it as
+or generate a complete unit and save it as
 `/etc/systemd/system/miraserve.service` (it overrides the packaged unit), then run the same
 `daemon-reload` and restart:
 
 ```sh
-miraserve service generate --target systemd \
-    --config /etc/miraserve/conf/miraserve.kdl --home-docroots | sudo tee /etc/systemd/system/miraserve.service
+sudo miraserve service generate --target systemd --config /etc/miraserve/conf/miraserve.kdl --home-docroots --output /etc/systemd/system/miraserve.service
 ```
 
 The `miraserve` account also needs permission to enter the home directory and read the files.
@@ -424,7 +426,7 @@ access controls with the source configuration:
 
 ```text
 SECURITY ERROR: refused to emit open routes from nginx config (1 untranslatable security control(s)):
-  ! line 7 (lua_code_cache): Server-level Nginx directive 'lua_code_cache' is not translated and is not known to be inert; site withheld because it may change what is served or who may reach it
+  ! line 7 (lua_code_cache): Server-level Nginx directive 'lua_code_cache': Port this directive's access policy before deployment.
 ```
 
 That is the intended result. Tell the user which line it is, work out what that rule did, and write the

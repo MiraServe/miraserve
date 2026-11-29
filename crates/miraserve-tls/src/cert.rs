@@ -233,11 +233,7 @@ pub fn inspect_cert_pem(pem_bytes: &[u8]) -> Result<CertInfo, TlsError> {
     })
 }
 
-/// Converts a self-signed `rcgen` key pair bundle directly into a [`CertifiedKey`].
-///
-/// Does not invoke `CertifiedKey::keys_match()` (which parses via `webpki` and rejects
-/// RFC 8737 critical `id-pe-acmeIdentifier` extensions); key/cert correspondence is
-/// guaranteed by construction from the freshly generated `rcgen::CertifiedKey`.
+/// Builds the certificate and signing key from the supplied rcgen bundle.
 pub(crate) fn certified_key_from_rcgen(
     rcgen_bundle: &RcgenCertifiedKey<KeyPair>,
     provider: &CryptoProvider,

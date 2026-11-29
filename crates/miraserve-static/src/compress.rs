@@ -216,7 +216,7 @@ pub fn is_compressible_mime(mime: &str) -> bool {
         )
 }
 
-/// Compresses `input` in memory using pure-Rust Zstandard (RFC 8878 fast level).
+/// Compresses `input` in memory using pure-Rust Zstandard (`CompressionLevel::Fastest`).
 ///
 /// # Errors
 /// Currently infallible in memory, returning `io::Result` for parity with other encoders.
@@ -227,7 +227,7 @@ pub fn compress_zstd(input: &[u8]) -> std::io::Result<Vec<u8>> {
     ))
 }
 
-/// Compresses `input` in memory using pure-Rust Brotli (quality 4 — fast edge latency).
+/// Compresses `input` in memory using pure-Rust Brotli (quality 4).
 ///
 /// # Errors
 /// Returns an [`std::io::Error`] if the encoder fails to flush.

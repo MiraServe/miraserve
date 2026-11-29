@@ -151,7 +151,7 @@ struct PendingApacheRoute {
     handler: MigratedHandler,
     owner_scope_ids: Vec<usize>,
     /// Enclosing non-regex `<Directory>` paths that MUST cover `DocumentRoot` for a FastCGI
-    /// `SetHandler` route to apply site-wide without widening execution.
+    /// `SetHandler` route to apply site-wide.
     enclosing_dir_paths: Vec<(String, usize)>,
 }
 
@@ -624,7 +624,7 @@ fn is_https_redirect_rewrite_rule(args: &[String], line: &str) -> bool {
 
 /// Returns `true` when `dir_path` covers the entire `site_root` (i.e. `dir_path` is `/`, equals
 /// `site_root`, or is an ancestor directory of `site_root`), so a `<Directory>`-scoped handler
-/// does NOT narrow execution to a subdirectory of `DocumentRoot`.
+/// covers the site's `DocumentRoot`.
 fn dir_covers_docroot(dir_path: &str, site_root: &str) -> bool {
     let dir_norm = dir_path.trim().trim_end_matches('/');
     let root_norm = site_root.trim().trim_end_matches('/');
@@ -657,7 +657,7 @@ fn check_apache_security_header(args: &[String]) -> Option<(String, HeaderClassi
         "edit" | "edit*" => Some((
             hdr_name.clone(),
             HeaderClassification::SecurityDowngrade(
-                "Apache `Header edit` / `edit*` response header rewrite (e.g. Set-Cookie flags) cannot be auto-translated",
+                "Apache `Header edit` / `edit*`: Configure the source header policy explicitly before deployment.",
             ),
         )),
         "unset" => {
@@ -670,7 +670,7 @@ fn check_apache_security_header(args: &[String]) -> Option<(String, HeaderClassi
                 Some((
                     hdr_name.clone(),
                     HeaderClassification::SecurityDowngrade(
-                        "Apache `Header unset` cannot be auto-translated by MiraServe `security-headers \"strict\"`",
+                        "Apache `Header unset`: Configure the source header policy explicitly before deployment.",
                     ),
                 ))
             }
@@ -687,7 +687,7 @@ fn check_apache_security_header(args: &[String]) -> Option<(String, HeaderClassi
         _ => Some((
             hdr_name.clone(),
             HeaderClassification::SecurityDowngrade(
-                "Apache `Header` action cannot be auto-translated",
+                "Apache `Header`: Configure the source header policy explicitly before deployment.",
             ),
         )),
     }
@@ -806,8 +806,7 @@ fn is_stock_generic_directory_index(args: &[String]) -> bool {
 }
 
 /// Resolves an Apache `<Files ...>` or `<FilesMatch ...>` pattern into concrete MiraServe route
-/// patterns, failing closed if the pattern cannot be represented
-/// faithfully without widening or narrowing execution.
+/// patterns, returning an error if the pattern is not a direct extension glob.
 fn resolve_apache_files_pattern(
     pattern: &str,
     is_regex: bool,
@@ -825,10 +824,10 @@ fn resolve_apache_files_pattern(
         match classify_php_regex_pattern(clean) {
             PhpLocationPattern::Extensions(exts) if !exts.is_empty() => Ok(exts),
             PhpLocationPattern::ExactPaths(_) => Err(
-                "Apache `<FilesMatch>` matches basenames across directories and cannot be faithfully translated to exact URL routes",
+                "Apache `<FilesMatch>` basename matcher: Configure the FastCGI route for this source scope before deployment.",
             ),
             PhpLocationPattern::Extensions(_) | PhpLocationPattern::Untranslatable => Err(
-                "Apache `<FilesMatch>` pattern cannot be faithfully translated to MiraServe extension matchers without widening or narrowing execution",
+                "Apache `<FilesMatch>`: Configure the FastCGI route for this source scope before deployment.",
             ),
         }
     } else if let Some(ext) = clean.strip_prefix("*.")
@@ -839,7 +838,7 @@ fn resolve_apache_files_pattern(
         Ok(vec![format!("*.{}", ext.to_ascii_lowercase())])
     } else {
         Err(
-            "Apache `<Files>` pattern cannot be faithfully translated to a MiraServe extension route without widening execution",
+            "Apache `<Files>`: Configure the FastCGI route for this source scope before deployment.",
         )
     }
 }
@@ -849,8 +848,7 @@ fn resolve_apache_files_pattern(
 ///
 /// Refuses any `<DirectoryMatch>`, any enclosing non-root `<Location>`/`<LocationMatch>` around
 /// `<FilesMatch>`, and returns all enclosing literal `<Directory>` paths so callers verify they
-/// cover the vhost's `DocumentRoot` (preventing `<Directory /var/www/d/app><FilesMatch \.php$>`
-/// from widening to site-wide `*.php`!).
+/// cover the vhost's `DocumentRoot`.
 fn resolve_apache_sethandler_patterns(
     scopes: &[ApacheScope],
 ) -> Result<(Vec<String>, Vec<String>), &'static str> {
@@ -874,7 +872,7 @@ fn resolve_apache_sethandler_patterns(
                         PhpLocationPattern::ExactPaths(paths) if !paths.is_empty() => paths,
                         _ => {
                             return Err(
-                                "Apache `<LocationMatch>` PHP pattern cannot be faithfully translated without widening or narrowing execution",
+                                "Apache `<LocationMatch>` PHP pattern: Configure the FastCGI route for this source scope before deployment.",
                             );
                         }
                     };
@@ -889,7 +887,7 @@ fn resolve_apache_sethandler_patterns(
                     break;
                 }
                 return Err(
-                    "Apache `<Location>` `SetHandler proxy:fcgi` on a prefix cannot be faithfully translated without changing handler scope",
+                    "Apache `<Location>` `SetHandler proxy:fcgi`: Configure the FastCGI route for this source scope before deployment.",
                 );
             }
             ApacheScope::Directory {
@@ -897,7 +895,7 @@ fn resolve_apache_sethandler_patterns(
             } => {
                 if !*is_literal {
                     return Err(
-                        "Apache `<DirectoryMatch>` or wildcard `<Directory>` scoping `SetHandler proxy:fcgi` cannot be translated without widening PHP execution",
+                        "Apache `<DirectoryMatch>` or wildcard `<Directory>` scoping `SetHandler proxy:fcgi`: Configure the FastCGI route for this source scope before deployment.",
                     );
                 }
                 enclosing_dirs.push(path.clone());
@@ -908,7 +906,7 @@ fn resolve_apache_sethandler_patterns(
 
     let Some(patterns) = inner_patterns else {
         return Err(
-            "Apache `SetHandler proxy:fcgi` outside `<FilesMatch>`/`<Location>` applies to every resource and cannot be safely narrowed to `*.php`",
+            "Apache `SetHandler proxy:fcgi` outside `<FilesMatch>`/`<Location>`: Configure the FastCGI route for this source scope before deployment.",
         );
     };
 
@@ -921,7 +919,7 @@ fn resolve_apache_sethandler_patterns(
                 } => {
                     if !*is_literal {
                         return Err(
-                            "Apache `<DirectoryMatch>` or wildcard `<Directory>` enclosing `<FilesMatch>`/`SetHandler` narrows PHP execution and cannot be translated to site-wide `*.php`",
+                            "Apache `<DirectoryMatch>` or wildcard `<Directory>` enclosing `<FilesMatch>`/`SetHandler`: Configure the FastCGI route for this source scope before deployment.",
                         );
                     }
                     enclosing_dirs.push(path.clone());
@@ -929,13 +927,13 @@ fn resolve_apache_sethandler_patterns(
                 ApacheScope::Location { path, is_regex, .. } => {
                     if *is_regex || path.trim() != "/" {
                         return Err(
-                            "Apache `<Location>`/`<LocationMatch>` enclosing `<FilesMatch>`/`SetHandler` narrows PHP execution to a URL subset and cannot be translated to site-wide `*.php`",
+                            "Apache `<Location>`/`<LocationMatch>` enclosing `<FilesMatch>`/`SetHandler`: Configure the FastCGI route for this source scope before deployment.",
                         );
                     }
                 }
                 ApacheScope::Files { .. } => {
                     return Err(
-                        "Nested Apache `<Files>`/`<FilesMatch>` scoping `SetHandler` cannot be translated faithfully without widening execution",
+                        "Nested Apache `<Files>`/`<FilesMatch>` scoping `SetHandler`: Configure the FastCGI route for this source scope before deployment.",
                     );
                 }
                 ApacheScope::Limit { .. } | ApacheScope::Other { .. } => {}
@@ -1026,7 +1024,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "VirtualHost",
                             format!(
-                                "Apache `<VirtualHost {addr_tok}>` contains unexpanded variable(s) and cannot be resolved safely; site withheld"
+                                "Apache `<VirtualHost {addr_tok}>` contains unexpanded variable(s): substitute concrete listener addresses before deployment."
                             ),
                         );
                     } else if let Some((bind, port)) =
@@ -1040,7 +1038,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "VirtualHost",
                             format!(
-                                "Apache `<VirtualHost {addr_tok}>` uses a hostname or unsupported bind address that cannot be resolved safely; site withheld to prevent unintended public exposure"
+                                "Apache `<VirtualHost {addr_tok}>`: Configure an explicit listener address and a port from 1 through 65535 before deployment."
                             ),
                         );
                     }
@@ -1057,7 +1055,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(acl_line),
                         acl_dir,
                         format!(
-                            "Apache 2.2 access rule `{acl_text}` (<VirtualHost>) cannot be auto-translated; site routes withheld"
+                            "Apache `{acl_text}` (<VirtualHost>): Port this directive's access policy before deployment."
                         ),
                     );
                 }
@@ -1118,7 +1116,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                     Some(dir_line),
                                     "SetHandler",
                                     format!(
-                                        "Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` is narrower than DocumentRoot ({}); refusing to widen PHP execution to site-wide '{}'",
+                                        "Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` (DocumentRoot {}, route '{}'): Configure the FastCGI route for this source scope before deployment.",
                                         current_site.root.as_deref().unwrap_or("<unset>"),
                                         pr.pattern
                                     ),
@@ -1158,7 +1156,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                             Some(*dir_line),
                                             "SetHandler",
                                             format!(
-                                                "Global Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` is narrower than DocumentRoot ({}); refusing to widen PHP execution site-wide",
+                                                "Global Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` (DocumentRoot {}): Configure the FastCGI route for this source scope before deployment.",
                                                 current_site.root.as_deref().unwrap_or("<unset>")
                                             ),
                                         );
@@ -1242,7 +1240,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "Location",
                             format!(
-                                "Skipped stock Apache internal `<Location {}>` (`SetHandler server-status`/`server-info`); MiraServe does not expose this endpoint",
+                                "Skipped stock Apache internal `<Location {}>` (`SetHandler server-status`/`server-info`).",
                                 loc.path
                             ),
                         );
@@ -1253,7 +1251,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(acl_line),
                                 acl_dir,
                                 format!(
-                                    "Global Apache `<Location {}>` access rule `{acl_text}` cannot be auto-translated; sites withheld",
+                                    "Global Apache `<Location {}>` `{acl_text}`: Port this directive's access policy before deployment.",
                                     loc.path
                                 ),
                             );
@@ -1265,7 +1263,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(rule_line),
                                 rule_dir,
                                 format!(
-                                    "Global Apache `<Location {}>` access control `{rule_text}` cannot be auto-translated; sites withheld",
+                                    "Global Apache `<Location {}>` `{rule_text}`: Port this directive's access policy before deployment.",
                                     loc.path
                                 ),
                             );
@@ -1314,7 +1312,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 tag.clone(),
                                 format!(
-                                    "Global Apache conditional container <{tag}> cannot be evaluated; its content would become unconditional, so sites are withheld"
+                                    "Global Apache conditional container <{tag}>: Confirm which source directives apply and configure this scope before deployment."
                                 ),
                             );
                         }
@@ -1329,7 +1327,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             doc.push_security_downgrade(
                                 Some(line_no),
                                 tag.clone(),
-                                "Global Apache negated <IfModule !...> cannot be evaluated; its content would become unconditional, so sites are withheld",
+                                "Global Apache negated <IfModule !...>: Confirm which source directives apply and configure this scope before deployment.",
                             );
                         }
                         "limit" | "limitexcept" => {
@@ -1338,7 +1336,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 tag.clone(),
                                 format!(
-                                    "Global Apache <{tag}> HTTP method restriction cannot be auto-translated; sites withheld"
+                                    "Global Apache <{tag}>: Port this directive's access policy before deployment."
                                 ),
                             );
                         }
@@ -1364,7 +1362,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 "Listen",
                                 format!(
-                                    "Global Apache `Listen {addr_tok}` contains unexpanded variable(s) and cannot be resolved safely; sites withheld"
+                                    "Global Apache `Listen {addr_tok}` contains unexpanded variable(s): substitute concrete listener addresses before deployment."
                                 ),
                             );
                         } else if let Some((bind, port)) =
@@ -1380,7 +1378,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 "Listen",
                                 format!(
-                                    "Global Apache `Listen {addr_tok}` uses a hostname or unsupported bind address that cannot be resolved safely; sites withheld"
+                                    "Global Apache `Listen {addr_tok}`: Configure an explicit listener address and a port from 1 through 65535 before deployment."
                                 ),
                             );
                         }
@@ -1392,9 +1390,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         doc.push_note(
                             Some(line_no),
                             directive,
-                            format!(
-                                "Apache include `{target}` matched known stock non-ACL path (assumed safe, not read)"
-                            ),
+                            format!("Recognized stock Apache include path '{target}'."),
                         );
                     } else if is_ports_conf_include_target(target) {
                         // Track unread `ports.conf` so wildcard `<VirtualHost *:port>`
@@ -1404,16 +1400,16 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             directive,
                             format!(
-                                "Apache include `{target}` was not read from disk; wildcard `<VirtualHost *:port>` entries without inline `Listen` will fail closed"
+                                "Apache include `{target}` was not read from disk: supply explicit `Listen` directives or import from disk."
                             ),
                         );
                     } else {
                         global_block_reasons.push((line_no, directive.clone()));
                         doc.push_security_downgrade(
                             Some(line_no),
-                            directive,
+                            directive.clone(),
                             format!(
-                                "Unexpanded global Apache `Include {target}` may contain access/auth controls; import from disk so included files can be inspected, or pass --allow-insecure"
+                                "Unexpanded global Apache `{directive} {target}`: Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1520,7 +1516,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             doc.push_security_downgrade(
                                 Some(line_no),
                                 "SetHandler",
-                                "Global Apache `SetHandler proxy:fcgi` inside `<Location>` or `<DirectoryMatch>` narrows PHP execution and cannot be translated to site-wide `*.php`; sites withheld",
+                                "Global Apache `SetHandler proxy:fcgi` inside `<Location>` or `<DirectoryMatch>`: Configure the FastCGI route for this source scope before deployment.",
                             );
                         } else if let Some((pat, is_regex)) = &global_files_scope {
                             let enclosing_dir = match &global_dir_scope {
@@ -1552,7 +1548,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                     doc.push_security_downgrade(
                                         Some(line_no),
                                         "SetHandler",
-                                        format!("{reason}; sites withheld"),
+                                        reason,
                                     );
                                 }
                             }
@@ -1561,7 +1557,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             doc.push_security_downgrade(
                                 Some(line_no),
                                 "SetHandler",
-                                "Global Apache `SetHandler proxy:fcgi` outside `<FilesMatch>` cannot be safely narrowed to `*.php`; sites withheld",
+                                "Global Apache `SetHandler proxy:fcgi` outside `<FilesMatch>`: configure explicit FastCGI routes before deployment.",
                             );
                         }
                     } else {
@@ -1753,7 +1749,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 directive,
                                 format!(
-                                    "Global Apache access control `{line}` outside `<VirtualHost>` cannot be auto-translated; sites withheld"
+                                    "Global Apache `{line}` outside `<VirtualHost>`: Port this directive's access policy before deployment."
                                 ),
                             );
                         }
@@ -1841,7 +1837,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(acl_line),
                             acl_dir,
                             format!(
-                                "Apache 2.2 access rule `{acl_text}` ({scope_desc}) cannot be auto-translated; affected routes withheld"
+                                "Apache `{acl_text}` ({scope_desc}): Port this directive's access policy before deployment."
                             ),
                         );
                         apply_scope_block_to_site(
@@ -1925,7 +1921,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             tag.clone(),
                             format!(
-                                "Apache <{tag}> HTTP method access restriction cannot be auto-translated; affected routes withheld"
+                                "Apache <{tag}>: Port this directive's access policy before deployment."
                             ),
                         );
                         mark_enclosing_scope_blocked(
@@ -1951,7 +1947,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             safe_tag.clone(),
                             format!(
-                                "Apache conditional or unknown container <{safe_tag}> ({}) cannot be evaluated; its content would become unconditional, so affected routes are withheld",
+                                "Apache conditional or unknown container <{safe_tag}> ({}): Confirm which source directives apply and configure this scope before deployment.",
                                 describe_scope(&scopes)
                             ),
                         );
@@ -2021,7 +2017,7 @@ pub(crate) fn parse_apache_raw_with_path(
                 Some(line_no),
                 directive.clone(),
                 format!(
-                    "Apache `{directive}` inside <IfModule> ({}) is active only when that module is loaded in the source server, which cannot be determined; affected routes withheld. Move the directive out of <IfModule> if it is live",
+                    "Apache `{directive}` inside <IfModule> ({}): Confirm which source directives apply and configure this scope before deployment.",
                     describe_scope(&scopes)
                 ),
             );
@@ -2053,7 +2049,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         "Require",
                         format!(
-                            "Apache `Require {args_joined}` ({scope_desc}) cannot be auto-translated; affected routes withheld to prevent open exposure"
+                            "Apache `Require {args_joined}` ({scope_desc}): Port this directive's access policy before deployment."
                         ),
                     );
                     mark_enclosing_scope_blocked(
@@ -2073,7 +2069,7 @@ pub(crate) fn parse_apache_raw_with_path(
                     Some(line_no),
                     directive.clone(),
                     format!(
-                        "Apache security directive `{directive}` ({scope_desc}) cannot be auto-translated; affected routes withheld"
+                        "Apache `{directive}` ({scope_desc}): Port this directive's access policy before deployment."
                     ),
                 );
                 mark_enclosing_scope_blocked(
@@ -2117,7 +2113,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Apache ModSecurity `{directive} {val}` ({scope_desc}) cannot be auto-translated; affected routes withheld"
+                            "Apache `{directive} {val}` ({scope_desc}): Port this directive's access policy before deployment."
                         ),
                     );
                     mark_enclosing_scope_blocked(
@@ -2140,7 +2136,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         "SSLVerifyClient",
                         format!(
-                            "Apache `SSLVerifyClient {val}` enforces client certificate auth; configure MiraServe `client-ca` manually before exposing this site"
+                            "Apache `SSLVerifyClient {val}`: Configure MiraServe `client-ca` before deployment."
                         ),
                     );
                 }
@@ -2154,7 +2150,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         "AllowOverride",
                         format!(
-                            "Apache `AllowOverride {args_joined}` ({scope_desc}) allows `.htaccess` access/auth rules which MiraServe does not load; audit `.htaccess` files manually"
+                            "Port the .htaccess access rules for AllowOverride {args_joined} ({scope_desc}) before deployment."
                         ),
                     );
                     mark_enclosing_scope_blocked(
@@ -2177,9 +2173,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         doc.push_security_downgrade(
                             Some(line_no),
                             "Header",
-                            format!(
-                                "Apache `Header` setting `{hdr_name}` ({scope_desc}) cannot be auto-translated ({reason}); affected routes withheld"
-                            ),
+                            format!("Apache `Header` `{hdr_name}` ({scope_desc}): {reason}"),
                         );
                         mark_enclosing_scope_blocked(
                             &mut scopes,
@@ -2415,10 +2409,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                     doc.push_security_downgrade(
                                         Some(line_no),
                                         "SetHandler",
-                                        format!(
-                                            "{reason} ({}); affected routes withheld",
-                                            describe_scope(&scopes)
-                                        ),
+                                        format!("Scope {}: {reason}", describe_scope(&scopes)),
                                     );
                                     mark_enclosing_scope_blocked(
                                         &mut scopes,
@@ -2451,7 +2442,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "SetHandler",
                             format!(
-                                "Apache `SetHandler {safe_handler}` ({}) changes how this scope is handled and cannot be auto-translated; affected routes withheld",
+                                "Apache `SetHandler {safe_handler}` ({}): Configure the route handler for this scope before deployment.",
                                 describe_scope(&scopes)
                             ),
                         );
@@ -2523,7 +2514,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Apache blocking redirect `{line}` cannot be auto-translated; affected routes withheld"
+                            "Apache `{line}`: Port this directive's access policy before deployment."
                         ),
                     );
                     mark_enclosing_scope_blocked(
@@ -2559,7 +2550,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(cond_line),
                         "RewriteCond/RewriteRule",
                         format!(
-                            "Apache access-conditional `RewriteCond {cond_str}` + `{line}` cannot be auto-translated; affected routes withheld"
+                            "Apache `RewriteCond {cond_str}` + `{line}`: Port this directive's access policy before deployment."
                         ),
                     );
                     mark_enclosing_scope_blocked(
@@ -2573,7 +2564,9 @@ pub(crate) fn parse_apache_raw_with_path(
                     doc.push_security_downgrade(
                         Some(line_no),
                         "RewriteRule",
-                        format!("Apache blocking RewriteRule '{line}' cannot be auto-translated"),
+                        format!(
+                            "Apache `RewriteRule` '{line}': Port this directive's access policy before deployment."
+                        ),
                     );
                     mark_enclosing_scope_blocked(
                         &mut scopes,
@@ -2620,16 +2613,14 @@ pub(crate) fn parse_apache_raw_with_path(
                     doc.push_note(
                         Some(line_no),
                         directive.clone(),
-                        format!(
-                            "Apache include `{target}` matched known stock non-ACL path (assumed safe, not read)"
-                        ),
+                        format!("Recognized stock Apache include path '{target}'."),
                     );
                 } else {
                     doc.push_security_downgrade(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Unexpanded Apache `{line}` inside {} may enforce auth/ACLs; affected routes withheld",
+                            "Unexpanded Apache `{line}` ({}): Port this directive's access policy before deployment.",
                             describe_scope(&scopes)
                         ),
                     );
@@ -2654,7 +2645,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Apache `ProxyPreserveHost` inside {} cannot be scoped to that section; affected routes withheld",
+                            "Apache `ProxyPreserveHost` inside {}: Configure the header policy for this scope before deployment.",
                             describe_scope(&scopes)
                         ),
                     );
@@ -2704,7 +2695,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Apache `{directive} {safe_path}` maps a URL prefix outside the document root and was not migrated; the prefix now answers 404 so nothing under it is exposed. Re-create it as an explicit MiraServe route if it is still needed"
+                            "Generated a 404 route for '{safe_path}' (Apache `{directive}`). Configure an explicit MiraServe route if needed."
                         ),
                     );
                 } else {
@@ -2712,7 +2703,7 @@ pub(crate) fn parse_apache_raw_with_path(
                         Some(line_no),
                         directive.clone(),
                         format!(
-                            "Apache `{directive}` ({}) remaps what this scope serves and cannot be auto-translated; affected routes withheld",
+                            "Apache `{directive}` ({}): Port this directive's access policy before deployment.",
                             describe_scope(&scopes)
                         ),
                     );
@@ -2727,16 +2718,13 @@ pub(crate) fn parse_apache_raw_with_path(
             }
             other if is_apache_inert_directive(other, args) => {}
             other => {
-                // Fail closed. A directive that is neither translated nor known to be
-                // inert (`WSGIScriptAlias`, `ScriptAlias`, `Alias`, `RemoveHandler`, `ForceType`,
-                // `Action`, a typo, a third-party module) may decide what this scope serves or
-                // to whom, so the enclosing scope (or the site) is withheld.
+                // Withhold the enclosing scope or site for unrecognized directives.
                 let safe_dir = sanitize_untrusted_directive_token(other);
                 doc.push_security_downgrade(
                     Some(line_no),
                     safe_dir.clone(),
                     format!(
-                        "Apache directive '{safe_dir}' ({}) is not translated and is not known to be inert; affected routes withheld because it may change what is served or who may reach it",
+                        "Apache directive '{safe_dir}' ({}): Port this directive's access policy before deployment.",
                         describe_scope(&scopes)
                     ),
                 );
@@ -2779,7 +2767,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(dir_line),
                                 "SetHandler",
                                 format!(
-                                    "Global Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` is narrower than DocumentRoot ({}); refusing to widen PHP execution site-wide",
+                                    "Global Apache `<Directory {dir_path}>` scoping `SetHandler proxy:fcgi` (DocumentRoot {}): Configure the FastCGI route for this source scope before deployment.",
                                     default_site.root.as_deref().unwrap_or("<unset>")
                                 ),
                             );
@@ -2839,7 +2827,7 @@ pub(crate) fn parse_apache_raw_with_path(
             Some(*line_no),
             directive.clone(),
             format!(
-                "Global Apache `{directive}` for `{pattern}` maps a URL prefix outside the document root and was not migrated; the prefix answers 404 on every site so nothing under it is exposed"
+                "Global Apache `{directive}` for '{pattern}': configure the intended route on each affected site before deployment."
             ),
         );
     }
@@ -2888,7 +2876,7 @@ pub(crate) fn parse_apache_raw_with_path(
                 Some(*line_no),
                 directive.clone(),
                 format!(
-                    "Global Apache `<Directory {dir_path}>` security rule did not match any known site DocumentRoot; failing closed across sites"
+                    "Global Apache `<Directory {dir_path}>` ({directive}): Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -3035,7 +3023,7 @@ fn record_global_dir_or_site_block(
                 line_no,
                 directive.to_owned(),
                 format!(
-                    "Global Apache `<Directory {dir_path}>` security rule `{rule_text}` applies to overlapping site DocumentRoot and cannot be auto-translated"
+                    "Global Apache `<Directory {dir_path}>` `{rule_text}`: Port this directive's access policy before deployment."
                 ),
             ));
         }
@@ -3048,7 +3036,7 @@ fn record_global_dir_or_site_block(
                 line_no,
                 directive.to_owned(),
                 format!(
-                    "Global Apache `<Directory {pattern}>` security rule `{rule_text}` applies to overlapping site DocumentRoot and cannot be auto-translated"
+                    "Global Apache `<Directory {pattern}>` `{rule_text}`: Port this directive's access policy before deployment."
                 ),
             ));
         }
@@ -3058,7 +3046,7 @@ fn record_global_dir_or_site_block(
                 Some(line_no),
                 directive,
                 format!(
-                    "Global Apache regex/wildcard/unparseable directory rule `<Directory {raw_pat}> {rule_text}` cannot be scoped safely; sites withheld"
+                    "Global Apache `<Directory {raw_pat}> {rule_text}`: Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -3068,7 +3056,7 @@ fn record_global_dir_or_site_block(
                 Some(line_no),
                 directive,
                 format!(
-                    "Global Apache access control `{rule_text}` outside `<VirtualHost>` cannot be auto-translated; sites withheld"
+                    "Global Apache `{rule_text}` outside `<VirtualHost>`: Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -3135,9 +3123,7 @@ fn is_transparent_apache_container(tag: &str, raw_arg: &str) -> bool {
     }
 }
 
-/// Apache directives that only tune logging, MIME metadata, compression, caching, connection
-/// handling or TLS session behaviour. Dropping one never changes WHO may reach a path or WHAT a
-/// path serves. Anything not listed here and not explicitly translated blocks.
+/// Directives the importer skips in this scope.
 const APACHE_INERT_DIRECTIVES: &[&str] = &[
     "logformat",
     "serversignature",
@@ -3218,7 +3204,7 @@ const APACHE_INERT_DIRECTIVES: &[&str] = &[
     "tracenable",
 ];
 
-/// Returns `true` when dropping this Apache directive cannot widen access or change served content
+/// Returns `true` when this Apache directive is in the ignored inert list
 /// (see [`APACHE_INERT_DIRECTIVES`]). A `RequestHeader` rule is inert only for the forwarding
 /// headers MiraServe's reverse proxy manages itself.
 fn is_apache_inert_directive(lower: &str, args: &[String]) -> bool {

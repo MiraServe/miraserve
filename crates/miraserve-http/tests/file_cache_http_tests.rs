@@ -630,7 +630,7 @@ async fn fastcgi_site_index_fast_path_try_files_markdown_and_credentials() -> Te
     )?;
     let tls_key = cred_dir.join("server.key");
     fs::write(&tls_key, b"-----BEGIN PRIVATE KEY-----\nSECRET\n")?;
-    fs::hard_link(&tls_key, root.join("leaked.txt"))?;
+    fs::hard_link(&tls_key, root.join("linked-key.txt"))?;
 
     let kdl = format!(
         r#"
@@ -667,7 +667,7 @@ site "tf.example.test" {{
         Arc::clone(&engine),
         "fcgi.example.test",
         Method::GET,
-        "/leaked.txt",
+        "/linked-key.txt",
         &[],
     )
     .await?;
@@ -1012,9 +1012,9 @@ site "reload.example.test" {{
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p1_3_prepare_reload_credential_publication_and_unidentified_credential() -> TestResult {
+async fn prepare_reload_credential_publication_and_unidentified_credential() -> TestResult {
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.write().await;
-    let base = temp_dir("p1-3-http")?;
+    let base = temp_dir("fc-cred-http")?;
     let root = base.join("www");
     let auth_dir = base.join("auth");
     fs::create_dir_all(&root)?;
@@ -1103,7 +1103,7 @@ site "cred-epoch.example.test" {{
     assert_eq!(
         r2.status(),
         StatusCode::NOT_FOUND,
-        "P1-3(a): prepare_reload credential publication must immediately invalidate active router hits"
+        "prepare_reload credential publication must immediately invalidate active router hits"
     );
     assert_eq!(engine.telemetry().file_cache_counts().0, 0);
 
@@ -1147,7 +1147,7 @@ site "cred-epoch.example.test" {{
     assert_eq!(
         unid_engine.telemetry().file_cache_counts(),
         (0, 0, 0, 0),
-        "P1-3(b): UNIDENTIFIED_CREDENTIAL must disable cache hits and admissions"
+        "UNIDENTIFIED_CREDENTIAL must disable cache hits and admissions"
     );
     assert_eq!(unid_engine.file_cache_budget_used(), 0);
 
@@ -1174,9 +1174,9 @@ site "cred-epoch.example.test" {{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p1_4_head_with_range_and_if_range_bypass_while_preserving_whole_file_head() -> TestResult {
+async fn head_with_range_and_if_range_bypass_while_preserving_whole_file_head() -> TestResult {
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-    let root = temp_dir("p1-4-http")?;
+    let root = temp_dir("fc-head-range")?;
     let payload = b"0123456789abcdef";
     fs::write(root.join("a.txt"), payload)?;
     fs::write(root.join("live.txt"), payload)?;
@@ -1266,7 +1266,7 @@ site "php.example.test" {{
         assert_eq!(
             st_head_range,
             StatusCode::NOT_FOUND,
-            "P1-4: HEAD with Range must bypass cache on {host}"
+            "HEAD with Range must bypass cache on {host}"
         );
 
         // HEAD + If-Range and GET + If-Range MUST bypass cache and return 404!
@@ -1301,7 +1301,7 @@ site "php.example.test" {{
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p1_8_off_mode_wire_bytes_match_7dcbd97_goldens() -> TestResult {
+async fn off_mode_wire_bytes_match_7dcbd97_goldens() -> TestResult {
     const FIXED_MTIME_SECS: u64 = 1_700_000_000;
 
     fn write_fixed(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1426,7 +1426,7 @@ async fn p1_8_off_mode_wire_bytes_match_7dcbd97_goldens() -> TestResult {
         .and_then(serde_json::Value::as_array)
         .ok_or("missing cases array in 7dcbd97 golden fixture")?;
 
-    let root = temp_dir("p1-8-golden-7dcbd97")?;
+    let root = temp_dir("fc-golden-7dcbd97")?;
     let plain_path = root.join("plain.txt");
     let css_path = root.join("style.css");
     let js_path = root.join("app.js");
@@ -1615,7 +1615,7 @@ site "off.example.test" {{
         assert_eq!(
             actual_wire,
             expected_wire,
-            "P1-8 golden mismatch against 7dcbd97 for case '{name}':\nACTUAL:\n{}\nEXPECTED:\n{}",
+            "golden mismatch against 7dcbd97 for case '{name}':\nACTUAL:\n{}\nEXPECTED:\n{}",
             String::from_utf8_lossy(&actual_wire),
             String::from_utf8_lossy(&expected_wire),
         );
@@ -1632,12 +1632,11 @@ site "off.example.test" {{
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p1_1_r2_prepared_generation_credential_single_link_then_second_link_returns_404()
--> TestResult {
+async fn prepared_generation_credential_single_link_then_second_link_returns_404() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.write().await;
-    let base = temp_dir("p1-1-r2-http")?;
+    let base = temp_dir("fc-single-link-http")?;
     let root = base.join("root");
     let auth_dir = base.join("auth");
     fs::create_dir_all(&root)?;
@@ -1658,7 +1657,7 @@ server {{
     listen ":8443"
     tls {{ cert "/c.pem"; key "/k.pem" }}
 }}
-site "r2-p1-1.example.test" {{
+site "cred-link.example.test" {{
     root "{root}"
     file-cache "60s"
 }}
@@ -1684,7 +1683,7 @@ server {{
     listen ":8443"
     tls {{ cert "/c.pem"; key "/k.pem" }}
 }}
-site "r2-p1-1.example.test" {{
+site "cred-link.example.test" {{
     root "{root}"
     file-cache "60s"
     basic-auth "{users}" realm="Admin"
@@ -1707,7 +1706,7 @@ site "r2-p1-1.example.test" {{
         .handle_request(
             Request::builder()
                 .uri("/public.txt")
-                .header(HOST, "r2-p1-1.example.test")
+                .header(HOST, "cred-link.example.test")
                 .body(empty_http_body())?,
             &ctx,
         )
@@ -1727,7 +1726,7 @@ site "r2-p1-1.example.test" {{
     assert_eq!(
         engine.telemetry().file_cache_counts().2,
         0,
-        "P1-1: file matching a credential published by a live prepared generation must NOT be admitted"
+        "file matching a credential published by a live prepared generation must NOT be admitted"
     );
     assert_eq!(engine.file_cache_budget_used(), 0);
 
@@ -1739,7 +1738,7 @@ site "r2-p1-1.example.test" {{
         .handle_request(
             Request::builder()
                 .uri("/public.txt")
-                .header(HOST, "r2-p1-1.example.test")
+                .header(HOST, "cred-link.example.test")
                 .body(empty_http_body())?,
             &ctx,
         )
@@ -1747,7 +1746,7 @@ site "r2-p1-1.example.test" {{
     assert_eq!(
         r2.status(),
         StatusCode::NOT_FOUND,
-        "P1-1: once second link exists, next GET must return 404 (not a cached 200)"
+        "once second link exists, next GET must return 404 (not a cached 200)"
     );
     assert_eq!(engine.telemetry().file_cache_counts().0, 0);
 
@@ -1763,12 +1762,12 @@ site "r2-p1-1.example.test" {{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn m015_intersection_2_precompressed_default_off_and_reload_policy_change() -> TestResult {
+async fn precompressed_default_off_and_reload_policy_change() -> TestResult {
     use http::HeaderValue;
     use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-    let root = temp_dir("m015-i2-precomp")?;
+    let root = temp_dir("fc-precomp-reload")?;
     let base_bytes = b"console.log('base-identity');";
     let br_bytes = b"PRECOMP-BROTLI-SIBLING";
     let gz_bytes = b"PRECOMP-GZIP-SIBLING";
@@ -1938,7 +1937,7 @@ site "precomp.example.test" {{
     assert_eq!(
         r_s2.into_body().collect().await?.to_bytes().as_ref(),
         base_bytes,
-        "set_precompressed(OFF) must refresh namespace and never hit old .br entry"
+        "set_precompressed(OFF) must refresh namespace and not hit old .br entry"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -1954,12 +1953,11 @@ site "precomp.example.test" {{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn m015_intersection_5_status_headers_and_try_files_fallback_ownership_on_cache_hit()
--> TestResult {
+async fn status_headers_and_try_files_fallback_ownership_on_cache_hit() -> TestResult {
     use http::header::{ETAG, IF_NONE_MATCH};
 
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-    let root = temp_dir("m015-i5-headers")?;
+    let root = temp_dir("fc-status-headers")?;
     let shell_dir = root.join("shell");
     fs::create_dir_all(&shell_dir)?;
     let shell_index = shell_dir.join("index.html");
@@ -1994,7 +1992,7 @@ site "headers.example.test" {{
         }}
     }}
     route "/bad/*" {{
-        try-files "/shell/../escape"
+        try-files "/shell/../parent"
         headers {{
             set "X-Owner" "bad-origin" status="200 400"
         }}
@@ -2162,7 +2160,7 @@ site "headers.example.test" {{
     assert_eq!(
         engine.telemetry().file_cache_counts().2,
         fills_before_bad,
-        "400 Bad Request from refused candidate must never be cached"
+        "400 Bad Request from refused candidate must not be cached"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -2174,11 +2172,11 @@ site "headers.example.test" {{
 /// directions (site `"off"` + route `"br"`, and site `"all"` + route `"off"`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn m015_r1_item5_explicit_route_precompressed_override_with_warm_cache() -> TestResult {
+async fn explicit_route_precompressed_override_with_warm_cache() -> TestResult {
     use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-    let root = temp_dir("m015-r1-i5-route-precomp")?;
+    let root = temp_dir("fc-route-precomp")?;
     let assets_dir = root.join("assets");
     let plain_dir = root.join("plain");
     let no_sib_dir = root.join("no-sibling");
@@ -2327,11 +2325,11 @@ site "site-all.example.test" {{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn m015_r1_item5_try_files_direct_template_hit_after_refill() -> TestResult {
+async fn try_files_direct_template_hit_after_refill() -> TestResult {
     use http::header::{ETAG, IF_NONE_MATCH};
 
     let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-    let root = temp_dir("m015-r1-i5-direct-refill")?;
+    let root = temp_dir("fc-direct-refill")?;
     let shell_dir = root.join("shell");
     let app_dir = root.join("app");
     fs::create_dir_all(&shell_dir)?;

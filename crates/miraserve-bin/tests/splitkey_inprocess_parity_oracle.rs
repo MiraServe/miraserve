@@ -68,7 +68,7 @@ impl TempDir {
             .map_or(0, |d| u64::from(d.subsec_nanos()) & 0xffff);
         loop {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("ms-sk5-{tag}-{pid}-{salt:x}-{n}"));
+            let path = root.join(format!("ms-sk-{tag}-{pid}-{salt:x}-{n}"));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
@@ -560,8 +560,8 @@ site "sym.inproc.test" {{
 }
 
 #[test]
-fn s2_owner_dir_with_site_tls_rejected_at_load_with_exact_fields() -> TestResult {
-    let tmp = TempDir::new("s2")?;
+fn owner_dir_with_site_tls_rejected_at_load_with_exact_fields() -> TestResult {
+    let tmp = TempDir::new("owner")?;
     let base = &tmp.path;
     let owner = base.join("owner");
     let pub_dir = owner.join("public_html");
@@ -597,12 +597,11 @@ site "tenant.example.test" {{
         tcert = kdl_escape_path(&certs.join("tenant.crt")),
         tkey = kdl_escape_path(&vault.join("tenant.key")),
     );
-    let cfg = base.join("s2.kdl");
+    let cfg = base.join("split-daemon-check.kdl");
     fs::write(&cfg, &kdl)?;
     let cfg_s = cfg.display().to_string();
 
-    let expected_msg = "site 'tenant.example.test' uses 'owner-dir' and declares its own TLS \
-        certificate/key pair, which is not supported with key-isolation \"split-daemon\" in this release";
+    let expected_msg = "For owner-dir site 'tenant.example.test' in split-daemon mode, use the server certificate and key pair.";
 
     // Text check.
     let (code, stdout, stderr) = run_cli(&["check", &cfg_s])?;
@@ -673,7 +672,7 @@ site "tenant.example.test" {{
     );
 
     // Cert-only site.tls on owner-dir under split-daemon is also rejected with E109.
-    let cert_only = base.join("s2_cert_only.kdl");
+    let cert_only = base.join("cert_only.kdl");
     fs::write(
         &cert_only,
         format!(
@@ -721,7 +720,7 @@ site "tenant.example.test" {{
     );
 
     // Tenant site WITHOUT site.tls (using server pair) stays accepted.
-    let server_pair_tenant = base.join("s2_ok_server_pair.kdl");
+    let server_pair_tenant = base.join("ok_server_pair.kdl");
     fs::write(
         &server_pair_tenant,
         format!(
@@ -758,8 +757,8 @@ site "tenant.example.test" {{
 }
 
 #[test]
-fn s3_split_daemon_lexical_e109_and_sibling_cert_acceptance() -> TestResult {
-    let tmp = TempDir::new("s3")?;
+fn split_daemon_lexical_e109_and_sibling_cert_acceptance() -> TestResult {
+    let tmp = TempDir::new("lexical")?;
     let base = &tmp.path;
     let vault = base.join("vault");
     let certs = base.join("certs");
@@ -770,7 +769,7 @@ fn s3_split_daemon_lexical_e109_and_sibling_cert_acceptance() -> TestResult {
     fs::write(root_dir.join("index.html"), "ok")?;
     let server_cert = certs.join("server.crt");
     let server_key = vault.join("server.key");
-    gen_dev_cert("s3.example.test", &server_cert, &server_key)?;
+    gen_dev_cert("split-e109.example.test", &server_cert, &server_key)?;
 
     // 1. Early lexical E109 diagnostics: read-tree and socket-tree use synthetic `/srv/...`
     //    tree and key spellings (so `sandbox_tree_rejection` does not emit E202 before E109 on
@@ -822,7 +821,7 @@ fn s3_split_daemon_lexical_e109_and_sibling_cert_acceptance() -> TestResult {
     ];
 
     for (label, exp_path, cfg_cert, cfg_key, cfg_root, snippet, exp_msg) in tree_cases {
-        let cfg = base.join(format!("s3_{label}.kdl"));
+        let cfg = base.join(format!("lexical_{label}.kdl"));
         fs::write(
             &cfg,
             format!(
@@ -836,7 +835,7 @@ fn s3_split_daemon_lexical_e109_and_sibling_cert_acceptance() -> TestResult {
     }}
     {snippet}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     root "{cfg_root}"
 }}
 "#
@@ -905,7 +904,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{ root "{root_kdl}" }}
+site "split-e109.example.test" {{ root "{root_kdl}" }}
 "#
             ),
         ),
@@ -924,7 +923,7 @@ site "s3.example.test" {{ root "{root_kdl}" }}
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     root "{root_kdl}"
     tls {{ cert "{site_key_kdl}"; key "{site_key_kdl}" }}
 }}
@@ -947,7 +946,7 @@ site "s3.example.test" {{
         client-ca "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{ root "{root_kdl}" }}
+site "split-e109.example.test" {{ root "{root_kdl}" }}
 "#
             ),
         ),
@@ -966,7 +965,7 @@ site "s3.example.test" {{ root "{root_kdl}" }}
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     root "{root_kdl}"
     tls {{ client-ca "{key_kdl}" }}
 }}
@@ -988,7 +987,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     route "/api/*" {{
         reverse-proxy {{
             upstream "https://127.0.0.1:9443"
@@ -1014,7 +1013,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     route "/api/*" {{
         reverse-proxy {{
             upstream "https://127.0.0.1:9443"
@@ -1043,7 +1042,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     route "/api/*" {{
         reverse-proxy {{
             upstream "https://127.0.0.1:9443"
@@ -1072,7 +1071,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     root "{root_kdl}"
     basic-auth "{key_kdl}" realm="Members"
 }}
@@ -1082,7 +1081,7 @@ site "s3.example.test" {{
     ];
 
     for (label, exp_path, exp_line, exp_msg, kdl) in collision_cases {
-        let cfg = base.join(format!("s3_col_{label}.kdl"));
+        let cfg = base.join(format!("col_{label}.kdl"));
         fs::write(&cfg, kdl)?;
         let (code, stdout, _) =
             run_cli(&["check", "--format", "json", &cfg.display().to_string()])?;
@@ -1126,7 +1125,7 @@ site "s3.example.test" {{
 
     // Route-level `basic-auth` emits the existing E311 first, followed by E109 at the signing-key
     // path with location.
-    let route_ba_cfg = base.join("s3_col_route_basic_auth.kdl");
+    let route_ba_cfg = base.join("col_route_basic_auth.kdl");
     fs::write(
         &route_ba_cfg,
         format!(
@@ -1139,7 +1138,7 @@ site "s3.example.test" {{
         key "{key_kdl}"
     }}
 }}
-site "s3.example.test" {{
+site "split-e109.example.test" {{
     root "{root_kdl}"
     route "/admin/*" {{
         basic-auth "{key_kdl}" realm="Admin"
@@ -1215,7 +1214,7 @@ site "s3.example.test" {{
 
     // Paths differing only in letter case (`C:\tls\Server.pem` vs `C:\tls\server.pem`) must not
     // collide with E109 on any platform.
-    let case_cfg = base.join("s3_case_distinct.kdl");
+    let case_cfg = base.join("case_distinct.kdl");
     fs::write(
         &case_cfg,
         format!(
@@ -1229,7 +1228,7 @@ site "s3.example.test" {{
         client-ca "C:\\tls\\server.pem"
     }}
 }}
-site "s3.example.test" {{ root "{syn_root}" }}
+site "split-e109.example.test" {{ root "{syn_root}" }}
 "#
         ),
     )?;
@@ -1265,7 +1264,7 @@ site "s3.example.test" {{ root "{syn_root}" }}
         fs::create_dir_all(&shared)?;
         let sib_cert = shared.join("server.crt");
         let sib_key = shared.join("server.key");
-        gen_dev_cert("s3.example.test", &sib_cert, &sib_key)?;
+        gen_dev_cert("split-e109.example.test", &sib_cert, &sib_key)?;
 
         let keyd_sock = base.join("keyd.sock");
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1278,7 +1277,7 @@ site "s3.example.test" {{ root "{syn_root}" }}
             KeydServer::start(KeydEndpoint::Unix(keyd_sock.clone()), store, false).await
         })?;
 
-        let sib_cfg = base.join("s3_sibling.kdl");
+        let sib_cfg = base.join("sibling.kdl");
         fs::write(
             &sib_cfg,
             format!(
@@ -1291,7 +1290,7 @@ site "s3.example.test" {{ root "{syn_root}" }}
         key "{}"
     }}
 }}
-site "s3.example.test" {{ root "{}" }}
+site "split-e109.example.test" {{ root "{}" }}
 "#,
                 kdl_escape_path(&keyd_sock),
                 kdl_escape_path(&sib_cert),

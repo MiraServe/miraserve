@@ -385,11 +385,11 @@ server {
     }
 }
 
-site "posix-escape.example.com" {
+site "posix-dotdot.example.com" {
     root "/var/www/site/../../etc"
 }
 
-site "win-escape.example.com" {
+site "win-dotdot.example.com" {
     root "C:\\srv\\..\\Windows"
 }
 
@@ -544,7 +544,7 @@ site "DUP.EXAMPLE.COM" {
 }
 
 #[test]
-fn never_panics_on_hostile_or_malformed_kdl_inputs() {
+fn malformed_kdl_inputs_return_parse_errors() {
     let deeply_nested_blocks = format!("{}{}", "a { ".repeat(128), "}".repeat(128));
     let deeply_nested_comments = format!("{}{}", "/* ".repeat(128), "*/ ".repeat(128));
     let corpus = [
@@ -786,7 +786,7 @@ site "bad-wasm.example.com" {
 }
 
 #[test]
-fn security_audit_preflight_lexer_desync_and_validator_hardening() -> TestResult {
+fn preflight_lexer_desync_and_validator_hardening() -> TestResult {
     // 1. KDL v2 raw string with escaped-quote trap (`#"\"#`) must not desync brace counting
     let raw_string_trap = format!("a #\"\\\"# {}", "{".repeat(200));
     assert!(parse_kdl("raw-trap.kdl", &raw_string_trap).is_err());
@@ -798,8 +798,8 @@ fn security_audit_preflight_lexer_desync_and_validator_hardening() -> TestResult
     assert!(parse_kdl("ls-trap.kdl", &ls_comment_trap).is_err());
 
     // 3. Long `*` run inside block comment rejected before parser recursion
-    let star_bomb = format!("/*{}*/", "*".repeat(1000));
-    assert!(parse_kdl("star-bomb.kdl", &star_bomb).is_err());
+    let star_comment = format!("/*{}*/", "*".repeat(1000));
+    assert!(parse_kdl("star-repeat.kdl", &star_comment).is_err());
 
     // 4. Validator hardening: numeric zero alias user/group ("00"), `//etc`, `ed25519` without
     // require-signature, excessive wasm max-fuel, and excessive mcp max-json-depth.
@@ -842,7 +842,7 @@ site "hardened.example.com" {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn claude_audit_fail_closed_validation_and_new_schema_directives() -> TestResult {
+fn fail_closed_validation_and_schema_directives() -> TestResult {
     // 1. Fail-closed rejections: tls.ech true, acme dns-01, split-daemon without
     //    keyd-socket, mtls without client-ca, oauth-jwt without require-signature,
     //    empty allow-tools, oauth-resource-metadata without jwt verifier,
@@ -896,7 +896,7 @@ site "bad2.example.com" {
     }
 }
 "#;
-    let Err(err) = parse_kdl("claude-bad.kdl", bad) else {
+    let Err(err) = parse_kdl("fail-closed-bad.kdl", bad) else {
         return Err("expected validation failure for unimplemented/insecure features".into());
     };
     let codes = error_codes(&err);
@@ -950,7 +950,7 @@ site "edge.example.com" {
     }
 }
 "#;
-    let (cfg, report) = parse_kdl("claude-good.kdl", good_with_shadow)?;
+    let (cfg, report) = parse_kdl("fail-closed-good.kdl", good_with_shadow)?;
     let site = cfg.sites.first().ok_or("missing site")?;
     // Omitted preflight-checks defaults to NoSecrets + MaxSize(50MiB)
     let pub_cfg = site.ai_publish.as_ref().ok_or("missing ai_publish")?;
@@ -1074,7 +1074,7 @@ site "mcp-no-aud.example.com" {
 "#;
     let no_aud_err = parse_kdl("no-aud-oauth.kdl", https_jwks_no_aud_oauth)
         .err()
-        .ok_or("expected E403 when oauth-resource-metadata omits jwt-audience (R5-MCP-7)")?;
+        .ok_or("expected E403 when oauth-resource-metadata omits jwt-audience")?;
     assert!(
         no_aud_err
             .validation_errors()
@@ -1159,7 +1159,7 @@ site "no-root-php.example.com" {
         fcgi_err.validation_errors()
     );
 
-    // 8. Legitimate long block comment with >1000 `*` and `/` parses cleanly!
+    // 8. Valid long block comment with >1000 `*` and `/` parses cleanly!
     let long_comment_kdl = format!(
         "/*\n{}\n*/\nserver {{\n    listen \":443\"\n    tls {{\n        cert \"/etc/miraserve/certs/starter.crt\"\n        key \"/etc/miraserve/certs/starter.key\"\n    }}\n}}\nsite \"comment.example.test\" {{\n    root \"/var/www/html\"\n}}\n",
         " * https://example.com/a/b/c/d/e/f/g/h\n".repeat(200)
@@ -1259,7 +1259,7 @@ site "mismatch.example.test" {
 /// dedicated upstream connect/response/body-idle timeouts,
 /// and `limits.max-connections-per-ip`.
 #[test]
-fn round4_mcp_issuer_and_upstream_timeouts_and_conn_cap_config() -> TestResult {
+fn mcp_issuer_and_upstream_timeouts_and_conn_cap_config() -> TestResult {
     // 1. OAuth resource metadata without explicit `jwt-issuer` -> E403.
     let missing_iss = r#"
 server {
@@ -1481,7 +1481,7 @@ site "open-redir.example.test" {
 /// - `oauth-resource-metadata #true` without `jwt-audience` fails (`E403`).
 #[test]
 #[allow(clippy::too_many_lines)]
-fn round5_wave2_publish_oauth_require_sig_w020_uniqueness_and_mcp_audience() -> TestResult {
+fn publish_oauth_require_sig_w020_uniqueness_and_mcp_audience() -> TestResult {
     // 1. oauth-jwt with ONLY jwt-public-key (no require-signature) -> E401!
     let jwt_no_sig = r#"
 server {
@@ -1498,7 +1498,7 @@ site "pub1.example.com" {
 "#;
     let err = parse_kdl("jwt-no-sig.kdl", jwt_no_sig)
         .err()
-        .ok_or("expected E401 when oauth-jwt omits require-signature (R5-PUB-3)")?;
+        .ok_or("expected E401 when oauth-jwt omits require-signature")?;
     assert!(
         err.validation_errors()
             .iter()
@@ -1551,7 +1551,7 @@ site "b.example.com" {
 "#;
     let dup_err = parse_kdl("dup-pub.kdl", dup_pub)
         .err()
-        .ok_or("expected E401 for duplicate site-id and storage (R5-PUB-5)")?;
+        .ok_or("expected E401 for duplicate site-id and storage")?;
     assert!(
         dup_err
             .validation_errors()
@@ -1590,7 +1590,7 @@ site "mtls.example.com" {
 "#;
     let subj_err = parse_kdl("bad-subj.kdl", bad_subj)
         .err()
-        .ok_or("expected E401 for malformed allowed-subjects (R5-PUB-2)")?;
+        .ok_or("expected E401 for malformed allowed-subjects")?;
     assert!(
         subj_err
             .validation_errors()
@@ -1611,8 +1611,7 @@ site "mtls.example.com" {
 /// - `reverse-proxy`: optional per-route `upstream-connect-timeout`, `upstream-response-timeout`,
 ///   and `upstream-body-idle-timeout` overrides (up to 24h for SSE).
 #[test]
-fn round5_wave4_limits_trusted_proxies_rate_limit_caps_and_per_route_proxy_timeouts() -> TestResult
-{
+fn limits_trusted_proxies_rate_limit_caps_and_per_route_proxy_timeouts() -> TestResult {
     // 1. Default `max-connections-per-ip` is lowered to 128 and `max-connections` defaults to 16384.
     let defaults_kdl = r#"
 server {
@@ -1670,7 +1669,7 @@ site "api.example.test" {
     }
 }
 "#;
-    let (cfg, rep) = parse_kdl("tuned-w4.kdl", tuned_kdl)?;
+    let (cfg, rep) = parse_kdl("tuned-limits.kdl", tuned_kdl)?;
     // `10.0.0.0/8` and `2001:db8::/32` are accepted with W022 broad-CIDR advisories.
     assert!(
         rep.warnings.iter().all(|w| w.code == "W022"),
@@ -1736,9 +1735,9 @@ site "bad.example.test" {
     }
 }
 "#;
-    let err = parse_kdl("bad-w4.kdl", bad_kdl)
+    let err = parse_kdl("bad-limits.kdl", bad_kdl)
         .err()
-        .ok_or("expected validation errors for invalid Wave 4 limits/timeouts")?;
+        .ok_or("expected validation errors for invalid limits/timeouts")?;
     assert!(
         err.validation_errors().iter().any(|e| e.code == "E007"),
         "expected E007 errors, got {:?}",
@@ -1758,7 +1757,7 @@ site "bad.example.test" {
 /// refusing `..` traversal, and rejecting any relative root that resolves into restricted system
 /// directories such as `/etc/miraserve`.
 #[test]
-fn r6_cfg_1_relative_root_resolves_against_config_dir_and_blocks_sensitive_targets() -> TestResult {
+fn relative_root_resolves_against_config_dir_and_blocks_sensitive_targets() -> TestResult {
     let dev_local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -1826,9 +1825,8 @@ site "localhost" {
 /// Cross-site `ai-publish.storage` uniqueness catches symlink aliases, case aliases,
 /// and nested paths (`a` vs `a/releases`).
 #[test]
-fn r5_pub_5_ai_publish_storage_blocks_symlink_case_alias_and_nested_paths() -> TestResult {
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r5-pub-5-storage-{}", std::process::id()));
+fn ai_publish_storage_blocks_symlink_case_alias_and_nested_paths() -> TestResult {
+    let base = std::env::temp_dir().join(format!("miraserve-pub-storage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let real_a = base.join("SiteA");
     std::fs::create_dir_all(&real_a)?;
@@ -1913,7 +1911,7 @@ site "b.example.test" {{
 /// `mcp-gateway` routes support per-route `upstream-connect-timeout`,
 /// `upstream-response-timeout`, and `upstream-body-idle-timeout` (up to 24h for long-lived SSE).
 #[test]
-fn r5_prx_3_mcp_gateway_accepts_and_validates_per_route_upstream_timeouts() -> TestResult {
+fn mcp_gateway_accepts_and_validates_per_route_upstream_timeouts() -> TestResult {
     let ok_kdl = r#"
 server {
     listen "127.0.0.1:8443"
@@ -1961,8 +1959,7 @@ site "mcp.example.test" {
 /// `trusted-proxies` and at low `max-connections-per-ip` emits warning `W021`, which clears when
 /// `trusted-proxies` is configured, `max-connections-per-ip` is raised, or the site is local dev.
 #[test]
-fn r6_dos_1_warns_w021_on_private_or_production_loopback_listener_without_trusted_proxies()
--> TestResult {
+fn warns_w021_on_private_or_production_loopback_listener_without_trusted_proxies() -> TestResult {
     let private_kdl = r#"
 server {
     listen "10.0.0.5:8443"
@@ -2037,7 +2034,7 @@ site "localhost" {
 /// `rate-limit.max-keys-per-ip` is capped at 1024 to bound memory, and
 /// `server.limits.ipv6-prefix-conn-multiplier` is configurable in `1..=1000`.
 #[test]
-fn r6_dos_2_enforces_max_keys_per_ip_1024_bound_and_ipv6_prefix_conn_multiplier() -> TestResult {
+fn enforces_max_keys_per_ip_1024_bound_and_ipv6_prefix_conn_multiplier() -> TestResult {
     let ok_kdl = r#"
 server {
     listen ":443"
@@ -2051,11 +2048,11 @@ site "campus.example.test" {
     rate-limit requests=100 per="1m" burst=10 key="header:x-api-key" max-keys-per-ip=1024
 }
 "#;
-    let (cfg, _) = parse_kdl("r6-dos-2-ok.kdl", ok_kdl)?;
+    let (cfg, _) = parse_kdl("dos-limits-ok.kdl", ok_kdl)?;
     assert_eq!(cfg.server.limits.ipv6_prefix_conn_multiplier, 8);
 
     let too_many_keys = ok_kdl.replace("max-keys-per-ip=1024", "max-keys-per-ip=1025");
-    let err_keys = parse_kdl("r6-dos-2-keys.kdl", &too_many_keys)
+    let err_keys = parse_kdl("dos-limits-keys.kdl", &too_many_keys)
         .err()
         .ok_or("expected E204 for max-keys-per-ip=1025")?;
     assert!(error_codes(&err_keys).contains(&"E204".to_owned()));
@@ -2065,7 +2062,7 @@ site "campus.example.test" {
             "ipv6-prefix-conn-multiplier 8",
             &format!("ipv6-prefix-conn-multiplier {bad_mult}"),
         );
-        let err_mult = parse_kdl("r6-dos-2-mult.kdl", &bad_kdl)
+        let err_mult = parse_kdl("dos-limits-mult.kdl", &bad_kdl)
             .err()
             .ok_or("expected E007 for out-of-range ipv6-prefix-conn-multiplier")?;
         assert!(error_codes(&err_mult).contains(&"E007".to_owned()));
@@ -2076,7 +2073,7 @@ site "campus.example.test" {
 /// `trusted-proxies` rejects ultra-broad IPv4 (`< /8`, e.g. `0.0.0.0/1` + `128.0.0.0/1`)
 /// and IPv6 (`< /16`, e.g. `::/1`) CIDRs while accepting `/8`+ IPv4 and `/16`+ IPv6 ranges.
 #[test]
-fn r6_xff_4_rejects_overly_broad_trusted_proxies_cidrs() -> TestResult {
+fn rejects_overly_broad_trusted_proxies_cidrs() -> TestResult {
     for broad in [
         r#""0.0.0.0/1" "128.0.0.0/1""#,
         r#""10.0.0.0/7""#,
@@ -2125,7 +2122,7 @@ site "edge.example.test" { root "/var/www/edge"; }
 /// `/var/lib/postgresql`, `/usr/local/etc`, `/var/spool/cron`), hidden dot-directories
 /// (`/home/bob/.ssh`), or overlapping any configured `ai-publish.storage` directory.
 #[test]
-fn r6_sbx_1_refuses_acme_miraserve_state_db_dotdirs_and_publish_storage_docroots() -> TestResult {
+fn refuses_acme_miraserve_state_db_dotdirs_and_publish_storage_docroots() -> TestResult {
     for forbidden in [
         "/var/lib/miraserve",
         "/var/lib/miraserve/acme",
@@ -2143,12 +2140,12 @@ server {{
     listen ":443"
     tls {{ cert "/etc/miraserve/certs/a.crt"; key "/etc/miraserve/certs/a.key"; }}
 }}
-site "leak.example.test" {{ root "{forbidden}"; }}
+site "forbidden-root.example.test" {{ root "{forbidden}"; }}
 "#
         );
-        let err = parse_kdl("r6-sbx-1.kdl", &kdl)
+        let err = parse_kdl("sbx-docroots.kdl", &kdl)
             .err()
-            .ok_or_else(|| format!("R6-SBX-1: docroot '{forbidden}' MUST be rejected"))?;
+            .ok_or_else(|| format!("docroot '{forbidden}' MUST be rejected"))?;
         assert!(
             error_codes(&err).contains(&"E202".to_owned()),
             "expected E202 for docroot '{forbidden}', got {:?}",
@@ -2176,10 +2173,10 @@ site "static.example.test" {{
 }}
 "#
         );
-        let err = parse_kdl("r6-sbx-1-overlap.kdl", &overlap_kdl)
+        let err = parse_kdl("sbx-docroots-overlap.kdl", &overlap_kdl)
             .err()
             .ok_or_else(|| {
-                format!("R6-SBX-1: docroot '{overlapping_root}' overlapping ai-publish.storage MUST fail")
+                format!("docroot '{overlapping_root}' overlapping ai-publish.storage MUST fail")
             })?;
         assert!(error_codes(&err).contains(&"E202".to_owned()));
     }
@@ -2213,12 +2210,14 @@ site "pub.example.test" {
 /// or an ancestor of the config file's directory) with `E202`, while permitting a dedicated
 /// subdirectory like `root "www"`.
 #[test]
-fn r7_cfg_1_rejects_docroot_containing_config_file() -> TestResult {
+fn rejects_docroot_containing_config_file() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r7-cfg-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-cfg-in-docroot-{}-{nanos}",
+        std::process::id()
+    ));
     let conf_dir = base.join("conf");
     let www_dir = base.join("www");
     std::fs::create_dir_all(&conf_dir)?;
@@ -2244,7 +2243,7 @@ site "localhost" {
     )?;
     let dot_err = miraserve_config::load_file(&dot_cfg)
         .err()
-        .ok_or("R7-CFG-1: `root \".\"` must be rejected with E202")?;
+        .ok_or("`root \".\"` must be rejected with E202")?;
     assert!(
         error_codes(&dot_err).contains(&"E202".to_owned()),
         "expected E202, got: {:?}",
@@ -2270,7 +2269,7 @@ site "localhost" {{
     )?;
     let anc_err = miraserve_config::load_file(&nested_cfg)
         .err()
-        .ok_or("R7-CFG-1: docroot that is an ancestor of config dir must be rejected with E202")?;
+        .ok_or("docroot that is an ancestor of config dir must be rejected with E202")?;
     assert!(error_codes(&anc_err).contains(&"E202".to_owned()));
 
     // 3. Dedicated subdirectory `root "www"` (not containing config dir) -> passes!
@@ -2300,7 +2299,7 @@ site "localhost" {
 /// - Emits `W022` on IPv4 broader than `/24` or IPv6 broader than `/64`, clean on `/32` & `/128`.
 /// - Emits `W021` on wildcard non-443 backend ports (`:8443`) serving production hostnames.
 #[test]
-fn r7_xff_2_r6_xff_4_trusted_proxies_host_bits_unspecified_aggregate_and_w022() -> TestResult {
+fn trusted_proxies_host_bits_unspecified_aggregate_and_w022() -> TestResult {
     use std::fmt::Write as _;
 
     for bad_cidr in [
@@ -2322,7 +2321,7 @@ site "app.example.com" {{ root "/var/www/app"; }}
         );
         let err = parse_kdl("bad-cidr.kdl", &kdl)
             .err()
-            .ok_or_else(|| format!("R6-XFF-4: expected rejection for '{bad_cidr}'"))?;
+            .ok_or_else(|| format!("expected rejection for '{bad_cidr}'"))?;
         assert!(
             error_codes(&err).contains(&"E007".to_owned()),
             "expected E007 for '{bad_cidr}', got {err:?}"
@@ -2346,7 +2345,7 @@ site "app.example.com" {{ root "/var/www/app"; }}
     );
     let union_err = parse_kdl("union.kdl", &union_kdl)
         .err()
-        .ok_or("R6-XFF-4: 130 /8s covering >= 50% of IPv4 space must be rejected")?;
+        .ok_or("130 /8s covering >= 50% of IPv4 space must be rejected")?;
     assert!(error_codes(&union_err).contains(&"E007".to_owned()));
 
     // Exact /32 and /128 proxy IPs pass with ZERO warnings!
@@ -2376,7 +2375,7 @@ site "app.example.com" { root "/var/www/app"; }
     let (_, wb_rep) = parse_kdl("wb.kdl", wildcard_backend)?;
     assert!(
         wb_rep.warnings.iter().any(|w| w.code == "W021"),
-        "R6-DOS-1: wildcard :8443 backend listener with production host should emit W021, got {:?}",
+        "wildcard :8443 backend listener with production host should emit W021, got {:?}",
         wb_rep.warnings
     );
 
@@ -2386,7 +2385,7 @@ site "app.example.com" { root "/var/www/app"; }
 /// `reverse-proxy { preserve-host #true }` parses, defaults to off, and rejects a
 /// non-boolean value.
 #[test]
-fn review2_reverse_proxy_preserve_host_parses_and_defaults_off() -> TestResult {
+fn reverse_proxy_preserve_host_parses_and_defaults_off() -> TestResult {
     let kdl = |extra: &str| {
         format!(
             r#"
@@ -2535,7 +2534,7 @@ site "php.example.com" {{
 }
 
 #[test]
-fn wave6_ipv6_site_names_and_config_issue_key_paths() -> Result<(), Box<dyn std::error::Error>> {
+fn ipv6_site_names_and_config_issue_key_paths() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Bare and bracketed IPv6 literals are valid site names.
     let ok_v6 = r#"
 server {

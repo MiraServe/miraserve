@@ -5,7 +5,7 @@
 //! `ReverseProxy`, real static file server, and a real persistent HTTP/1.1 keep-alive upstream).
 //!
 //! Exactness of server-only attribution:
-//! - A `const`-initialized thread-local `EXCLUDE_THREAD: Cell<bool>` (zero heap allocation, zero
+//! - A `const`-initialized thread-local `EXCLUDE_THREAD: Cell<bool>` (no heap allocation, no
 //!   destructor, single TLS load) marks the main test thread, the client Tokio runtime thread(s),
 //!   and the upstream Tokio runtime thread(s) as excluded.
 //! - The server runs on its own dedicated Tokio runtime (and, in Linux worker mode, its own
@@ -1073,7 +1073,7 @@ fn verify_allocator_attribution_is_exact() {
     assert_eq!(
         excluded_snap.total_ops(),
         0,
-        "excluded thread allocations leaked into server counter: {excluded_snap:?}"
+        "excluded thread allocations counted in server counter: {excluded_snap:?}"
     );
 
     // Non-excluded thread allocations must register exact count and bytes.
@@ -1171,15 +1171,15 @@ fn verify_allocator_attribution_is_exact() {
     let profiled_bytes: u64 = profiled_map.values().map(|&(_, b)| b).sum();
     assert_eq!(
         profiled_snap.allocs, 1,
-        "profiler own allocations leaked into ALLOC_COUNT: {profiled_snap:?}"
+        "profiler own allocations counted in ALLOC_COUNT: {profiled_snap:?}"
     );
     assert_eq!(
         profiled_snap.reallocs, 0,
-        "profiler own reallocs leaked into REALLOC_COUNT: {profiled_snap:?}"
+        "profiler own reallocs counted in REALLOC_COUNT: {profiled_snap:?}"
     );
     assert_eq!(
         profiled_snap.alloc_bytes, 64,
-        "profiler own bytes leaked into ALLOC_BYTES: {profiled_snap:?}"
+        "profiler own bytes counted in ALLOC_BYTES: {profiled_snap:?}"
     );
     assert_eq!(
         profiled_hits, 1,

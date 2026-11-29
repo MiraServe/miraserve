@@ -92,7 +92,9 @@ fn kernel_enforces_landlock() -> Result<bool, String> {
             Ok(EnforcementStatus::Enforced | EnforcementStatus::PartiallyEnforced) => Ok(true),
             Ok(other) => Err(format!("unexpected Landlock probe status: {other:?}")),
             Err(SandboxError::Landlock(msg))
-                if msg.contains("kernel does not support Landlock LSM") =>
+                if msg.contains(
+                    "Run this configuration on a Linux kernel with Landlock enabled.",
+                ) =>
             {
                 Ok(false)
             }

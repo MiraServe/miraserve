@@ -167,7 +167,7 @@ fn inspect_ols_header_line(raw: &str) -> Option<(String, HeaderClassification)> 
             return Some((
                 sanitize_untrusted_directive_token(hdr),
                 HeaderClassification::SecurityDowngrade(
-                    "OpenLiteSpeed `extraHeaders unset` cannot be auto-translated",
+                    "OpenLiteSpeed `extraHeaders unset`: Configure the source header policy explicitly before deployment.",
                 ),
             ));
         }
@@ -215,7 +215,7 @@ fn inspect_ols_header_line(raw: &str) -> Option<(String, HeaderClassification)> 
     Some((
         sanitize_untrusted_directive_token(trimmed),
         HeaderClassification::SecurityDowngrade(
-            "unrecognized OpenLiteSpeed `extraHeaders` rule cannot be auto-translated",
+            "OpenLiteSpeed `extraHeaders`: Configure the source header policy explicitly before deployment.",
         ),
     ))
 }
@@ -246,9 +246,7 @@ fn record_ols_header_downgrade(
     doc.push_security_downgrade(
         Some(line_no),
         "extraHeaders",
-        format!(
-            "OpenLiteSpeed `extraHeaders` setting `{hdr_name}` cannot be auto-translated ({reason}); affected routes withheld"
-        ),
+        format!("OpenLiteSpeed `extraHeaders` `{hdr_name}`: {reason}"),
     );
     if in_context(stack) {
         current_ctx.blocked_by_security = true;
@@ -280,7 +278,7 @@ fn handle_ols_rewrite_line(
             doc.push_security_downgrade(
                 Some(line_no),
                 "autoLoadHtaccess",
-                "OpenLiteSpeed `autoLoadHtaccess 1` loads per-directory `.htaccess` access and rewrite rules which MiraServe does not evaluate; audit and port those rules manually",
+                "Port the .htaccess rules referenced by OpenLiteSpeed `autoLoadHtaccess` before deployment.",
             );
             if in_context(stack) {
                 current_ctx.blocked_by_security = true;
@@ -302,7 +300,7 @@ fn handle_ols_rewrite_line(
             Some(line_no),
             "RewriteFile",
             format!(
-                "OpenLiteSpeed `{line}` loads external rewrite/access rules which MiraServe does not evaluate; audit and port rules manually"
+                "Port the external rules referenced by OpenLiteSpeed `{line}` before deployment."
             ),
         );
         if in_context(stack) {
@@ -321,7 +319,7 @@ fn handle_ols_rewrite_line(
             Some(line_no),
             "rewrite",
             format!(
-                "OpenLiteSpeed blocking rewrite rule '{line}' cannot be auto-translated; verify access control manually"
+                "OpenLiteSpeed rewrite rule '{line}': Port this directive's access policy before deployment."
             ),
         );
         if in_context(stack) {
@@ -435,7 +433,7 @@ pub(crate) fn parse_openlitespeed_raw_with_path(
                 ctx_line,
                 "context",
                 format!(
-                    "OpenLiteSpeed context '{}' uses dynamic handler type '{}' ('{}') which cannot be faithfully scoped without changing script execution or exposing source; configure explicit routes manually",
+                    "OpenLiteSpeed context '{}' (handler type '{}', '{}'): Configure a route and backend for this source scope before deployment.",
                     ctx.uri, ctx.kind, ctx.handler
                 ),
             );
@@ -472,7 +470,7 @@ pub(crate) fn parse_openlitespeed_raw_with_path(
                     ctx_line,
                     "context",
                     format!(
-                        "OpenLiteSpeed context '{}' ({label}) changes what the path serves and cannot be auto-translated; site withheld",
+                        "OpenLiteSpeed context '{}' ({label}): Port this directive's access policy before deployment.",
                         ctx.uri
                     ),
                 );
@@ -799,7 +797,7 @@ fn parse_openlitespeed_stream(
                         doc.push_security_downgrade(
                             Some(line_no),
                             "realm",
-                            "OpenLiteSpeed `realm` authentication block inside context cannot be auto-translated",
+                            "OpenLiteSpeed `realm` block: Configure authentication for this context before deployment.",
                         );
                     } else {
                         state.defined_realms.push((line_no, realm_name));
@@ -823,7 +821,7 @@ fn parse_openlitespeed_stream(
                             Some(line_no),
                             key,
                             format!(
-                                "OpenLiteSpeed security/WAF block `{line}` cannot be auto-translated; site/route withheld"
+                                "OpenLiteSpeed `{line}`: Port this directive's access policy before deployment."
                             ),
                         );
                         if in_context(&stack) {
@@ -843,7 +841,7 @@ fn parse_openlitespeed_stream(
                         Some(line_no),
                         key,
                         format!(
-                            "OpenLiteSpeed security/PHP-ini block `{line}` cannot be auto-translated; site/route withheld"
+                            "OpenLiteSpeed `{line}`: Port this directive's access policy before deployment."
                         ),
                     );
                     if in_context(&stack) {
@@ -1014,7 +1012,7 @@ fn parse_openlitespeed_stream(
                         Some(line_no),
                         "perClientConnLimit",
                         format!(
-                            "OpenLiteSpeed `perClientConnLimit` enforces active limit `{key} {raw_val}` which cannot be auto-translated; configure MiraServe `rate-limit` manually"
+                            "OpenLiteSpeed `perClientConnLimit` `{key} {raw_val}`: Configure the corresponding service limit before deployment."
                         ),
                     );
                 }
@@ -1033,7 +1031,7 @@ fn parse_openlitespeed_stream(
                             Some(line_no),
                             "accessDenyDir",
                             format!(
-                                "OpenLiteSpeed custom `accessDenyDir` entry `{dir_path}` cannot be auto-translated; site withheld"
+                                "OpenLiteSpeed `accessDenyDir` `{dir_path}`: Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1062,7 +1060,7 @@ fn parse_openlitespeed_stream(
                             Some(line_no),
                             "statusCode",
                             format!(
-                                "OpenLiteSpeed context '{}' sets blocking `statusCode {code}`; route withheld to avoid exposing denied path",
+                                "OpenLiteSpeed context '{}' (`statusCode {code}`): Port this directive's access policy before deployment.",
                                 current_ctx.uri
                             ),
                         );
@@ -1078,7 +1076,7 @@ fn parse_openlitespeed_stream(
                         Some(line_no),
                         "allowBrowse",
                         format!(
-                            "OpenLiteSpeed context '{}' sets `allowBrowse 0` (access denied); route withheld to avoid exposing denied path",
+                            "OpenLiteSpeed context '{}' (`allowBrowse 0`): Port this directive's access policy before deployment.",
                             current_ctx.uri
                         ),
                     );
@@ -1098,7 +1096,7 @@ fn parse_openlitespeed_stream(
                         Some(line_no),
                         key,
                         format!(
-                            "OpenLiteSpeed context '{}' uses security directive '{key}'; route withheld to prevent open exposure",
+                            "OpenLiteSpeed context '{}' ('{key}'): Port the access policy for this context, including any realm authentication, before deployment.",
                             current_ctx.uri
                         ),
                     );
@@ -1122,7 +1120,7 @@ fn parse_openlitespeed_stream(
                         Some(line_no),
                         safe_key.clone(),
                         format!(
-                            "OpenLiteSpeed context '{}' option '{safe_key}' is not translated and is not known to be inert; route withheld",
+                            "OpenLiteSpeed context '{}' option '{safe_key}': Port this directive's access policy before deployment.",
                             current_ctx.uri
                         ),
                     );
@@ -1136,7 +1134,7 @@ fn parse_openlitespeed_stream(
                             Some(line_no),
                             "accessControl.deny",
                             format!(
-                                "OpenLiteSpeed `accessControl {{ deny {val} }}` IP ACL cannot be auto-translated; affected routes withheld"
+                                "OpenLiteSpeed `accessControl {{ deny {val} }}`: Port this directive's access policy before deployment."
                             ),
                         );
                         if in_context(&stack) {
@@ -1157,7 +1155,7 @@ fn parse_openlitespeed_stream(
                             Some(line_no),
                             "accessControl.allow",
                             format!(
-                                "OpenLiteSpeed `accessControl {{ allow {val} }}` restricted IP allowlist cannot be auto-translated; affected routes withheld"
+                                "OpenLiteSpeed `accessControl {{ allow {val} }}`: Port this directive's access policy before deployment."
                             ),
                         );
                         if in_context(&stack) {
@@ -1350,7 +1348,7 @@ fn parse_openlitespeed_stream(
                     doc.push_security_downgrade(
                         Some(line_no),
                         "realm",
-                        "OpenLiteSpeed vhost-level `realm` authentication directive cannot be auto-translated; site withheld",
+                        "OpenLiteSpeed vhost-level `realm`: Configure authentication for this context before deployment.",
                     );
                 }
                 "vhname"

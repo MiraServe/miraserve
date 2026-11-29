@@ -173,7 +173,7 @@ site "status-semantics.example.test" {{
             .body(())?;
         assert!(
             validate_request_framing(&probe_req, &limits).is_ok(),
-            "encoded control byte URI {encoded_uri} should reach routing (not be rejected in smuggling validation)"
+            "encoded control byte URI {encoded_uri} should reach routing (not be rejected in framing validation)"
         );
     }
     let raw_lf_rej = miraserve_security::validate_request_target("/missing.js\n");
@@ -439,7 +439,7 @@ site "php-spa.example.test" {{
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
-        "extension-like missing path must never invoke FastCGI fallback"
+        "extension-like missing path must not invoke FastCGI fallback"
     );
 
     // Extensionless path: falls back to `/index.php?{query}` -> FastCGI IS invoked (502 from immediate EOF).
@@ -456,7 +456,7 @@ site "php-spa.example.test" {{
 }
 
 #[tokio::test]
-async fn try_files_fallback_unless_extension_never_hits_or_creates_cached_fallback() -> TestResult {
+async fn try_files_fallback_unless_extension_skips_cached_fallback_lookup_and_fill() -> TestResult {
     let root = make_temp_root("cache")?;
     std::fs::create_dir_all(root.join("assets"))?;
     std::fs::write(root.join("index.html"), b"CACHED_SPA_INDEX")?;
@@ -537,11 +537,11 @@ site "cached-spa.example.test" {{
     let (hits_after, _, fills_after, _) = engine.telemetry().file_cache_counts();
     assert_eq!(
         hits_after, hits_before,
-        "refused fallback path must never hit file cache"
+        "refused fallback path must not hit file cache"
     );
     assert_eq!(
         fills_after, fills_before,
-        "refused fallback path must never admit to file cache"
+        "refused fallback path must not admit to file cache"
     );
 
     // 3. Existing extensioned file `/assets/real.js` is still served and cached directly.

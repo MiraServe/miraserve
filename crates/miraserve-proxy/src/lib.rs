@@ -483,10 +483,10 @@ const MAX_CONNECT_FAILOVER_ATTEMPTS: usize = 4;
 type ReclaimSlot = Arc<std::sync::Mutex<Option<ProxyRequestBody>>>;
 
 /// Tracks client request-body upload progress and structured client-side body errors (`413` vs
-/// `408`) so response-header timeouts do not prematurely abort legitimate slow uploads,
+/// `408`) so response-header timeouts do not prematurely abort slow uploads,
 /// stalled upstream TLS handshakes / write stalls ARE bounded and counted toward passive health,
 /// client body failures never mark healthy upstreams unhealthy, and an
-/// untouched request body can be reclaimed on connect error to fail over safely to the next backend.
+/// untouched request body can be reclaimed on connect error to fail over to the next backend.
 struct UploadTrackingBody {
     inner: Option<ProxyRequestBody>,
     reclaim_slot: ReclaimSlot,
@@ -844,8 +844,8 @@ pub struct ReverseProxy {
     pool: Arc<BackendPool>,
     client: ProxyClient,
     upgrade_client: ProxyClient,
-    /// Per-worker client pairs indexed by worker loop index (`0..N`); empty in shared-runtime mode
-    /// (zero allocation, identical to v0.1.4's single shared pool).
+    /// Per-worker client pairs indexed by worker loop index (`0..N`); empty in shared-runtime mode,
+    /// where `select_client` uses the shared `client` and `upgrade_client`.
     worker_clients: Vec<WorkerClients>,
     streaming_flush: StreamingFlushMode,
     /// Forward the client's `Host` instead of the upstream authority (`preserve-host`).
@@ -1975,7 +1975,7 @@ fn validate_safe_proxy_path(raw_path: &str) -> Result<(), ProxyError> {
             "proxy request path contains dot-segment traversal".to_owned(),
         ));
     }
-    // Fast path: without `%`, percent-decoding cannot produce any new bytes, and `raw_path: &str`
+    // Without `%`, percent-decoding produces no new bytes, and `raw_path: &str`
     // is already valid UTF-8 (so overlong UTF-8 and UTF-16 surrogates are impossible).
     if !raw_path.as_bytes().contains(&b'%') {
         return Ok(());
@@ -1983,7 +1983,7 @@ fn validate_safe_proxy_path(raw_path: &str) -> Result<(), ProxyError> {
     // Reject encoded backslashes, NULs, IIS `%uXXXX` Unicode escapes, invalid /
     // overlong UTF-8 percent sequences (`%c0%ae`, `0xF5..=0xFF`),
     // decoded dot segments including `;params` (`..;`), and double-encoded traversal
-    // (`%252e%252e`, `%252e.`, `%255c`, `%2500`) while preserving legitimate encoded
+    // (`%252e%252e`, `%252e.`, `%255c`, `%2500`) while preserving encoded
     // slashes `%2F` within a segment for GitLab/npm/REST APIs.
     let decoded = percent_decode_proxy_once(raw_path.as_bytes())?;
     if miraserve_security::contains_overlong_or_surrogate_utf8(&decoded) {
@@ -2017,8 +2017,7 @@ fn validate_safe_proxy_path(raw_path: &str) -> Result<(), ProxyError> {
                 .any(miraserve_security::is_dot_segment_bytes)
         {
             return Err(ProxyError::InvalidUpstream(
-                "double-encoded proxy request path contains forbidden traversal (R7-HTTP-2)"
-                    .to_owned(),
+                "double-encoded proxy request path contains forbidden traversal".to_owned(),
             ));
         }
     }
@@ -2403,7 +2402,7 @@ fn warn_unparseable_trusted_xff(proxy_peer: IpAddr, raw_token: &[u8]) {
         warn!(
             trusted_proxy = %proxy_peer,
             xff_token = %safe_tok,
-            "trusted proxy sent an unparseable rightmost X-Forwarded-For token (R7-XFF-1); falling back to proxy IP bucket — verify front proxy XFF formatting"
+            "trusted proxy sent an unparseable rightmost X-Forwarded-For token; falling back to proxy IP bucket — verify front proxy XFF formatting"
         );
     }
 }
@@ -2509,9 +2508,7 @@ fn apply_forwarded_headers(
         if let Some(ip) = client_ip
             && let Some(val) = ip_header_value(ip)
         {
-            // `X-Real-IP` is set as well as `X-Forwarded-For`. Only removing it left the
-            // upstream with no `X-Real-IP` at all, and a backend that falls back to the
-            // socket peer then sees the proxy's own (often allow-listed) address.
+            // Set both client-address headers from the selected address.
             headers.insert(x_real_ip, val.clone());
             headers.insert(xff, val);
         }
@@ -3509,7 +3506,7 @@ mod header_parity_oracle_tests {
             ),
         ];
 
-        // Permute a representative 5-header set (120 orders) including spoofed forwarding headers
+        // Permute a representative 5-header set (120 orders) including client-supplied forwarding headers
         // and multi-line / non-ASCII XFF tokens.
         let non_ascii_xff = HeaderValue::from_bytes(b"203.0.113.1, \xffbad, 198.51.100.9")
             .unwrap_or_else(|_| HeaderValue::from_static("203.0.113.1"));
@@ -3683,7 +3680,7 @@ mod header_parity_oracle_tests {
     /// uses `try_reserve`, so a large trusted-peer map near `HeaderMap`'s `MAX_SIZE` ceiling (where
     /// `Forwarded` still occupies a slot before being removed) never panics on the optional hint.
     #[test]
-    fn apply_forwarded_headers_speculative_reserve_near_max_size_never_panics() {
+    fn apply_forwarded_headers_speculative_reserve_near_max_size_succeeds() {
         let trusted = vec![IpCidr::from_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)))];
         let ip = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
         let mut expected = HeaderMap::with_capacity(24_575);
@@ -4533,7 +4530,7 @@ mod timeout_passive_health_tests {
         let events: Arc<std::sync::Mutex<Vec<&'static str>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let bad_uri = Uri::from_maybe_shared(Bytes::from_owner(SeqDropBytes {
-            data: b"/safe/../escape",
+            data: b"/base/../outside",
             label: "uri_dropped",
             events: Arc::clone(&events),
         }))?;

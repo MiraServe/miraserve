@@ -33,11 +33,11 @@ fn assert_clean(label: &str, source: &str, format: SourceFormat) -> Result<Strin
     match migrate_str(source, format) {
         Ok(report) if report.security_downgrades.is_empty() => Ok(report.kdl),
         Ok(report) => Err(format!(
-            "{label}: a legitimate config must import cleanly, got downgrades: {:?}",
+            "{label}: expected clean import, got downgrades: {:?}",
             report.security_downgrades
         )),
         Err(err) => Err(format!(
-            "{label}: a legitimate config must import cleanly, got error: {err:?}"
+            "{label}: expected clean import, got error: {err:?}"
         )),
     }
 }
@@ -54,128 +54,128 @@ fn apache_vhost(body: &str) -> String {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r8_mig_nginx_untranslated_directives_fail_closed() {
+fn nginx_untranslated_directives_fail_closed() {
     let cases: &[(&str, &str)] = &[
         (
-            "R8-MIG-1 uwsgi_pass",
+            "nginx uwsgi_pass",
             "location /static/ { try_files $uri =404; }\n location / { include uwsgi_params; uwsgi_pass unix:/run/uwsgi/app.sock; }",
         ),
         (
-            "R8-MIG-1 scgi_pass",
+            "nginx scgi_pass",
             "location / { scgi_pass 127.0.0.1:4000; }",
         ),
         (
-            "R8-MIG-1 grpc_pass",
+            "nginx grpc_pass",
             "location /api/ { grpc_pass grpc://127.0.0.1:9000; }",
         ),
         (
-            "R8-MIG-1 content_by_lua_block",
+            "nginx content_by_lua_block",
             "location /app/ { content_by_lua_block { ngx.say(1) } }",
         ),
         (
-            "R8-MIG-1 js_content",
+            "nginx js_content",
             "location /app/ { js_content main.handler; }",
         ),
         (
-            "R8-MIG-1 unknown location directive",
+            "nginx unknown location directive",
             "location /x/ { frobnicate on; }",
         ),
-        ("R8-MIG-1 unknown server directive", "frobnicate on;"),
+        ("nginx unknown server directive", "frobnicate on;"),
         (
-            "R8-MIG-1 unknown server block",
+            "nginx unknown server block",
             "frobnicate_block { thing on; }",
         ),
         (
-            "R8-MIG-1 if with rewrite",
+            "nginx if with rewrite",
             "location / { if (!-e $request_filename) { rewrite ^(.+)$ /index.php?q=$1 last; } }",
         ),
-        ("R8-MIG-1 internal", "location /protected/ { internal; }"),
+        ("nginx internal", "location /protected/ { internal; }"),
         (
-            "R8-MIG-6 fastcgi_hide_header",
+            "nginx fastcgi_hide_header",
             "location /api/ { fastcgi_hide_header X-Internal-Token; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "R8-MIG-6 uwsgi_hide_header (server)",
+            "nginx uwsgi_hide_header (server)",
             "uwsgi_hide_header X-Internal-Token;\n location / { try_files $uri =404; }",
         ),
         (
-            "R8-MIG-7 location rewrite redirect",
+            "nginx location rewrite redirect",
             "location /admin/ { rewrite ^ /login.html redirect; }",
         ),
         (
-            "R8-MIG-7 server rewrite",
+            "nginx server rewrite",
             "rewrite ^/backup/.*$ /index.html last;",
         ),
         (
-            "R8-MIG-8 alias",
+            "nginx alias",
             "location /private/ { alias /var/www/a/public-only/; }",
         ),
         (
-            "review: conditional empty 2xx hides a method the source refused to forward",
+            "conditional empty response",
             "location /api/ { if ($request_method = DELETE) { return 204; } proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: CORS preflight idiom is still a conditional response",
+            "conditional CORS response",
             "location /public/ { if ($request_method = OPTIONS) { return 204; } proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: proxy_set_header blanks an identity header the upstream trusts",
+            "empty proxy identity header",
             "location / { proxy_set_header X-Remote-User \"\"; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: proxy_set_header sets a role header",
+            "proxy role header",
             "location / { proxy_set_header X-Auth-Role $role; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: proxy_set_header strips Authorization",
+            "proxy authorization header",
             "location / { proxy_set_header Authorization \"\"; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: proxy_set_header pins Host to an internal name",
+            "fixed proxy host",
             "location / { proxy_set_header Host backend.internal; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review: fastcgi_param blanks an identity header for the application",
+            "empty FastCGI identity parameter",
             "location ~ \\.php$ { fastcgi_param HTTP_X_REMOTE_USER \"\"; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "review: server-level proxy_set_header for an identity header",
+            "server-level proxy header",
             "proxy_set_header X-Remote-User \"\";\n location / { proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review 2: SCRIPT_FILENAME pinned to one front controller",
+            "SCRIPT_FILENAME pinned to one front controller",
             "location ~ \\.php$ { fastcgi_param SCRIPT_FILENAME /var/www/a/index.php; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "review 2: SCRIPT_FILENAME built from another root",
+            "SCRIPT_FILENAME built from another root",
             "location ~ \\.php$ { fastcgi_param SCRIPT_FILENAME /srv/other$fastcgi_script_name; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "review 2: standard FastCGI name with a non-standard value",
+            "standard FastCGI name with a non-standard value",
             "location ~ \\.php$ { fastcgi_param REMOTE_ADDR $http_x_real_ip; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "review 2: Host pinned to a variable the proxy does not reproduce",
+            "Host pinned to a variable the proxy does not reproduce",
             "location / { proxy_set_header Host $server_name; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review 2: forwarding header with a client-controlled value",
+            "forwarding header with a client-controlled value",
             "location / { proxy_set_header X-Forwarded-For $http_x_forwarded_for; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review 2: X-Forwarded-Proto passed through from the client",
+            "X-Forwarded-Proto passed through from the client",
             "location / { proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review 2: X-Forwarded-Port is never sent by the proxy",
+            "X-Forwarded-Port is not sent by the proxy",
             "location / { proxy_set_header X-Forwarded-Port $server_port; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "review 2: identity header inherited from server level",
+            "identity header inherited from server level",
             "proxy_set_header X-Remote-User \"\";\n location / { proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "R8-MIG-8 location root differs",
+            "nginx location root differs",
             "location /private/ { root /srv/other; }",
         ),
     ];
@@ -185,7 +185,7 @@ fn r8_mig_nginx_untranslated_directives_fail_closed() {
 }
 
 #[test]
-fn r8_mig_nginx_legitimate_configs_still_import() -> TestResult {
+fn nginx_supported_configs_import() -> TestResult {
     let wordpress = r"
 server {
     listen 443 ssl http2;
@@ -246,7 +246,7 @@ server {
 /// `proxy_set_header` and request-handling directives written at `http` level are
 /// inherited by every location below that defines none of its own.
 #[test]
-fn review2_nginx_http_level_rules_are_inherited_and_checked() -> TestResult {
+fn nginx_http_level_rules_are_inherited_and_checked() -> TestResult {
     let http = |http_rules: &str, location: &str| {
         format!(
             "http {{\n {http_rules}\n server {{ listen 80; server_name a.test;\n  location / {{ {location} }}\n }}\n}}\n"
@@ -307,9 +307,9 @@ fn review2_nginx_http_level_rules_are_inherited_and_checked() -> TestResult {
 /// Regression guard for over-refusal: a Debian/Ubuntu tree read from disk, where the
 /// stock `snippets/fastcgi-php.conf`, `fastcgi.conf` and `proxy_params` are expanded inline.
 #[test]
-fn review2_stock_debian_nginx_tree_from_disk_imports_cleanly() -> TestResult {
+fn stock_debian_nginx_tree_from_disk_imports_cleanly() -> TestResult {
     let dir = std::env::temp_dir().join(format!(
-        "miraserve-review2-nginx-tree-{}",
+        "miraserve-debian-nginx-tree-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -367,96 +367,96 @@ fn review2_stock_debian_nginx_tree_from_disk_imports_cleanly() -> TestResult {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r8_mig_apache_conditionals_handlers_and_unknown_directives_fail_closed() {
+fn apache_conditionals_handlers_and_unknown_directives_fail_closed() {
     let php = "<FilesMatch \\.php$>\nSetHandler \"proxy:unix:/run/php/php8.2-fpm.sock|fcgi://localhost\"\n</FilesMatch>\n";
     let cases: Vec<(&str, String)> = vec![
         (
-            "R8-MIG-2 <If> around ProxyPass",
+            "apache <If> around ProxyPass",
             "<Location /admin/>\n<If \"-R '10.0.0.0/8'\">\nProxyPass \"http://127.0.0.1:9000/admin/\"\n</If>\n</Location>".to_owned(),
         ),
         (
-            "R8-MIG-2 <If> around PHP handler",
+            "apache <If> around PHP handler",
             "<If \"-R '10.0.0.0/8'\">\n<FilesMatch \\.php$>\nSetHandler \"proxy:unix:/run/php/php8.2-fpm.sock|fcgi://localhost\"\n</FilesMatch>\n</If>".to_owned(),
         ),
         (
-            "R8-MIG-2 <IfDefine>",
+            "apache <IfDefine>",
             "<IfDefine ENABLE_ADMIN_PROXY>\nProxyPass /admin/ http://127.0.0.1:9000/admin/\n</IfDefine>".to_owned(),
         ),
         (
-            "R8-MIG-2 negated <IfModule>",
+            "apache negated <IfModule>",
             "<IfModule !mod_proxy_fcgi.c>\nProxyPass /x/ http://127.0.0.1:9001/\n</IfModule>".to_owned(),
         ),
         (
-            "R8-MIG-2 <Else>",
+            "apache <Else>",
             "<If \"%{HTTP_HOST} == 'a.test'\">\nHeader set X-A 1\n</If>\n<Else>\nProxyPass /e/ http://127.0.0.1:9002/\n</Else>".to_owned(),
         ),
         (
-            "R8-MIG-3 SetHandler none in <Directory>",
+            "apache SetHandler none in <Directory>",
             format!("{php}<Directory /var/www/a/uploads>\n<FilesMatch \\.php$>\nSetHandler none\n</FilesMatch>\n</Directory>"),
         ),
         (
-            "R8-MIG-3 SetHandler none in <Location>",
+            "apache SetHandler none in <Location>",
             format!("{php}<Location /uploads>\nSetHandler none\n</Location>"),
         ),
         (
-            "R8-MIG-3 SetHandler default-handler",
+            "apache SetHandler default-handler",
             format!("{php}<DirectoryMatch \"^/var/www/a/(uploads|cache)\">\nSetHandler default-handler\n</DirectoryMatch>"),
         ),
         (
-            "R8-MIG-3 RemoveHandler",
+            "apache RemoveHandler",
             format!("{php}<Location /uploads>\nRemoveHandler .php\n</Location>"),
         ),
         (
-            "R8-MIG-1 WSGIScriptAlias /",
+            "apache WSGIScriptAlias /",
             "WSGIScriptAlias / /var/www/a/app/wsgi.py".to_owned(),
         ),
         (
-            "R8-MIG-1 SetHandler cgi-script",
+            "apache SetHandler cgi-script",
             "<Directory /var/www/a/scripts>\nSetHandler cgi-script\n</Directory>".to_owned(),
         ),
-        ("R8-MIG-1 unknown directive", "Frobnicate On".to_owned()),
+        ("unknown directive", "Frobnicate On".to_owned()),
         (
-            "review: RequestHeader removes an identity header the upstream trusts",
+            "request identity header removal",
             "RequestHeader unset X-Remote-User\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "review: RequestHeader sets an X-Forwarded-* name MiraServe does not manage",
+            "forwarding header assignment",
             "RequestHeader set X-Forwarded-User \"%{REMOTE_USER}s\"\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "review: ProxyPass inside a positive <IfModule> may be dormant in the source",
+            "conditional proxy directive",
             "<IfModule mod_proxy.c>\nProxyPass /admin/ http://127.0.0.1:9000/admin/\n</IfModule>".to_owned(),
         ),
         (
-            "review 2: ServerAlias inside a positive <IfModule> may be dormant",
+            "ServerAlias inside a positive <IfModule> may be dormant",
             "<IfModule mod_alias.c>\nServerAlias other.test\n</IfModule>".to_owned(),
         ),
         (
-            "review 2: RequestHeader unset X-Forwarded-Host while the proxy adds it back",
+            "RequestHeader unset X-Forwarded-Host while the proxy adds it back",
             "RequestHeader unset X-Forwarded-Host\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "review 2: RequestHeader set X-Forwarded-Port is never sent by the proxy",
+            "RequestHeader set X-Forwarded-Port is not sent by the proxy",
             "RequestHeader set X-Forwarded-Port \"443\"\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "review 2: RequestHeader set X-Forwarded-Proto from a client header",
+            "RequestHeader set X-Forwarded-Proto from a client header",
             "RequestHeader set X-Forwarded-Proto \"%{X-Client-Proto}i\"\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "review 2: ProxyPreserveHost scoped to a section",
+            "ProxyPreserveHost scoped to a section",
             "<Location /app/>\nProxyPreserveHost On\nProxyPass http://127.0.0.1:3000/app/\n</Location>".to_owned(),
         ),
         (
-            "review: PHP handler inside a positive <IfModule>",
+            "conditional PHP handler",
             "<IfModule proxy_fcgi_module>\n<FilesMatch \\.php$>\nSetHandler \"proxy:unix:/run/php/php8.2-fpm.sock|fcgi://localhost\"\n</FilesMatch>\n</IfModule>".to_owned(),
         ),
         (
-            "R8-MIG-1 unknown container",
+            "apache unknown container",
             "<Frobnicate x>\nProxyPass /f/ http://127.0.0.1:9003/\n</Frobnicate>".to_owned(),
         ),
         (
-            "R8-MIG-8 AliasMatch",
+            "apache AliasMatch",
             "AliasMatch ^/private/(.*)$ /srv/other/$1".to_owned(),
         ),
     ];
@@ -467,15 +467,15 @@ fn r8_mig_apache_conditionals_handlers_and_unknown_directives_fail_closed() {
     // The same classes outside any <VirtualHost>.
     let global_cases: &[(&str, &str)] = &[
         (
-            "R8-MIG-1 global WSGIScriptAlias",
+            "apache global WSGIScriptAlias",
             "ServerName g.test\nDocumentRoot /srv/django\nWSGIScriptAlias / /srv/django/app/wsgi.py\n",
         ),
         (
-            "R8-MIG-2 global <If>",
+            "apache global <If>",
             "ServerName g.test\nDocumentRoot /var/www/g\n<If \"-R '10.0.0.0/8'\">\nProxyPass /admin/ http://127.0.0.1:9000/admin/\n</If>\n",
         ),
         (
-            "R8-MIG-3 global SetHandler none",
+            "apache global SetHandler none",
             "ServerName g.test\nDocumentRoot /var/www/g\n<Directory /var/www/g/uploads>\nSetHandler none\n</Directory>\n",
         ),
     ];
@@ -485,7 +485,7 @@ fn r8_mig_apache_conditionals_handlers_and_unknown_directives_fail_closed() {
 }
 
 #[test]
-fn r8_mig_apache_legitimate_configs_still_import_and_alias_prefixes_are_closed() -> TestResult {
+fn apache_supported_configs_import_and_alias_prefixes_are_closed() -> TestResult {
     let debian_default = "<VirtualHost *:80>\n\tServerAdmin webmaster@localhost\n\tDocumentRoot /var/www/html\n\tErrorLog ${APACHE_LOG_DIR}/error.log\n\tCustomLog ${APACHE_LOG_DIR}/access.log combined\n</VirtualHost>\n";
     let kdl = assert_clean("debian 000-default", debian_default, SourceFormat::Apache)?;
     assert!(kdl.contains("root \"/var/www/html\""), "{kdl}");
@@ -557,7 +557,7 @@ fn r8_mig_apache_legitimate_configs_still_import_and_alias_prefixes_are_closed()
         report
             .notes
             .iter()
-            .any(|n| n.message.contains("answers 404")),
+            .any(|n| n.message.contains("Generated a 404 route")),
         "the operator must be told the prefix is closed: {:?}",
         report.notes
     );
@@ -565,7 +565,7 @@ fn r8_mig_apache_legitimate_configs_still_import_and_alias_prefixes_are_closed()
 }
 
 #[test]
-fn r8_mig_4_apache_directory_include_with_subdir_or_dotfile_fails_closed() -> TestResult {
+fn apache_directory_include_with_subdir_or_dotfile_fails_closed() -> TestResult {
     let acl = "<Location /admin/>\nRequire ip 10.0.0.0/8\n</Location>\n";
     let vhost = "<VirtualHost *:80>\nServerName i.test\nProxyPass /admin/ http://127.0.0.1:9000/admin/\nInclude conf.d\n</VirtualHost>\n";
     for (label, rel) in [
@@ -574,7 +574,7 @@ fn r8_mig_4_apache_directory_include_with_subdir_or_dotfile_fails_closed() -> Te
         ("plain file", "conf.d/acl.conf"),
     ] {
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-r8-mig-4-{}-{}",
+            "miraserve-apache-dir-inc-{}-{}",
             label.replace(' ', "-"),
             std::process::id()
         ));
@@ -590,7 +590,7 @@ fn r8_mig_4_apache_directory_include_with_subdir_or_dotfile_fails_closed() -> Te
                 assert!(
                     report.security_downgrades.is_empty()
                         || !report.kdl.contains("route \"/admin/*\""),
-                    "R8-MIG-4 ({label}): /admin/ must never be emitted without its ACL:\n{}",
+                    "({label}): /admin/ must not be emitted without its ACL:\n{}",
                     report.kdl
                 );
                 !report.security_downgrades.is_empty()
@@ -600,7 +600,7 @@ fn r8_mig_4_apache_directory_include_with_subdir_or_dotfile_fails_closed() -> Te
         };
         assert!(
             refused,
-            "R8-MIG-4 ({label}): an ACL kept in an included directory must withhold /admin/"
+            "({label}): an ACL kept in an included directory must withhold /admin/"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -608,70 +608,70 @@ fn r8_mig_4_apache_directory_include_with_subdir_or_dotfile_fails_closed() -> Te
 }
 
 #[test]
-fn r8_mig_caddy_hide_redirects_and_unknown_directives_fail_closed() -> TestResult {
+fn caddy_hide_redirects_and_unknown_directives_fail_closed() -> TestResult {
     let refused: &[(&str, &str)] = &[
         (
-            "R8-MIG-5 file_server hide",
+            "caddy file_server hide",
             "a.test {\n  root * /srv/a\n  file_server {\n    hide secret.txt /root/private\n  }\n}\n",
         ),
         (
-            "R8-MIG-5 file_server unknown option",
+            "caddy file_server unknown option",
             "a.test {\n  root * /srv/a\n  file_server {\n    frobnicate on\n  }\n}\n",
         ),
         (
-            "review: file_server limited to one subtree must not become site-wide",
+            "subtree file server",
             "a.test {\n  root * /srv/a\n  file_server /public/*\n}\n",
         ),
         (
-            "review: file_server with a named matcher",
+            "named file-server matcher",
             "a.test {\n  root * /srv/a\n  @assets path /assets/*\n  file_server @assets\n}\n",
         ),
         (
-            "review: hide .well-known is not covered by the dotfile default",
+            "well-known directory rule",
             "a.test {\n  root * /srv/a\n  file_server {\n    hide .well-known\n  }\n}\n",
         ),
         (
-            "review: hide a file under .well-known",
+            "well-known file rule",
             "a.test {\n  root * /srv/a\n  file_server {\n    hide /srv/a/.well-known/.secret\n  }\n}\n",
         ),
         (
-            "review 2: file_server with its own matcher inside a handle",
+            "file_server with its own matcher inside a handle",
             "a.test {\n  root * /srv/a\n  handle /a/* {\n    file_server /a/public/*\n  }\n}\n",
         ),
         (
-            "review 2: hide pattern with ? can cover .well-known",
+            "hide pattern with ? can cover .well-known",
             "a.test {\n  root * /srv/a\n  file_server {\n    hide .well-know?\n  }\n}\n",
         ),
         (
-            "review 2: hide pattern with a bracket class",
+            "hide pattern with a bracket class",
             "a.test {\n  root * /srv/a\n  file_server {\n    hide .[w]ell-known\n  }\n}\n",
         ),
         (
-            "review 2: two document roots in one site",
+            "two document roots in one site",
             "a.test {\n  handle /a/* {\n    root * /srv/a\n    file_server\n  }\n  handle /b/* {\n    root * /srv/b\n    file_server\n  }\n}\n",
         ),
         (
-            "R8-MIG-1 respond",
+            "caddy respond",
             "a.test {\n  root * /srv/a\n  respond /health 200\n  file_server\n}\n",
         ),
         (
-            "R8-MIG-1 templates",
+            "caddy templates",
             "a.test {\n  root * /srv/a\n  templates\n  file_server\n}\n",
         ),
         (
-            "R8-MIG-1 unknown directive",
+            "unknown directive",
             "a.test {\n  root * /srv/a\n  frobnicate on\n  file_server\n}\n",
         ),
         (
-            "R8-MIG-7 rewrite everything",
+            "caddy rewrite everything",
             "a.test {\n  root * /srv/a\n  rewrite * /index.html\n  file_server\n}\n",
         ),
         (
-            "R8-MIG-7 redirect everything on a site with content",
+            "caddy redirect everything on a site with content",
             "a.test {\n  root * /srv/a\n  redir https://b.test{uri}\n  file_server\n}\n",
         ),
         (
-            "R8-MIG-7 redirect in front of a proxy with no document root",
+            "caddy redirect in front of a proxy with no document root",
             "a.test {\n  redir /backup/* /\n  reverse_proxy localhost:3000\n}\n",
         ),
     ];
@@ -734,19 +734,19 @@ fn r8_mig_caddy_hide_redirects_and_unknown_directives_fail_closed() -> TestResul
 }
 
 #[test]
-fn r8_mig_openlitespeed_contexts_and_htaccess_fail_closed() -> TestResult {
+fn openlitespeed_contexts_and_htaccess_fail_closed() -> TestResult {
     assert_refused(
-        "R8-MIG-9 autoLoadHtaccess",
+        "ols autoLoadHtaccess",
         "docRoot                   /var/www/o\nrewrite  {\n  enable                  1\n  autoLoadHtaccess        1\n}\n",
         SourceFormat::OpenLiteSpeed,
     );
     assert_refused(
-        "R8-MIG-1 unknown context option",
+        "ols unknown context option",
         "docRoot                   /var/www/o\ncontext /x/ {\n  frobnicate              1\n}\n",
         SourceFormat::OpenLiteSpeed,
     );
     assert_refused(
-        "R8-MIG-7 unknown context type",
+        "ols unknown context type",
         "docRoot                   /var/www/o\ncontext /x/ {\n  type                    frobnicate\n}\n",
         SourceFormat::OpenLiteSpeed,
     );
@@ -772,7 +772,7 @@ fn r8_mig_openlitespeed_contexts_and_htaccess_fail_closed() -> TestResult {
 /// An `https://` pool must stay HTTPS, a pool with Nginx's default `Host` (the pool
 /// name) cannot be reproduced, and WebSocket tunnelling is on only where the source enabled it.
 #[test]
-fn review3_nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
+fn nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
     let with_pool = |location: &str| {
         format!(
             "upstream tls_pool {{ server 10.0.0.5:8443; server 10.0.0.6:8443; }}\nserver {{ listen 80; server_name a.test;\n location / {{ {location} }}\n}}\n"
@@ -788,7 +788,7 @@ fn review3_nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
     );
     assert!(
         !kdl.contains("http://10.0.0."),
-        "a TLS pool must never be downgraded to plaintext:\n{kdl}"
+        "a TLS pool must not be downgraded to plaintext:\n{kdl}"
     );
 
     let plain_pool = with_pool("proxy_set_header Host $host; proxy_pass http://tls_pool;");
@@ -811,7 +811,7 @@ fn review3_nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
     let kdl = assert_clean("no upgrade rules", &no_rules, SourceFormat::Nginx)?;
     assert!(
         kdl.contains("allow-upgrades #false"),
-        "without the Upgrade/Connection pair the source never tunnels WebSockets:\n{kdl}"
+        "without the Upgrade/Connection pair the source does not tunnel WebSockets:\n{kdl}"
     );
     let suppressed = nginx_server(
         "location /api/ { proxy_http_version 1.1; proxy_set_header Connection \"\"; proxy_pass http://127.0.0.1:9000; }",
@@ -847,7 +847,7 @@ fn review3_nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
 /// exactly, and picks the transport and default `Host` from the upstream address.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn review3_caddy_file_server_exact_matchers_and_https_upstreams() -> TestResult {
+fn caddy_file_server_exact_matchers_and_https_upstreams() -> TestResult {
     let refused: &[(&str, &str)] = &[
         (
             "php_fastcgi without file_server would start serving static files",
@@ -878,7 +878,7 @@ fn review3_caddy_file_server_exact_matchers_and_https_upstreams() -> TestResult 
             "a.test {\n  reverse_proxy backend.internal:443\n}\n",
         ),
         (
-            "h2c upstream cannot be reproduced",
+            "h2c upstream requires manual configuration",
             "a.test {\n  reverse_proxy h2c://127.0.0.1:9000\n}\n",
         ),
         (
@@ -960,7 +960,7 @@ fn review3_caddy_file_server_exact_matchers_and_https_upstreams() -> TestResult 
 /// port 443 has no knowable transport, and `$connection_upgrade` is only what its `map` says.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn review4_caddy_nested_matchers_scoped_root_port_443_and_nginx_upgrade_map() -> TestResult {
+fn caddy_nested_matchers_scoped_root_port_443_and_nginx_upgrade_map() -> TestResult {
     // An inner matcher broader than its `handle` must not widen the route.
     let broader = "a.test {\n  handle /api/* {\n    reverse_proxy /* 127.0.0.1:9000\n  }\n}\n";
     let kdl = assert_clean(
@@ -988,7 +988,7 @@ fn review4_caddy_nested_matchers_scoped_root_port_443_and_nginx_upgrade_map() ->
     let kdl = assert_clean("disjoint matchers", disjoint, SourceFormat::Caddy)?;
     assert!(
         !kdl.contains("127.0.0.1:9000"),
-        "a backend that Caddy never reaches must not get a route:\n{kdl}"
+        "a backend that Caddy does not reach must not get a route:\n{kdl}"
     );
     assert!(kdl.contains("route \"/ok/*\" {"), "{kdl}");
 

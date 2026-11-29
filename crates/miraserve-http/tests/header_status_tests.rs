@@ -266,7 +266,7 @@ async fn asset_route_304_head_206_404_and_spa_fallback_with_site_no_cache() -> T
     assert_eq!(
         header_str(&hdrs_fb, "cache-control"),
         Some("no-cache"),
-        "SPA fallback must inherit site no-cache, never asset route immutable"
+        "SPA fallback must inherit site no-cache, not asset route immutable"
     );
     assert!(
         hdrs_fb.get("x-asset-route").is_none(),
@@ -461,7 +461,7 @@ async fn server_owned_headers_and_plain_http_stripping_remain_protected() -> Tes
     basic-auth "{users}" realm="Vault"
     headers {{
         remove "www-authenticate" status="401"
-        set "www-authenticate" "Basic realm=\"Spoof\"" status="4xx"
+        set "www-authenticate" "Basic realm=\"Override\"" status="4xx"
         remove "alt-svc" status="200 401 429"
         set "alt-svc" "h3=\":9999\"" status="2xx"
         remove "retry-after" status="429"
@@ -1382,7 +1382,7 @@ async fn static_try_files_fallback_pure_header_lookup_and_405_ownership() -> Tes
         set "x-site" "always"
     }}
     route "/index.html" {{
-        redirect "/never-run" status=301
+        redirect "/unused-redirect" status=301
         rate-limit requests=1 per="1m" burst=1
         headers {{
             set "x-r2-index" "owned" status="200 405"
@@ -1399,8 +1399,8 @@ async fn static_try_files_fallback_pure_header_lookup_and_405_ownership() -> Tes
         root "{rr}"
         try-files "{{path}}" "/index.html"
         headers {{
-            set "x-r1" "leaked"
-            set "x-r1-200" "leaked" status="200"
+            set "x-r1" "origin-only"
+            set "x-r1-200" "origin-only" status="200"
         }}
     }}
     route "/assets/*" {{
@@ -1413,35 +1413,35 @@ async fn static_try_files_fallback_pure_header_lookup_and_405_ownership() -> Tes
     route "/dir-fb/*" {{
         try-files "{{path}}" "/shell/" "=410"
         headers {{
-            set "x-r1" "leaked"
-            set "x-r1-405" "leaked" status="405"
+            set "x-r1" "origin-only"
+            set "x-r1-405" "origin-only" status="405"
         }}
     }}
     route "/dir-noslash/*" {{
         try-files "{{path}}" "/shell"
         headers {{
-            set "x-r1" "leaked"
+            set "x-r1" "origin-only"
         }}
     }}
     route "/file-fb/*" {{
         try-files "{{path}}" "/index.html" "=410"
         headers {{
-            set "x-r1" "leaked"
-            set "x-r1-405" "leaked" status="405"
+            set "x-r1" "origin-only"
+            set "x-r1-405" "origin-only" status="405"
         }}
     }}
     route "/lit/*" {{
         try-files "/index.html"
         headers {{
-            set "x-r1" "leaked"
-            set "x-r1-405" "leaked" status="405"
+            set "x-r1" "origin-only"
+            set "x-r1-405" "origin-only" status="405"
         }}
     }}
     route "/unowned-fb/*" {{
         try-files "{{path}}" "/unowned.html" "=410"
         headers {{
-            set "x-r1" "leaked"
-            set "x-r1-405" "leaked" status="405"
+            set "x-r1" "origin-only"
+            set "x-r1-405" "origin-only" status="405"
         }}
     }}
 "#,
@@ -1555,19 +1555,19 @@ async fn dot_segment_try_files_fallback_finds_normalized_header_owner() -> TestR
     route "/app/*" {
         try-files "{path}" "/./version.json"
         headers {
-            set "x-app" "leaked"
+            set "x-app" "origin-only"
         }
     }
     route "/app-post/*" {
         try-files "{path}" "/./version.json" "=410"
         headers {
-            set "x-app" "leaked"
+            set "x-app" "origin-only"
         }
     }
     route "/dir-dot/*" {
         try-files "{path}" "/./shell/."
         headers {
-            set "x-app" "leaked"
+            set "x-app" "origin-only"
         }
     }
 "#,

@@ -2161,7 +2161,7 @@ impl std::fmt::Display for IpText {
 const ACCESS_LOG_INLINE_CAP: usize = 192;
 
 /// Independently owned, already redacted and escaped string fields of an [`AccessLogRecord`]
-/// packed into a single inline buffer when `<= 192` bytes (zero heap allocations on the common
+/// packed into a single inline buffer when `<= 192` bytes (stored inline without heap allocation on the common
 /// path) or a single contiguous `String` when longer.
 enum AccessLogStrings {
     Inline {
@@ -2702,8 +2702,7 @@ impl ConnWriteTracker {
             let delivery = if !transport_ok || !entry.body_complete {
                 TransportDelivery::Failed
             } else if entry.record.proto == "h2" {
-                // On multiplexed HTTP/2, a connection-wide socket flush
-                // does not confirm per-stream `END_STREAM` delivery or rule out a post-EOF reset.
+                // Record a completed HTTP/2 body and connection flush as UnconfirmedMultiplexed.
                 TransportDelivery::UnconfirmedMultiplexed
             } else {
                 TransportDelivery::Confirmed
@@ -3679,7 +3678,7 @@ impl<I> WriteGuardedIo<I> {
             }
             return Some(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "client response write idle timeout elapsed (R7-DOS-1)",
+                "client response write idle timeout elapsed",
             ));
         }
         if self.min_response_rate_bps > 0
@@ -3702,7 +3701,7 @@ impl<I> WriteGuardedIo<I> {
             }
             return Some(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "client response send rate below min-response-rate-bps (R7-DOS-1)",
+                "client response send rate below min-response-rate-bps",
             ));
         }
         None
@@ -4927,9 +4926,12 @@ site "pending.example.test" {
             out.contains("referer=\"https://app.example/cb?token=[REDACTED]\""),
             "{out}"
         );
-        assert!(!out.contains("uripw"), "leaked URI secret: {out}");
-        assert!(!out.contains("refpw"), "leaked Referer secret: {out}");
-        assert!(!out.contains("supersecret-auth"), "leaked Auth: {out}");
+        assert!(!out.contains("uripw"), "URI secret not redacted: {out}");
+        assert!(!out.contains("refpw"), "Referer secret not redacted: {out}");
+        assert!(
+            !out.contains("supersecret-auth"),
+            "Authorization value not redacted: {out}"
+        );
         Ok(())
     }
 
@@ -5411,8 +5413,7 @@ site "pending.example.test" {
     /// `handle_redirect_listener_request_with_upgrade` pipeline future.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn m015_intersection_6_boxed_service_future_and_pipeline_sizes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn boxed_service_future_and_pipeline_sizes() -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
 
         use http::{Request, Response, StatusCode, Version};
@@ -5606,7 +5607,7 @@ site "future.example.test" {
         drop(redirect_fut);
 
         println!(
-            "M015_FUTURE_SIZES outer_service={outer_size} pipeline_tracked={pipeline_size} redirect_pipeline={redirect_size} limit={SERVICE_FUTURE_MAX_BYTES}"
+            "FUTURE_SIZES outer_service={outer_size} pipeline_tracked={pipeline_size} redirect_pipeline={redirect_size} limit={SERVICE_FUTURE_MAX_BYTES}"
         );
         assert!(
             outer_size <= SERVICE_FUTURE_MAX_BYTES,
@@ -6231,7 +6232,7 @@ site "h2it-reset.example.test" {{
     }
 
     #[test]
-    fn p1_b_offloaded_access_log_queue_bounds_and_drops_oldest() {
+    fn offloaded_access_log_queue_bounds_and_drops_oldest() {
         use super::OffloadAccessLogItem;
         use super::offload_queue::OffloadLogQueue;
 
@@ -6277,7 +6278,7 @@ site "h2it-reset.example.test" {{
     }
 
     #[test]
-    fn p1_c_select_h2_exec_mode_rules() {
+    fn select_h2_exec_mode_rules() {
         use super::{H2ExecMode, select_h2_exec_mode};
 
         let no_h2 = select_h2_exec_mode(false, false, false);
@@ -6286,7 +6287,7 @@ site "h2it-reset.example.test" {{
         assert_eq!(no_h2_static.mode, H2ExecMode::Spawned);
 
         // A configuration with no static work has nothing that would run in-task, so it
-        // selects Spawned (`TokioExecutor`, zero overhead, exact v0.1.4) on every platform/kernel.
+        // selects Spawned (`TokioExecutor`, exact v0.1.4) on every platform/kernel.
         let h2_proxy = select_h2_exec_mode(true, false, false);
         assert_eq!(h2_proxy.mode, H2ExecMode::Spawned);
         assert!(

@@ -138,7 +138,7 @@ async fn redirect_routes_send_the_configured_status_and_location() -> TestResult
 }
 
 #[tokio::test]
-async fn request_cannot_change_the_redirect_host() -> TestResult {
+async fn request_does_not_change_the_redirect_host() -> TestResult {
     let (cfg, _) = parse_kdl("redirects.kdl", CONFIG)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     for uri in [

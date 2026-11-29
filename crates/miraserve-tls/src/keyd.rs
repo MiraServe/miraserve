@@ -55,7 +55,7 @@ fn ensure_keyd_socket_parent(parent: &Path) -> Result<(), TlsError> {
         let trusted_owner = md.uid() == 0 || md.uid() == process_effective_uid();
         if !trusted_owner {
             return Err(TlsError::KeyLoad(format!(
-                "refusing keyd Unix socket in sticky directory '{}' owned by uid {}: its owner can replace the socket; use a private runtime directory",
+                "refusing keyd Unix socket in sticky directory '{}' owned by uid {}. Use a private runtime directory.",
                 parent.display(),
                 md.uid()
             )));
@@ -257,7 +257,7 @@ pub enum KeydEndpoint {
     /// Restricted local Unix domain socket (`0600` permissions in `0700` dir + `peer_cred` UID check).
     #[cfg(unix)]
     Unix(PathBuf),
-    /// Strictly loopback TCP socket (`127.0.0.1:<port>` or `[::1]:<port>`) with mandatory HMAC-SHA256 auth.
+    /// Strictly loopback TCP socket (`127.0.0.1:<port>` or `[::1]:<port>`) with HMAC-SHA256 auth.
     LoopbackTcp(SocketAddr),
 }
 
@@ -824,8 +824,8 @@ pub struct KeydServer;
 impl KeydServer {
     /// Starts a `miraserve-keyd` signing daemon listening on `endpoint`.
     ///
-    /// For [`KeydEndpoint::LoopbackTcp`], automatically reads `MIRASERVE_KEYD_AUTH_SECRET`
-    /// or generates a fresh CSPRNG 32-byte auth secret so TCP IPC is NEVER unauthenticated.
+    /// Loopback TCP uses a 32-byte authentication secret read from `MIRASERVE_KEYD_AUTH_SECRET`
+    /// or generated at startup.
     ///
     /// # Errors
     /// Returns [`TlsError`] if binding the Unix socket or loopback TCP listener fails.
@@ -1116,8 +1116,8 @@ impl KeydServer {
                                             continue;
                                         }
                                         // Bounded short wait on Unix signing pool permits
-                                        // (matching TCP) so legitimate >128 bursts queue briefly
-                                        // instead of instant drop!
+                                        // (matching TCP) so >128 bursts queue briefly
+                                        // instead of dropping immediately.
                                         let Ok(queue_permit) =
                                             Arc::clone(&unix_queue_sem).try_acquire_owned()
                                         else {
@@ -1253,7 +1253,7 @@ async fn handle_keyd_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // Perform mandatory HMAC-SHA256 challenge-response handshake when auth_secret is configured
+    // Perform HMAC-SHA256 challenge-response handshake when auth_secret is configured
     // (Unix sockets with optional secret; LoopbackTcp authenticates via `authenticate_keyd_peer`
     // under the pre-auth semaphore before acquiring a main signing slot).
     if let Some(secret) = &auth_secret
@@ -1429,11 +1429,9 @@ impl PooledKeydStream {
     }
 }
 
-/// Bounded pool of already-authenticated persistent worker->keyd IPC connections.
+/// Bounded pool of persistent worker->keyd IPC connections.
 ///
-/// Reusing authenticated sockets avoids a new TCP/Unix connect and HMAC pre-auth roundtrip on
-/// every TLS handshake, so legitimate handshakes continue uninterrupted even during local
-/// unauthenticated pre-auth floods.
+/// The pool reuses authenticated worker connections.
 #[derive(Default)]
 struct KeydConnPool {
     idle: Mutex<Vec<(PooledKeydStream, Instant)>>,
@@ -1989,18 +1987,16 @@ mod tests {
     /// ancestry (`/run/miraserve-keyd` under non-shared root `/run`), and rejects any private
     /// directory placed beneath a shared or sticky ancestor (such as `/tmp/untrusted-dir`).
     #[test]
-    fn r6_keyd_server_uid_and_parent_dir_checks() -> Result<(), Box<dyn std::error::Error>> {
+    fn keyd_server_uid_and_parent_dir_checks() -> Result<(), Box<dyn std::error::Error>> {
         // Independent of the caller's umask (Ubuntu's default `0002` makes fixtures `0775`).
         let _ = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o022));
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let base = std::env::temp_dir().join(format!(
-            "miraserve-r6-keyd-uid-{}-{nanos}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("miraserve-keyd-uid-{}-{nanos}", std::process::id()));
         let shared = base.join("shared");
-        let private_under_shared = shared.join("attacker-private");
+        let private_under_shared = shared.join("other-private");
         let private = base.join("private");
         std::fs::create_dir_all(&private_under_shared)?;
         std::fs::create_dir_all(&private)?;

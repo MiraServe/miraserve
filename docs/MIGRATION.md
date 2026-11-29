@@ -1,6 +1,6 @@
 # Migrating to MiraServe (`miraserve import`)
 
-MiraServe includes a built-in, fail-closed configuration migrator (`miraserve import`) for transitioning existing **Nginx**, **Caddy**, **Apache HTTP Server**, and **OpenLiteSpeed** deployments to validated MiraServe KDL.
+MiraServe includes a built-in configuration migrator (`miraserve import`) for transitioning existing **Nginx**, **Caddy**, **Apache HTTP Server**, and **OpenLiteSpeed** deployments to validated MiraServe KDL.
 
 ---
 
@@ -21,14 +21,14 @@ Supported `--from` values: `auto` (default), `nginx`, `caddy`, `apache`, `openli
 
 ---
 
-## 2. Fail-Closed Security Downgrade Protection
+## 2. Security Downgrade Handling
 
 `miraserve import` checks for security controls in the source configuration (such as `auth_basic`, `allow`/`deny` IP ACLs, `Require`, `basicauth`/`forward_auth`, `limit_req`, ModSecurity/`crowdsec`/`coraza_waf`, client mTLS directives, untranslated browser security headers such as `Content-Security-Policy`, PHP sites lacking a `*.php` FastCGI route, blocking `return`/`RewriteRule` rules, prefix-stripping `proxy_pass`/`ProxyPass`/`handle_path`/`uri strip_prefix`, and unexpanded non-stock `include` files):
 
-- If any detected security control cannot be translated 1:1 into MiraServe KDL, **`miraserve import` exits non-zero and refuses to write `--output`** so you never accidentally expose a previously protected route.
-- When importing from a file on disk (`miraserve import /path/to/config`), Nginx `include` and Apache `Include`/`IncludeOptional` directives targeting regular files or single-directory globs confined strictly inside the configuration tree (bounded depth, file count, byte cap, and cycle checks) are **expanded and inspected** directly — including Apache `ports.conf`, `conf.d/*.conf`, and `sites-enabled/*.conf`. When reading from stdin (`-`) or when an include target is not readable inside the config tree, only canonical case-sensitive non-ACL stock parameter/TLS snippets (such as `/etc/nginx/mime.types`, `/etc/nginx/snippets/fastcgi-php.conf`, `/etc/letsencrypt/options-ssl-nginx.conf`, and `/etc/letsencrypt/options-ssl-apache.conf`) are skipped as assumed safe and recorded in the migration notes. Any other unread `include` (including `conf.d/*.conf`, `sites-enabled/*`, and unread `ports.conf` with wildcard `<VirtualHost *:port>`) fails closed.
-- Passing `--allow-insecure` overrides fail-closed refusal and **emits blocked sites/routes** into the generated KDL (tagged with `// INSECURE: emitted despite <directive> (line N)` above each affected site and listed in `insecure_sites_emitted` in `--format json`). Any location-scoped blocker that overlaps an emitted catch-all route or static `root` fallback marks the entire site insecure. Use `--allow-insecure` strictly for offline inspection and re-implement all listed controls before deploying.
-- `--output` never overwrites an existing file unless `--force` is explicitly provided.
+- By default, the CLI withholds output when the importer reports an untranslatable security control.
+- When importing from a file on disk (`miraserve import /path/to/config`), Nginx `include` and Apache `Include`/`IncludeOptional` directives targeting regular files or single-directory globs inside the configuration tree (bounded depth, file count, byte cap, and cycle checks) are **expanded and inspected** directly — including Apache `ports.conf`, `conf.d/*.conf`, and `sites-enabled/*.conf`. The importer records recognized stock parameter, TLS and module include paths in its notes. For an unread Apache `ports.conf`, supply a matching `Listen` directive for each wildcard virtual-host port or import the configuration tree from disk.
+- Use `--allow-insecure` to inspect a draft of the sites and routes the importer can render. In the generated KDL, `// INSECURE: emitted despite …` identifies a retained site with a recorded site blocker. The JSON report lists the marked sites in `insecure_sites_emitted`. Any location-scoped blocker that overlaps an emitted catch-all route or static `root` fallback marks the entire site in that list. Port the listed directives before deployment.
+- `--output` refuses to overwrite an existing file unless `--force` is explicitly provided.
 
 ---
 
@@ -43,7 +43,7 @@ miraserve import /etc/nginx/sites-enabled/wordpress.conf --from nginx -o wordpre
 | Nginx Directive | MiraServe Equivalent |
 | :--- | :--- |
 | `listen 443 ssl http2;` | `listen ":443" protocols="h3,h2,h1"` (dual-stack IPv4+IPv6 + TLS 1.3 + PQC `X25519MLKEM768`) |
-| `listen 127.0.0.1:8080;` | `listen "127.0.0.1:8080"` (loopback bind preserved; never widened to `0.0.0.0`) |
+| `listen 127.0.0.1:8080;` | `listen "127.0.0.1:8080"` (loopback bind preserved) |
 | `server_name example.com;` | `site "example.com" { ... }` |
 | `root /var/www/site;` | `root "/var/www/site"` (confined via `cap-std` / `openat2 RESOLVE_BENEATH`) |
 | `try_files $uri $uri/ /index.php?$args;` | `try-files "{path}" "{path}/" "/index.php?{query}"` |
@@ -73,10 +73,10 @@ miraserve import /etc/apache2/sites-enabled/000-default.conf --from apache -o mi
 
 - `ServerName` / `ServerAlias` map to `site` blocks; `DocumentRoot` maps to `root`. Non-routable `ServerAdmin` placeholders (such as `webmaster@localhost` or `root@localhost`) are skipped rather than emitting invalid ACME config.
 - `ProxyPass` maps to `reverse-proxy` routes; `SetHandler "proxy:unix:...|fcgi://..."` maps to `fastcgi-pass`.
-- `<VirtualHost *:port>` resolves strictly against matching `Listen` directives so loopback-bound `Listen 127.0.0.1:8080` sites are never silently widened onto public ports.
+- `<VirtualHost *:port>` resolves strictly against matching `Listen` directives so loopback-bound `Listen 127.0.0.1:8080` sites stay on their configured loopback address.
 - `.htaccess` files are **not** interpreted at runtime (by design — eliminates per-request filesystem traversal and hidden policy overrides). Move any required rewrite or access rules explicitly into KDL routes and presets.
 - `mod_php` (in-process PHP) is intentionally unsupported; switch to isolated `php-fpm` over a Unix socket (`fastcgi-pass "unix:/run/php/php8.3-fpm.sock"`).
-- **Default static script refusal:** Even without a `fastcgi-pass` route, MiraServe's static server refuses `.php`, `.phtml`, `.phar`, `.phps`, `.php5`, `.php7`, `.php8`, `.pht`, `.phpt`, and `.inc` (plus `.gz`/`.br`/`.zst` compressed copies and multi-hop symlinks to them) with `404` so misconfigured sites never leak PHP source. This safety floor cannot be turned off on static routes.
+- **Default static script refusal:** Even without a `fastcgi-pass` route, MiraServe's static server refuses `.php`, `.phtml`, `.phar`, `.phps`, `.php5`, `.php7`, `.php8`, `.pht`, `.phpt`, and `.inc` (plus `.gz`/`.br`/`.zst` compressed copies and multi-hop symlinks to them) with `404`. Static routes apply this rule unconditionally.
 
 ### 3.4 OpenLiteSpeed (`vhconf.conf` / `httpd_config.conf`)
 

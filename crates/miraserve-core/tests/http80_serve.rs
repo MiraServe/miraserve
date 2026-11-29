@@ -350,11 +350,11 @@ site "redir.example.test" {{
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(
         resp.headers().get(STRICT_TRANSPORT_SECURITY).is_none(),
-        "plain HTTP must never emit Strict-Transport-Security"
+        "plain HTTP must not emit Strict-Transport-Security"
     );
     assert!(
         resp.headers().get(ALT_SVC).is_none(),
-        "plain HTTP must never emit Alt-Svc"
+        "plain HTTP must not emit Alt-Svc"
     );
     assert_eq!(
         resp.headers()
@@ -420,7 +420,7 @@ site "redir.example.test" {{
         .send_request(
             Request::builder()
                 .uri("/")
-                .header(HOST, "unknown.attacker.test")
+                .header(HOST, "unknown.unlisted.test")
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
@@ -509,7 +509,7 @@ date: <DATE>\r\n\r\n"
     assert_eq!(
         h2_serve_resp.status(),
         StatusCode::PERMANENT_REDIRECT,
-        "h2c request for an http \"serve\" site must never be served; expected v0.1.2 308"
+        "h2c request for an http \"serve\" site must not be served; expected v0.1.2 308"
     );
     assert_eq!(
         h2_serve_resp
@@ -523,7 +523,7 @@ date: <DATE>\r\n\r\n"
     let h2_unknown = h2_sender
         .send_request(
             Request::builder()
-                .uri("http://unknown.attacker.test/")
+                .uri("http://unknown.unlisted.test/")
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
@@ -690,7 +690,7 @@ async fn plain_http_basic_auth_returns_403_without_challenge_or_credential_evalu
     let root = TempDir::new("basic-auth")?;
     let auth_dir = TempDir::new("htpasswd")?;
     fs::write(root.path.join("secret.txt"), b"top-secret-content")?;
-    fs::write(root.path.join("403.html"), b"CUSTOM-SITE-403-MUST-NOT-LEAK")?;
+    fs::write(root.path.join("403.html"), b"CUSTOM-SITE-403-SENTINEL")?;
 
     let users_path = auth_dir.path.join("users");
     fs::write(&users_path, HTPASSWD_ANN_S3CRET)?;
@@ -715,13 +715,13 @@ site "members.example.test" {{
     http "serve"
     basic-auth "{users_str}" realm="Members"
     headers {{
-        set "WWW-Authenticate" "Basic realm=\"SiteInjected\""
+        set "WWW-Authenticate" "Basic realm=\"SiteRule\""
     }}
     error-pages {{ page 403 "/403.html" }}
     root "{root_str}"
     route "/secret.txt" {{
         headers {{
-            set "WWW-Authenticate" "Basic realm=\"RouteInjected\""
+            set "WWW-Authenticate" "Basic realm=\"RouteRule\""
         }}
         root "{root_str}"
         static
@@ -754,7 +754,7 @@ site "members.example.test" {{
     );
     let body = String::from_utf8(no_creds.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
-        !body.contains("CUSTOM-SITE-403-MUST-NOT-LEAK"),
+        !body.contains("CUSTOM-SITE-403-SENTINEL"),
         "plain-HTTP basic-auth 403 must serve the standard built-in error page, got: {body}"
     );
     assert!(!body.contains("top-secret-content"));
@@ -832,7 +832,7 @@ async fn plain_http_basic_auth_with_credentials_opt_in_throttles_and_reverts_on_
     let root = TempDir::new("basic-auth-optin")?;
     let auth_dir = TempDir::new("htpasswd-optin")?;
     fs::write(root.path.join("secret.txt"), b"top-secret-optin")?;
-    fs::write(root.path.join("403.html"), b"CUSTOM-SITE-403-MUST-NOT-LEAK")?;
+    fs::write(root.path.join("403.html"), b"CUSTOM-SITE-403-SENTINEL")?;
 
     let users_path = auth_dir.path.join("users");
     fs::write(&users_path, HTPASSWD_ANN_S3CRET)?;
@@ -978,7 +978,7 @@ site "members-plain.example.test" {{
             Some("no-store")
         );
         let body = String::from_utf8(refused.into_body().collect().await?.to_bytes().to_vec())?;
-        assert!(!body.contains("CUSTOM-SITE-403-MUST-NOT-LEAK"));
+        assert!(!body.contains("CUSTOM-SITE-403-SENTINEL"));
         assert!(!body.contains("top-secret-optin"));
     }
 
@@ -1462,7 +1462,7 @@ date: <DATE>\r\n\
         // 3. 421 Misdirected Request (unknown host) — exact v0.1.2 wire bytes.
         let raw_421 = raw_tcp_exchange(
             http_addr,
-            b"GET / HTTP/1.1\r\nHost: unknown.attacker.test\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: unknown.unlisted.test\r\nConnection: close\r\n\r\n",
         )
         .await?;
         assert_eq!(
@@ -1481,7 +1481,7 @@ date: <DATE>\r\n\
 \r\n\
 421 Misdirected Request\n\
 \n\
-The request for unknown.attacker.test was sent over a connection that isn\u{2019}t configured for it.\n\
+The request for unknown.unlisted.test was sent over a connection that isn\u{2019}t configured for it.\n\
 Request ID: <REQUEST_ID>\n",
             "421 mismatch (include_serve_site={include_serve_site})"
         );
@@ -1766,11 +1766,11 @@ server {{
 site "mcp.example.test" {{
     {http_line}
     headers {{
-        set "WWW-Authenticate" "Bearer realm=\"SiteInjected\""
+        set "WWW-Authenticate" "Bearer realm=\"SiteRule\""
     }}
     route "/mcp/*" {{
         headers {{
-            set "WWW-Authenticate" "Bearer realm=\"RouteInjected\""
+            set "WWW-Authenticate" "Bearer realm=\"RouteRule\""
         }}
         mcp-gateway upstream="http://{up_addr}" {{
             oauth-resource-metadata #true

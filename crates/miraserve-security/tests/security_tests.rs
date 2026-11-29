@@ -22,7 +22,7 @@ use miraserve_security::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn anti_smuggling_rejects_cl_te_duplicate_cl_obfuscated_te_and_host_mismatch() -> TestResult {
+fn framing_validation_rejects_cl_te_duplicate_cl_obfuscated_te_and_host_mismatch() -> TestResult {
     let limits = LimitsConfig::default();
 
     // Valid HTTP/1.1 request passes
@@ -164,7 +164,7 @@ impl Body for TwoChunks {
 }
 
 #[test]
-fn flood_guard_blocks_rapid_reset_and_bounded_body_blocks_oversize() {
+fn connection_reset_limit_and_bounded_body_enforce_caps() {
     let limits = LimitsConfig {
         max_h2_rst_stream_per_sec: 3,
         max_body_bytes: ByteSize::from_bytes(10),
@@ -177,7 +177,7 @@ fn flood_guard_blocks_rapid_reset_and_bounded_body_blocks_oversize() {
     assert!(guard.record_stream_reset_at(t0));
     assert!(
         !guard.record_stream_reset_at(t0),
-        "4th RST_STREAM/sec must trigger flood guard"
+        "4th RST_STREAM/sec must trigger reset limit"
     );
     // Next 1-second window resets budget
     assert!(guard.record_stream_reset_at(t0 + Duration::from_secs(1)));
@@ -200,12 +200,12 @@ fn flood_guard_blocks_rapid_reset_and_bounded_body_blocks_oversize() {
 }
 
 #[test]
-fn wordpress_hardened_preset_blocks_exploits_and_rate_limits_wp_login() {
+fn wordpress_hardened_preset_blocks_disallowed_paths_and_rate_limits_wp_login() {
     let guard = SitePresetGuard::new(SitePreset::WordpressHardened);
     let ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
     let headers = HeaderMap::new();
 
-    // Legitimate front-end paths allowed
+    // Allowed front-end paths
     assert_eq!(
         guard.evaluate(&Method::GET, "/2026/hello-world/", &headers, ip),
         PresetVerdict::Allow
@@ -308,7 +308,7 @@ impl Body for PendingForeverBody {
 }
 
 #[tokio::test]
-async fn bounded_body_wakes_and_terminates_completely_stalled_slowloris_peer() -> TestResult {
+async fn bounded_body_times_out_an_idle_peer() -> TestResult {
     let limits = LimitsConfig::default();
     let timeouts = TimeoutsConfig {
         min_body_rate_bps: 1024,
@@ -461,7 +461,7 @@ impl Body for BurstThenStallBody {
 /// - `ConnectionFloodGuard::record_bad_request_at` decays strikes across 60s windows
 /// - Header-keyed GCRA rate limiter enforces a per-IP baseline alongside header keys.
 #[tokio::test]
-async fn wave3_slowloris_sliding_window_bad_req_decay_and_header_rl_baseline() -> TestResult {
+async fn body_rate_window_and_header_limits() -> TestResult {
     let limits = LimitsConfig::default();
     let timeouts = TimeoutsConfig {
         min_body_rate_bps: 1024,
@@ -521,17 +521,17 @@ async fn wave3_slowloris_sliding_window_bad_req_decay_and_header_rl_baseline() -
         ip_ceiling_multiplier: None,
         max_keys_per_ip: None,
     });
-    let attacker_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
+    let rotating_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
     for idx in 0..2_u32 {
         let mut h = HeaderMap::new();
         h.insert("x-api-key", HeaderValue::from_str(&format!("rand-{idx}"))?);
-        assert!(hdr_rl.check_request_at(attacker_ip, &h, None, t0).allowed);
+        assert!(hdr_rl.check_request_at(rotating_ip, &h, None, t0).allowed);
     }
     let mut h_rot = HeaderMap::new();
     h_rot.insert("x-api-key", HeaderValue::from_static("rand-brand-new"));
     assert!(
         !hdr_rl
-            .check_request_at(attacker_ip, &h_rot, None, t0)
+            .check_request_at(rotating_ip, &h_rot, None, t0)
             .allowed,
         "rotating random header value from same IP must hit per-IP baseline 429"
     );
@@ -599,7 +599,7 @@ impl Body for ChannelBody {
 ///   without double-charging the per-IP bucket while still blocking random-header rotation
 /// - `validate_request_framing` allows `%2F` within segments while still rejecting `..%2F` / `%5C`
 #[tokio::test]
-async fn round3_bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash() -> TestResult {
+async fn bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash() -> TestResult {
     let limits = LimitsConfig::default();
     let timeouts = TimeoutsConfig {
         min_body_rate_bps: 1024,
@@ -637,7 +637,7 @@ async fn round3_bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash(
     let f2 = std::future::poll_fn(|cx| Pin::new(&mut backpressured).poll_frame(cx)).await;
     assert!(
         matches!(f2, Some(Ok(_))),
-        "upstream consumer back-pressure must NEVER be charged as client SlowBodyRate: {f2:?}"
+        "upstream consumer back-pressure must not be charged as client SlowBodyRate: {f2:?}"
     );
 
     // 3. Three distinct tenants behind ONE shared corporate NAT IP (burst=3) each get
@@ -669,7 +669,7 @@ async fn round3_bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash(
     let mut h_new = HeaderMap::new();
     h_new.insert(
         "x-api-key",
-        HeaderValue::from_static("tenant-brand-new-flood"),
+        HeaderValue::from_static("tenant-brand-new-burst"),
     );
     assert!(
         !nat_rl
@@ -701,7 +701,7 @@ async fn round3_bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash(
             .body(())?;
         assert!(
             validate_request_framing(&evil_req, &limits).is_err(),
-            "traversal/escape {evil_uri} must STILL be rejected globally"
+            "dotdot path {evil_uri} must be rejected globally"
         );
     }
 
@@ -728,7 +728,7 @@ impl Body for StaticErrBody {
 /// `%uXXXX` and overlong/invalid UTF-8 rejection, and `_` in `Host` headers.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestResult {
+async fn header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestResult {
     // 1a. Idle expiry: keys registered in window 0 expire when idle in window 1, so they
     //     MUST re-pass per-IP admission (no free multiplication across windows!).
     let rl = GcraRateLimiter::from_config(&RateLimitConfig {
@@ -761,7 +761,7 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
     h_extra.insert("x-api-key", HeaderValue::from_static("win1-extra"));
     assert!(
         !rl.check_request_at(ip, &h_extra, None, t1).allowed,
-        "expired keys from window 0 must NOT bypass per-IP admission in window 1"
+        "expired keys from window 0 must not exceed per-IP admission in window 1"
     );
 
     // 1b. Active-key cap + unconditional per-IP 10x ceiling: keeping keys alive continuously
@@ -775,7 +775,7 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
         ip_ceiling_multiplier: None,
         max_keys_per_ip: Some(10),
     });
-    let attacker = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)));
+    let rotating_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)));
     let mut cur_t = Instant::now();
     let mut admitted_keys = 0_u32;
     for batch in 0..5_u32 {
@@ -783,14 +783,14 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
         for prev in 0..admitted_keys {
             let mut h = HeaderMap::new();
             h.insert("x-api-key", HeaderValue::from_str(&format!("k-{prev}"))?);
-            let _ = rl2.check_request_at(attacker, &h, None, cur_t);
+            let _ = rl2.check_request_at(rotating_ip, &h, None, cur_t);
         }
         // Try to register 3 brand-new keys in this period.
         for offset in 0..3_u32 {
             let id = batch * 3 + offset;
             let mut h = HeaderMap::new();
             h.insert("x-api-key", HeaderValue::from_str(&format!("k-{id}"))?);
-            if rl2.check_request_at(attacker, &h, None, cur_t).allowed {
+            if rl2.check_request_at(rotating_ip, &h, None, cur_t).allowed {
                 admitted_keys = admitted_keys.saturating_add(1);
             }
         }
@@ -799,9 +799,9 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
         cur_t += Duration::from_secs(60);
     }
     assert!(
-        rl2.tracked_active_key_count_for_ip(attacker, cur_t) <= 10,
+        rl2.tracked_active_key_count_for_ip(rotating_ip, cur_t) <= 10,
         "per-IP active header keys must remain capped via LRU eviction (got {}, admitted {admitted_keys})",
-        rl2.tracked_active_key_count_for_ip(attacker, cur_t)
+        rl2.tracked_active_key_count_for_ip(rotating_ip, cur_t)
     );
 
     // 2. `min_body_rate_bps == 0` MUST STILL enforce `body_idle_timeout`!
@@ -887,7 +887,7 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_err(),
-            "R4-PRX-1: {evil} must be rejected globally"
+            "{evil} must be rejected globally"
         );
     }
 
@@ -907,7 +907,7 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
 
 /// Shared-NAT rate limiting, concurrent active-key caps, body-guard pause/duration, and UTF-8 framing checks:
 /// - 50 shared-NAT users (quota 100/min, burst 10, 12 req/min each) with idle keys
-///   returning well after `tat` drains (`45s < 60s` idle TTL) get 100% admission without touching
+///   returning well after `tat` drains (`45s < 60s` idle TTL) get full admission without touching
 ///   per-IP new-key admission; header-less traffic is isolated; rotating keys are still capped.
 /// - 16 concurrent threads racing against `max_keys_per_ip = 5` never exceed 5 active
 ///   keys and leave zero ghost keys in `header_shards`.
@@ -917,8 +917,8 @@ async fn round4_header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -
 /// - Legacy ISO-8859-1 `/fichier%E9.pdf` passes framing; overlong UTF-8 & surrogates fail.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_uri()
--> TestResult {
+async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_uri() -> TestResult
+{
     // 1. 50 users behind ONE NAT IP (quota 100/min, burst 10, 12 req/min = 1 req / 5s).
     let nat_rl = GcraRateLimiter::from_config(&RateLimitConfig {
         requests: 100,
@@ -965,12 +965,12 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
     }
     assert_eq!(
         steady_allowed, steady_total,
-        "R5-RL-1: all {steady_total} shared-NAT requests below quota must succeed (got {steady_allowed})"
+        "all {steady_total} shared-NAT requests below quota must succeed (got {steady_allowed})"
     );
 
     // Explicit idle-key comeback test: exhaust header-less bucket AND new-key admission bucket on
     // the SAME NAT IP, let `nat-user-0` sit completely idle for 45s (44.4s after its TAT drained,
-    // still < 60s `per` idle TTL), and verify `nat-user-0` returns with 100% admission!
+    // still < 60s `per` idle TTL), and verify `nat-user-0` returns with full admission.
     let comeback_t = steady_start + Duration::from_mins(2) + Duration::from_secs(45);
     let empty_hdrs = HeaderMap::new();
     for _ in 0..20 {
@@ -982,7 +982,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
         nat_rl
             .check_request_at(nat_ip, &h_comeback, None, comeback_t)
             .allowed,
-        "R5-RL-1: idle key returning after 45s (< 60s per) must be allowed even when header-less IP bucket is saturated"
+        "idle key returning after 45s (< 60s per) must be allowed even when header-less IP bucket is saturated"
     );
 
     // 2. Atomic `try_claim_ip_active_key` cap under 16 concurrent threads (`max_keys_per_ip = 5`).
@@ -1024,12 +1024,12 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
     }
     assert!(
         !all_admitted.is_empty(),
-        "R5-RL-2/R6-RL-1: concurrent threads must admit keys without panicking or starving"
+        "concurrent threads must admit keys without panicking or starving"
     );
     let tracked = atomic_rl.tracked_active_key_count_for_ip(race_ip, race_t);
     assert!(
         tracked <= 5,
-        "R5-RL-2/R6-RL-1: active tracked keys per IP must stay atomically <= 5 under 16-thread race with LRU eviction (got {tracked})"
+        "active tracked keys per IP must stay atomically <= 5 under 16-thread race with LRU eviction (got {tracked})"
     );
 
     // 3. Upload for 100ms (healthy rate), pause 250ms (< 350ms idle timeout), resume -> SUCCEEDS!
@@ -1045,7 +1045,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
             let _ = tx_ok.send(Bytes::from(vec![b'x'; 100])).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Legitimate discrete pause shorter than idle_gap_timeout (220ms < 400ms).
+        // Discrete pause shorter than idle_gap_timeout (220ms < 400ms).
         tokio::time::sleep(Duration::from_millis(220)).await;
         // Resume with a modest chunk (100 bytes) + finish!
         let _ = tx_ok.send(Bytes::from(vec![b'y'; 100])).await;
@@ -1064,10 +1064,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
             received += d.len();
         }
     }
-    assert_eq!(
-        received, 700,
-        "R5-HTTP-1: paused upload must resume cleanly"
-    );
+    assert_eq!(received, 700, "paused upload must resume cleanly");
 
     // Slow-drip peer sending 1 byte every 120ms repeatedly (never transferring quota
     // between pauses) MUST still be cut with SlowBodyRate!
@@ -1094,7 +1091,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
     }
     assert!(
         matches!(pulse_err, Some(BodyGuardError::SlowBodyRate { .. })),
-        "R5-HTTP-1: repeated 1-byte pulse Slowloris must still trip SlowBodyRate, got {pulse_err:?}"
+        "repeated 1-byte trickle must trip SlowBodyRate, got {pulse_err:?}"
     );
 
     // 4. Absolute `max_body_duration` terminates slow-drip even when `min_body_rate_bps == 0`.
@@ -1128,7 +1125,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
             drip_err,
             Some(BodyGuardError::SlowBodyRate { min_rate_bps: 0 })
         ),
-        "R5-HTTP-2: max_body_duration must terminate slow-drip even with min_body_rate_bps=0, got {drip_err:?}"
+        "max_body_duration must terminate slow-drip even with min_body_rate_bps=0, got {drip_err:?}"
     );
 
     // 5. Legacy ISO-8859-1 `/fichier%E9.pdf` passes global framing, while overlong UTF-8
@@ -1141,7 +1138,7 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_ok(),
-            "R5-HTTP-3: legacy non-UTF-8 path {legacy_ok} must pass global framing"
+            "legacy non-UTF-8 path {legacy_ok} must pass global framing"
         );
     }
     for bad_utf8 in [
@@ -1159,20 +1156,18 @@ async fn round5_wave4_shared_ip_nat_idle_returning_keys_atomic_cap_paused_upload
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_err(),
-            "R5-HTTP-3: overlong/surrogate/traversal {bad_utf8} must be rejected globally"
+            "overlong/surrogate/traversal {bad_utf8} must be rejected globally"
         );
     }
 
     Ok(())
 }
 
-/// One noisy client behind a shared NAT/CDN IP does not starve sibling users via either
-/// slot exhaustion (64 rotating keys) OR aggregate ceiling exhaustion (20 noisy keys blasting
-/// > 1000/min), and rejected per-key requests do not drain the shared IP ceiling.
+/// Checks shared-IP LRU slot eviction (64 rotating keys), aggregate ceiling accounting
+/// (20 active keys against the per-IP ceiling), and fair-share admission for sibling keys.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_starvation()
--> TestResult {
+fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
     // Part A: Slot exhaustion — noisy peer seeds 64 keys and sends 1 req/s cycling through them;
     // sibling user sends 300 requests over 5 minutes (1 req/s) and gets at least 290 admitted.
     let slot_rl = GcraRateLimiter::from_config(&RateLimitConfig {
@@ -1194,35 +1189,35 @@ fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_st
         let t = t0 + Duration::from_millis(i * 600);
         assert!(slot_rl.check_request_at(shared_ip, &h, None, t).allowed);
     }
-    let mut victim_allowed = 0_u32;
-    let mut victim_hdr = HeaderMap::new();
-    victim_hdr.insert("x-api-key", HeaderValue::from_static("victim-key"));
+    let mut quiet_allowed = 0_u32;
+    let mut quiet_hdr = HeaderMap::new();
+    quiet_hdr.insert("x-api-key", HeaderValue::from_static("quiet-key"));
     let start_s = t0 + Duration::from_secs(40);
     for sec in 0..300_u64 {
         let now = start_s + Duration::from_secs(sec);
         // Noisy peer sends 1 req/s cycling through its 64 keys.
-        let atk_idx = sec % 64;
-        let mut h_atk = HeaderMap::new();
-        h_atk.insert(
+        let noisy_idx = sec % 64;
+        let mut h_noisy = HeaderMap::new();
+        h_noisy.insert(
             "x-api-key",
-            HeaderValue::from_str(&format!("atk-slot-{atk_idx}"))?,
+            HeaderValue::from_str(&format!("noisy-slot-{noisy_idx}"))?,
         );
-        let _ = slot_rl.check_request_at(shared_ip, &h_atk, None, now);
+        let _ = slot_rl.check_request_at(shared_ip, &h_noisy, None, now);
         if slot_rl
-            .check_request_at(shared_ip, &victim_hdr, None, now)
+            .check_request_at(shared_ip, &quiet_hdr, None, now)
             .allowed
         {
-            victim_allowed += 1;
+            quiet_allowed += 1;
         }
     }
     assert!(
-        victim_allowed >= 290,
-        "R6-RL-1 slot exhaustion: victim must not be starved by 64 active attacker keys (got {victim_allowed}/300)"
+        quiet_allowed >= 290,
+        "slot exhaustion: quiet key must remain admitted alongside 64 active noisy keys (got {quiet_allowed}/300)"
     );
     assert!(
         slot_rl.tracked_active_key_count_for_ip(shared_ip, start_s + Duration::from_secs(300))
             <= 64,
-        "R6-RL-1: LRU eviction must keep tracked active keys <= 64"
+        "LRU eviction must keep tracked active keys <= 64"
     );
 
     // Part B: Ceiling exhaustion — noisy peer runs 20 keys blasting 2,000 req/min against 1,000/min
@@ -1241,7 +1236,7 @@ fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_st
     // Pre-admit 20 noisy keys + 1 active sibling key over 13 seconds.
     for i in 0..20_u64 {
         let mut h = HeaderMap::new();
-        h.insert("x-api-key", HeaderValue::from_str(&format!("atk-c-{i}"))?);
+        h.insert("x-api-key", HeaderValue::from_str(&format!("noisy-c-{i}"))?);
         assert!(
             ceil_rl
                 .check_request_at(ip_b, &h, None, tb0 + Duration::from_millis(i * 600))
@@ -1250,42 +1245,42 @@ fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_st
     }
     assert!(
         ceil_rl
-            .check_request_at(ip_b, &victim_hdr, None, tb0 + Duration::from_secs(13))
+            .check_request_at(ip_b, &quiet_hdr, None, tb0 + Duration::from_secs(13))
             .allowed
     );
-    let flood_start = tb0 + Duration::from_secs(20);
-    let mut attacker_allowed = 0_u32;
-    let mut victim_c_allowed = 0_u32;
+    let burst_start = tb0 + Duration::from_secs(20);
+    let mut noisy_allowed = 0_u32;
+    let mut quiet_c_allowed = 0_u32;
     // 60 seconds at 30ms steps (~2,000 noisy attempts = 100/min per key across 20 keys).
     for step in 0..2_000_u64 {
-        let now = flood_start + Duration::from_millis(step * 30);
+        let now = burst_start + Duration::from_millis(step * 30);
         let key_idx = step % 20;
-        let mut h_atk = HeaderMap::new();
-        h_atk.insert(
+        let mut h_noisy = HeaderMap::new();
+        h_noisy.insert(
             "x-api-key",
-            HeaderValue::from_str(&format!("atk-c-{key_idx}"))?,
+            HeaderValue::from_str(&format!("noisy-c-{key_idx}"))?,
         );
-        if ceil_rl.check_request_at(ip_b, &h_atk, None, now).allowed {
-            attacker_allowed += 1;
+        if ceil_rl.check_request_at(ip_b, &h_noisy, None, now).allowed {
+            noisy_allowed += 1;
         }
-        // Victim sends 1 request every 5 seconds (12 total over 60 seconds).
+        // Quiet key sends 1 request every 5 seconds (12 total over 60 seconds).
         if step > 0
             && step % 166 == 0
-            && victim_c_allowed < 12
+            && quiet_c_allowed < 12
             && ceil_rl
-                .check_request_at(ip_b, &victim_hdr, None, now)
+                .check_request_at(ip_b, &quiet_hdr, None, now)
                 .allowed
         {
-            victim_c_allowed += 1;
+            quiet_c_allowed += 1;
         }
     }
     assert_eq!(
-        victim_c_allowed, 12,
-        "R6-RL-1 ceiling exhaustion: active quiet victim must get all 12/12 requests despite 20 noisy keys (got {victim_c_allowed}/12)"
+        quiet_c_allowed, 12,
+        "ceiling exhaustion: active quiet key must get all 12/12 requests despite 20 noisy keys (got {quiet_c_allowed}/12)"
     );
     assert!(
-        attacker_allowed <= 1_100,
-        "R6-RL-1: 20 attacker keys combined must remain bounded by the IP ceiling (got {attacker_allowed})"
+        noisy_allowed <= 1_100,
+        "20 noisy keys combined must remain bounded by the IP ceiling (got {noisy_allowed})"
     );
 
     // Part C: Hammering a single throttled key must NOT drain the shared IP ceiling for a sibling key.
@@ -1326,7 +1321,7 @@ fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_st
         single_rl
             .check_request_at(ip_c, &quiet_hdr, None, tc1)
             .allowed,
-        "R6-RL-1: rejected requests from a throttled key must never consume shared IP ceiling tokens"
+        "rejected requests from a throttled key must not consume shared IP ceiling tokens"
     );
     Ok(())
 }
@@ -1334,8 +1329,7 @@ fn r6_rl_1_shared_ip_slot_eviction_and_fair_share_ceiling_prevent_single_user_st
 /// Repeated discrete pauses interspersed with minimal healthy windows exhaust the
 /// lifetime free-pause budget (`2 * body_idle_timeout`) and be killed with `408 SlowBodyRate`.
 #[tokio::test]
-async fn r6_http_1_lifetime_free_pause_budget_stops_repeated_pause_and_trickle_slowloris()
--> TestResult {
+async fn body_rate_pause_budget() -> TestResult {
     let limits = LimitsConfig::default();
     let timeouts = TimeoutsConfig {
         min_body_rate_bps: 1024,
@@ -1374,7 +1368,7 @@ async fn r6_http_1_lifetime_free_pause_budget_stops_repeated_pause_and_trickle_s
             got_err,
             Some(BodyGuardError::SlowBodyRate { min_rate_bps: 1024 })
         ),
-        "R6-HTTP-1: repeated pause/trickle Slowloris must exhaust lifetime pause budget and fail with SlowBodyRate, got {got_err:?}"
+        "repeated pause/trickle must exhaust lifetime pause budget and fail with SlowBodyRate, got {got_err:?}"
     );
     Ok(())
 }
@@ -1382,7 +1376,7 @@ async fn r6_http_1_lifetime_free_pause_budget_stops_repeated_pause_and_trickle_s
 /// Reject `%C0%2F`, `%C0.`, `%E0%80.`, and truncated overlong/surrogate UTF-8 prefixes
 /// globally while keeping legacy ISO-8859-1 `/fichier%E9.pdf` allowed for reverse proxies.
 #[test]
-fn r6_http_2_rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1() -> TestResult {
+fn rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1() -> TestResult {
     let limits = LimitsConfig::default();
     for bad in [
         "/api/%C0%2F",
@@ -1401,7 +1395,7 @@ fn r6_http_2_rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_err(),
-            "R6-HTTP-2: {bad} must be rejected with 400"
+            "{bad} must be rejected with 400"
         );
     }
 
@@ -1412,20 +1406,19 @@ fn r6_http_2_rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1
         .body(())?;
     assert!(
         validate_request_framing(&ok_req, &limits).is_ok(),
-        "R6-HTTP-2: legacy Latin-1 /fichier%E9.pdf must remain allowed for proxy routes"
+        "legacy Latin-1 /fichier%E9.pdf must remain allowed for proxy routes"
     );
     Ok(())
 }
 
-/// A legitimate upload that alternates fast active chunks (`~2x min_body_rate_bps`)
+/// An upload that alternates active chunks (`~2x min_body_rate_bps`)
 /// with repeated stalls `< body_idle_timeout` replenishes pause credit via surplus bytes and
 /// completes all 10 cycles cleanly even when total cumulative stalls exceed `4x max_total_free_pause`.
 // Runs on tokio's paused clock: the 72 ms stall against an 80 ms idle gap leaves an 8 ms margin
 // that real sleeps cannot hold on a loaded or emulated machine (it failed there with the
 // minimum-rate error although the guard was right). Virtual time makes the timings exact.
 #[tokio::test(start_paused = true)]
-async fn r7_http_1_legitimate_repeatedly_stalled_upload_survives_via_surplus_pause_credit()
--> TestResult {
+async fn repeatedly_paused_upload_above_rate_survives_via_surplus_credit() -> TestResult {
     let limits = LimitsConfig::default();
     let timeouts = TimeoutsConfig {
         min_body_rate_bps: 1024,
@@ -1459,9 +1452,8 @@ async fn r7_http_1_legitimate_repeatedly_stalled_upload_survives_via_surplus_pau
     let mut total_bytes = 0_usize;
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
     {
-        let frame = frame_res.map_err(|err| {
-            format!("R7-HTTP-1: legitimate 150% average stalled upload was killed: {err}")
-        })?;
+        let frame =
+            frame_res.map_err(|err| format!("150% average stalled upload failed: {err}"))?;
         if let Some(d) = frame.data_ref() {
             total_bytes = total_bytes.saturating_add(d.len());
         }
@@ -1473,7 +1465,7 @@ async fn r7_http_1_legitimate_repeatedly_stalled_upload_survives_via_surplus_pau
 /// Anti-smuggling rejects `;params` dot-segments (`/public/..;/manager/html`,
 /// `/up/a/%2e%2e;/x`, `/up/a/.;/x`) and RFC 3629 invalid UTF-8 lead bytes `0xF5..=0xFF` (`%FC`).
 #[test]
-fn r7_http_2_blocks_semicolon_dot_segments_and_r6_http_2_f5_to_ff() -> TestResult {
+fn blocks_semicolon_dot_segments_and_f5_to_ff_bytes() -> TestResult {
     let limits = LimitsConfig::default();
     for bad in [
         "/public/..;/manager/html",
@@ -1493,7 +1485,7 @@ fn r7_http_2_blocks_semicolon_dot_segments_and_r6_http_2_f5_to_ff() -> TestResul
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_err(),
-            "R7-HTTP-2/R6-HTTP-2: '{bad}' must be rejected with 400"
+            "'{bad}' must be rejected with 400"
         );
     }
     // Normal matrix parameter on a non-dot segment stays allowed.
@@ -1510,13 +1502,13 @@ fn r7_http_2_blocks_semicolon_dot_segments_and_r6_http_2_f5_to_ff() -> TestResul
 /// aggregation (throttling that `/48`) without locking out fresh IPv4 or
 /// unrelated IPv6 clients.
 #[test]
-fn r7_rl_1_ipv6_slash48_flood_70k_does_not_lock_out_fresh_ipv4_or_ipv6_clients() {
+fn ipv6_prefix_pressure_preserves_client_admission() {
     let limiter = GcraRateLimiter::per_ip(1, Duration::from_secs(3_600), 1);
     let headers = HeaderMap::new();
     let t0 = Instant::now();
 
-    let mut attacker_allowed = 0_u32;
-    let mut attacker_denied = 0_u32;
+    let mut prefix_allowed = 0_u32;
+    let mut prefix_denied = 0_u32;
     for idx in 0..70_000_u32 {
         let seg3 = u16::try_from(idx & 0xFFFF).unwrap_or(0);
         let seg4 = u16::try_from((idx >> 16) & 0xFFFF).unwrap_or(0);
@@ -1525,16 +1517,16 @@ fn r7_rl_1_ipv6_slash48_flood_70k_does_not_lock_out_fresh_ipv4_or_ipv6_clients()
         ));
         let dec = limiter.check_request_at(Some(ip), &headers, None, t0);
         if dec.allowed {
-            attacker_allowed = attacker_allowed.saturating_add(1);
+            prefix_allowed = prefix_allowed.saturating_add(1);
         } else {
-            attacker_denied = attacker_denied.saturating_add(1);
+            prefix_denied = prefix_denied.saturating_add(1);
         }
     }
     // Aggregation collapses that /48 once it rotates through enough /64s, so the
     // remaining ~37k /64s are denied instead of filling all 65,536 slots!
     assert!(
-        attacker_denied > 30_000 && attacker_allowed < 40_000,
-        "R7-RL-1: IPv6 /48 pressure aggregation must throttle single-/48 flood (allowed={attacker_allowed}, denied={attacker_denied})"
+        prefix_denied > 30_000 && prefix_allowed < 40_000,
+        "IPv6 /48 pressure aggregation must throttle single-/48 burst (allowed={prefix_allowed}, denied={prefix_denied})"
     );
 
     // Every fresh IPv4 client MUST still be allowed (200 OK)!
@@ -1543,7 +1535,7 @@ fn r7_rl_1_ipv6_slash48_flood_70k_does_not_lock_out_fresh_ipv4_or_ipv6_clients()
         let dec = limiter.check_request_at(Some(v4), &headers, None, t0);
         assert!(
             dec.allowed,
-            "R7-RL-1: fresh IPv4 client {v4} must NOT be locked out after IPv6 /48 flood"
+            "fresh IPv4 client {v4} must not be locked out after IPv6 /48 burst"
         );
     }
 
@@ -1555,7 +1547,7 @@ fn r7_rl_1_ipv6_slash48_flood_70k_does_not_lock_out_fresh_ipv4_or_ipv6_clients()
         let dec = limiter.check_request_at(Some(v6), &headers, None, t0);
         assert!(
             dec.allowed,
-            "R7-RL-1: fresh IPv6 client {v6} from distinct /48 must NOT be locked out"
+            "fresh IPv6 client {v6} from distinct /48 must NOT be locked out"
         );
     }
 }
@@ -1564,7 +1556,7 @@ fn r7_rl_1_ipv6_slash48_flood_70k_does_not_lock_out_fresh_ipv4_or_ipv6_clients()
 /// traffic volume must never make unrelated `/64`s share a bucket, a rotating `/48` must be
 /// collapsed after a small number of `/64`s, and the collapse must end by itself.
 #[test]
-fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
+fn ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
     // The `wordpress-hardened` login limit: 10 per minute, burst 5.
     let limiter = GcraRateLimiter::per_ip(10, Duration::from_secs(60), 5);
     let headers = HeaderMap::new();
@@ -1598,7 +1590,7 @@ fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
     assert_eq!(
         burst_allowed(b, t0),
         5,
-        "R8-RL-1: B is a different /64; table occupancy alone must never merge it with A"
+        "B is a different /64; table occupancy alone must not merge it with A"
     );
 
     // 2. One /48 rotating through 5,000 /64s is collapsed to one bucket after a small number.
@@ -1613,7 +1605,7 @@ fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
     }
     assert!(
         rotator_allowed <= 200,
-        "R8-RL-1: a /48 rotating /64s must be limited as one client after ~128 /64s, but {rotator_allowed} requests were allowed"
+        "a /48 rotating /64s must be limited as one client after ~128 /64s, but {rotator_allowed} requests were allowed"
     );
     assert!(
         rotator_allowed >= 100,
@@ -1627,7 +1619,7 @@ fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
     assert_eq!(
         burst_allowed(d, t0),
         5,
-        "R8-RL-1: another /48 must keep per-/64 buckets while a rotating /48 is collapsed"
+        "another /48 must keep per-/64 buckets while a rotating /48 is collapsed"
     );
 
     // 4. It ends by itself: well after the window, two /64s of the once-rotating /48 are
@@ -1637,16 +1629,16 @@ fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
     assert_eq!(
         burst_allowed(v6(0xbad0, 2), later),
         5,
-        "R8-RL-1: aggregation must switch off once the /48 stops rotating"
+        "aggregation must switch off once the /48 stops rotating"
     );
 
-    // 5. A legitimate /48 with a few dozen active /64s is never collapsed.
+    // 5. A /48 with a few dozen active /64s is not collapsed.
     for sub in 0..60_u16 {
         assert!(
             limiter
                 .check_request_at(Some(v6(0x0ca5, sub)), &headers, None, later)
                 .allowed,
-            "R8-RL-1: /64 number {sub} of a modest /48 must get its own bucket"
+            "/64 number {sub} of a modest /48 must get its own bucket"
         );
     }
 }
@@ -1654,7 +1646,7 @@ fn r8_rl_1_ipv6_aggregation_is_per_slash48_and_ends_by_itself() {
 /// Eviction fallback: a full table never locks out a fresh client, even
 /// when every tracked bucket is currently throttled.
 #[test]
-fn r8_rl_2_full_table_of_throttled_buckets_still_admits_a_fresh_client() {
+fn full_table_of_throttled_buckets_still_admits_a_fresh_client() {
     let limiter = GcraRateLimiter::per_ip(1, Duration::from_secs(3_600), 1);
     let headers = HeaderMap::new();
     let t0 = Instant::now();

@@ -615,7 +615,11 @@ async fn run_stable_suite(
         ("symlink_valid", "/sym-ok.txt", StatusCode::OK),
         ("symlink_dotfile", "/sym-env.txt", StatusCode::NOT_FOUND),
         ("symlink_script", "/sym-php.txt", StatusCode::NOT_FOUND),
-        ("symlink_escape", "/sym-out.txt", StatusCode::NOT_FOUND),
+        (
+            "symlink_outside_root",
+            "/sym-out.txt",
+            StatusCode::NOT_FOUND,
+        ),
     ] {
         let r = dispatch_one(router, "php-first.example.test", Method::GET, path, &[]).await?;
         assert_eq!(r.status, expect, "{label}: {name}");
@@ -717,7 +721,7 @@ async fn run_stable_suite(
     assert_eq!(
         sib_secret.status,
         StatusCode::NOT_FOUND,
-        "{label}: secret .br sibling must deny with 404 and never fall through to .gz"
+        "{label}: secret .br sibling must deny with 404 and not fall through to .gz"
     );
     record("precomp_secret_denied", sib_secret);
 

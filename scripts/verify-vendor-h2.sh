@@ -686,8 +686,8 @@ POST_PATCH_ENTRIES=$(awk 'END { print NR + 0 }' "$POST_PATCH_FILE")
 [ "$POST_PATCH_ENTRIES" -eq 1 ] || \
     fail "[patch-apply] patch created unexpected entries outside h2-${H2_VERSION} (found $POST_PATCH_ENTRIES)"
 
-# Build a sorted manifest comparing exactly what Git records (including root `.`),
-# plus link count == 1 on every regular file. Every producer's exit status is checked via
+# Build a sorted manifest of the reconstructed and vendored tree entries.
+# Regular files must have link count == 1. Every producer's exit status is checked via
 # temporary files (never `find | sort | while`).
 build_manifest() {
     dir="$1"

@@ -932,7 +932,7 @@ site "fair.h2it.test" {{
         let stop_a = Arc::clone(&stop);
         let a_done_c = Arc::clone(&a_done);
 
-        let flood_a = tokio::spawn(async move {
+        let load_a = tokio::spawn(async move {
             let mut sender = sender_a;
             while !stop_a.load(Ordering::Relaxed) {
                 let mut batch = Vec::with_capacity(80);
@@ -962,9 +962,9 @@ site "fair.h2it.test" {{
         // producer exits early.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_done.load(Ordering::Relaxed) < 80 {
-            if flood_a.is_finished() {
+            if load_a.is_finished() {
                 return Err(format!(
-                    "connection A flooder exited early at {} completions",
+                    "connection A load task exited early at {} completions",
                     a_done.load(Ordering::Relaxed)
                 )
                 .into());
@@ -996,8 +996,8 @@ site "fair.h2it.test" {{
             assert_eq!(body.len(), 1024);
         }
         assert!(
-            !flood_a.is_finished(),
-            "connection A flooder must stay active throughout connection B's requests"
+            !load_a.is_finished(),
+            "connection A load task must stay active throughout connection B's requests"
         );
         let a_after_b = a_done.load(Ordering::Relaxed);
         stop.store(true, Ordering::Relaxed);
@@ -1007,7 +1007,7 @@ site "fair.h2it.test" {{
         );
 
         drop(sender_b);
-        let _ = tokio::time::timeout(Duration::from_secs(5), flood_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), load_a).await;
         conn_a.abort();
         conn_b.abort();
         server.shutdown().await;
@@ -2364,7 +2364,7 @@ site "log.h2it.test" {{
         // Wait until the offloaded drainer is actively parked inside the blocked test sink.
         tokio::time::timeout(Duration::from_secs(5), sink_blocked.notified())
             .await
-            .map_err(|_| "interrupted access-log record never entered blocked test sink")?;
+            .map_err(|_| "interrupted access-log record did not enter blocked test sink")?;
 
         // 2. Also trigger a client RST_STREAM mid-body (`AccessLogBody::drop`) while sink is blocked.
         sender.ready().await?;
@@ -2571,7 +2571,7 @@ site "diag.h2it.test" {{
         // Confirm the off-thread diagnostic drainer is actively parked inside the blocked sink.
         tokio::time::timeout(Duration::from_secs(5), diag_blocked.notified())
             .await
-            .map_err(|_| "upstream failure warning never entered blocked diagnostic sink")?;
+            .map_err(|_| "upstream failure warning did not enter blocked diagnostic sink")?;
 
         // 2. While the diagnostic sink is STILL held, sibling in-task static AND spawned proxy
         //    streams on the EXACT same connection must complete promptly without blocking.
@@ -2971,7 +2971,7 @@ site "rel.h2it.test" {{
 }
 
 /// An HTTP/2 reverse-proxy-only server (no static work) selects
-/// `spawned` (`TokioExecutor`, zero overhead, exact v0.1.4) WITHOUT probing `openat2(2)`.
+/// `spawned` (`TokioExecutor`, exact v0.1.4) WITHOUT probing `openat2(2)`.
 /// Hot-reloading a config that adds static work on Linux 5.12–6.11 actively probes `openat2`:
 /// - when `openat2` is available, new connections switch to `in-task` (serving static requests
 ///   in-task and proxy requests spawned on the same connection);
@@ -3007,7 +3007,7 @@ fn h2_tls_proxy_only_runs_spawned_without_openat2_and_reprobes_on_reload() -> Te
             }
         });
 
-        let tmp = TempDir::new("p1c-reload")?;
+        let tmp = TempDir::new("reload")?;
         fs::create_dir_all(tmp.path.join("static"))?;
         fs::write(tmp.path.join("static/added.txt"), b"added-after-reload")?;
 
@@ -3017,7 +3017,7 @@ fn h2_tls_proxy_only_runs_spawned_without_openat2_and_reprobes_on_reload() -> Te
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
 }}
-site "p1c.h2it.test" {{
+site "reload.h2it.test" {{
     route "/*" {{
         reverse-proxy {{
             upstream "http://127.0.0.1:{up_port}"
@@ -3027,7 +3027,7 @@ site "p1c.h2it.test" {{
 "#
         );
         let probe_before = miraserve_static::test_openat2_probe_calls();
-        let (cfg, _) = parse_kdl("h2it-p1c-proxy.kdl", &kdl_proxy_only)?;
+        let (cfg, _) = parse_kdl("h2it-reload-proxy.kdl", &kdl_proxy_only)?;
         let server = MiraServeServer::start(
             Arc::new(ConfigStore::new(cfg)),
             ServerOptions {
@@ -3054,12 +3054,12 @@ site "p1c.h2it.test" {{
         //    available.
         let (in_before, sp_before) = miraserve_http::test_h2_exec_stream_counts();
         let (mut existing_sender, existing_conn) =
-            connect_h2_tls::<Empty<Bytes>>(https_addr, "p1c.h2it.test", &tls_cfg).await?;
+            connect_h2_tls::<Empty<Bytes>>(https_addr, "reload.h2it.test", &tls_cfg).await?;
         existing_sender.ready().await?;
         let r = existing_sender
             .send_request(
                 Request::builder()
-                    .uri("https://p1c.h2it.test/before")
+                    .uri("https://reload.h2it.test/before")
                     .body(Empty::new())?,
             )
             .await?;
@@ -3082,7 +3082,7 @@ site "p1c.h2it.test" {{
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
 }}
-site "p1c.h2it.test" {{
+site "reload.h2it.test" {{
     root "{root}"
     route "/proxy/*" {{
         reverse-proxy {{
@@ -3094,7 +3094,7 @@ site "p1c.h2it.test" {{
             root = tmp.path.to_string_lossy().replace('\\', "/"),
         );
         let probe_before_reload = miraserve_static::test_openat2_probe_calls();
-        server.reload_from_str("h2it-p1c-static.kdl", &kdl_with_static)?;
+        server.reload_from_str("h2it-reload-static.kdl", &kdl_with_static)?;
         assert!(
             miraserve_static::test_openat2_probe_calls() > probe_before_reload,
             "reload adding static work on Linux 5.12-6.11 must actively probe openat2"
@@ -3105,7 +3105,7 @@ site "p1c.h2it.test" {{
         let r_existing = existing_sender
             .send_request(
                 Request::builder()
-                    .uri("https://p1c.h2it.test/static/added.txt")
+                    .uri("https://reload.h2it.test/static/added.txt")
                     .body(Empty::new())?,
             )
             .await?;
@@ -3119,12 +3119,12 @@ site "p1c.h2it.test" {{
         // proxy on the SAME connection runs spawned.
         let (in_before2, sp_before2) = miraserve_http::test_h2_exec_stream_counts();
         let (mut mixed_sender, mixed_conn) =
-            connect_h2_tls::<Empty<Bytes>>(https_addr, "p1c.h2it.test", &tls_cfg).await?;
+            connect_h2_tls::<Empty<Bytes>>(https_addr, "reload.h2it.test", &tls_cfg).await?;
         mixed_sender.ready().await?;
         let r_st = mixed_sender
             .send_request(
                 Request::builder()
-                    .uri("https://p1c.h2it.test/static/added.txt")
+                    .uri("https://reload.h2it.test/static/added.txt")
                     .body(Empty::new())?,
             )
             .await?;
@@ -3137,7 +3137,7 @@ site "p1c.h2it.test" {{
         let r_prx = mixed_sender
             .send_request(
                 Request::builder()
-                    .uri("https://p1c.h2it.test/proxy/ok")
+                    .uri("https://reload.h2it.test/proxy/ok")
                     .body(Empty::new())?,
             )
             .await?;
@@ -3159,12 +3159,12 @@ site "p1c.h2it.test" {{
             let _unavail = miraserve_static::test_openat2_latches_guard(true, false);
             let (in_before3, sp_before3) = miraserve_http::test_h2_exec_stream_counts();
             let (mut new_sender, new_conn) =
-                connect_h2_tls::<Empty<Bytes>>(https_addr, "p1c.h2it.test", &tls_cfg).await?;
+                connect_h2_tls::<Empty<Bytes>>(https_addr, "reload.h2it.test", &tls_cfg).await?;
             new_sender.ready().await?;
             let r_new = new_sender
                 .send_request(
                     Request::builder()
-                        .uri("https://p1c.h2it.test/static/added.txt")
+                        .uri("https://reload.h2it.test/static/added.txt")
                         .body(Empty::new())?,
                 )
                 .await?;
@@ -3186,7 +3186,7 @@ site "p1c.h2it.test" {{
         // 4. Reloading back to proxy-only (with openat2 available) skips probing openat2 and
         //    returns new connections to Spawned (`TokioExecutor`).
         let probe_before_back = miraserve_static::test_openat2_probe_calls();
-        server.reload_from_str("h2it-p1c-proxy-back.kdl", &kdl_proxy_only)?;
+        server.reload_from_str("h2it-reload-proxy-back.kdl", &kdl_proxy_only)?;
         assert_eq!(
             miraserve_static::test_openat2_probe_calls(),
             probe_before_back,
@@ -3194,12 +3194,12 @@ site "p1c.h2it.test" {{
         );
         let (in_before4, sp_before4) = miraserve_http::test_h2_exec_stream_counts();
         let (mut back_sender, back_conn) =
-            connect_h2_tls::<Empty<Bytes>>(https_addr, "p1c.h2it.test", &tls_cfg).await?;
+            connect_h2_tls::<Empty<Bytes>>(https_addr, "reload.h2it.test", &tls_cfg).await?;
         back_sender.ready().await?;
         let r_back = back_sender
             .send_request(
                 Request::builder()
-                    .uri("https://p1c.h2it.test/after")
+                    .uri("https://reload.h2it.test/after")
                     .body(Empty::new())?,
             )
             .await?;
@@ -3353,7 +3353,7 @@ site "forced.h2it.test" {{
 fn h2_tls_per_request_multiplexed_static_and_proxy_take_separate_paths() -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _mode = enter_in_task_h2_test_mode();
-        let tmp = TempDir::new("r6-mixed")?;
+        let tmp = TempDir::new("h2it-mixed")?;
         fs::write(tmp.path.join("asset.css"), b"body{color:green}")?;
         fs::write(tmp.path.join("style.css"), b"try-files-asset")?;
 
@@ -3446,7 +3446,7 @@ site "mixed.h2it.test" {{
 "#,
             root = tmp.path.to_string_lossy().replace('\\', "/"),
         );
-        let (cfg, _) = parse_kdl("h2it-r6-mixed.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("h2it-mixed.kdl", &kdl)?;
         let server = MiraServeServer::start(
             Arc::new(ConfigStore::new(cfg)),
             ServerOptions {
@@ -3678,7 +3678,7 @@ fn h2_tls_graceful_shutdown_drains_simultaneous_in_task_static_and_spawned_proxy
 -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _mode = enter_in_task_h2_test_mode();
-        let tmp = TempDir::new("r7-dual-drain")?;
+        let tmp = TempDir::new("h2it-dual-drain")?;
         // 512 KiB deterministic static payload (> 256 KiB inline threshold and 32× larger than the
         // client's 16 KiB HTTP/2 initial stream window so the in-task static stream stays actively
         // open inside `Driven::streams` waiting for flow-control credit until drained).
@@ -3735,7 +3735,7 @@ site "dual-drain.h2it.test" {{
 "#,
             root = tmp.path.to_string_lossy().replace('\\', "/"),
         );
-        let (cfg, _) = parse_kdl("h2it-r7-dual-drain.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("h2it-dual-drain.kdl", &kdl)?;
         let server = MiraServeServer::start(
             Arc::new(ConfigStore::new(cfg)),
             ServerOptions {

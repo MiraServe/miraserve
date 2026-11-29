@@ -1,6 +1,6 @@
 //! Full-stack Milestone 4 end-to-end test over live PQC TLS 1.3 (`X25519MLKEM768`):
 //! - Split-privilege `miraserve-keyd` signing daemon (worker process never loads private keys)
-//! - Sandboxed Wasmtime plugins (normal execution + infinite-loop fuel exhaustion DoS defense)
+//! - Sandboxed Wasmtime plugins (normal execution + fuel exhaustion in a looping module)
 //! - RFC 9849 ECH key-ring initialization, `rustls::client::EchConfig` verification & rotation
 //! - Live Prometheus metrics scraping verifying TLS PQC/split-key, HTTP, security & WASM counters
 
@@ -65,7 +65,7 @@ fn reserve_two_free_ports() -> Result<(u16, u16), std::io::Error> {
 async fn live_split_keyd_pqc_wasm_ech_and_prometheus_telemetry() -> TestResult {
     let tmp = TempDir::new("stack")?;
 
-    // 1. Write two sandboxed WebAssembly modules (valid edge handler + hostile infinite loop).
+    // 1. Write two sandboxed WebAssembly modules (valid edge handler + looping module).
     let ok_wat_path = tmp.path.join("hello.wat");
     fs::write(
         &ok_wat_path,
@@ -136,7 +136,7 @@ site "edge.m4.test" {{
     );
     assert!(
         parse_kdl("ech-rejected.kdl", &kdl_ech_rejected).is_err(),
-        "tls.ech #true must be rejected by config validation until server-side ECH decryption exists"
+        "Expected `tls.ech #true` to fail configuration validation."
     );
 
     let kdl = format!(
@@ -165,7 +165,7 @@ site "edge.m4.test" {{
         wasm-plugin "{ok_path_str}" max-memory="1MB" max-fuel=500000 timeout="1s"
     }}
 
-    route "/dos/*" {{
+    route "/loop/*" {{
         wasm-plugin "{dos_path_str}" max-memory="1MB" max-fuel=20000 timeout="1s"
     }}
 }}
@@ -281,12 +281,12 @@ site "edge.m4.test" {{
         b"hello from split-key WASM edge!"
     );
 
-    // 6b. Trigger hostile infinite-loop WASM plugin -> deterministic 504 FuelExhausted!
+    // 6b. The looping module returns 504.
     sender.ready().await?;
     let dos_resp = sender
         .send_request(
             Request::builder()
-                .uri("/dos/spin")
+                .uri("/loop/spin")
                 .header(HOST, "edge.m4.test")
                 .body(Empty::<Bytes>::new())?,
         )
@@ -296,7 +296,7 @@ site "edge.m4.test" {{
     let _ = dos_resp.into_body().collect().await?;
     sender.ready().await?;
 
-    // 6c. Server remains 100% healthy and responsive right after hostile plugin trap!
+    // 6c. The next request returns 200.
     let after_resp = sender
         .send_request(
             Request::builder()

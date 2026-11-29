@@ -436,11 +436,12 @@ async fn golden_upstream_request_heads_and_downstream_responses() -> TestResult 
         );
     }
 
-    // 9. X-Forwarded-* present from untrusted peer (spoofed headers stripped & overwritten)
+    // 9. Client-supplied forwarding headers from an untrusted peer. The untrusted-peer case uses
+    //    the socket peer address.
     {
         let req = Request::builder()
             .method(Method::GET)
-            .uri("/spoof-xff")
+            .uri("/client-xff")
             .header(HOST, "public.example.test")
             .header("x-forwarded-for", "1.2.3.4")
             .header("x-real-ip", "1.2.3.4")
@@ -463,7 +464,7 @@ async fn golden_upstream_request_heads_and_downstream_responses() -> TestResult 
         assert_wire_head_matches(
             "9_xff_present_untrusted",
             &cap.raw_head,
-            "GET /spoof-xff HTTP/1.1\r\n\
+            "GET /client-xff HTTP/1.1\r\n\
              host: 127.0.0.1:<UPSTREAM_PORT>\r\n\
              x-forwarded-for: 198.51.100.21\r\n\
              x-real-ip: 198.51.100.21\r\n\

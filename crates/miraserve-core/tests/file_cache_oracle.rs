@@ -302,7 +302,7 @@ async fn send_request(
         )
         .into());
     }
-    // For `2xx`/`3xx` responses, `body` stays 100% raw untouched bytes. Only for generated
+    // For `2xx`/`3xx` responses, `body` stays raw untouched bytes. Only for generated
     // `4xx`/`5xx` error pages normalize the per-request random `X-Request-Id` and the queried
     // equal-length hostname so the rest of the error page (and `Content-Length`) compare exact.
     if is_error && let Ok(mut text) = String::from_utf8(body.clone()) {
@@ -324,7 +324,7 @@ async fn send_request(
 fn populate_oracle_tree(root: &std::path::Path) -> Result<(), std::io::Error> {
     fs::write(root.join("hello.txt"), b"hello file-cache oracle payload\n")?;
     fs::write(root.join("empty.txt"), b"")?;
-    fs::write(root.join(".env"), b"SECRET=never-serve\n")?;
+    fs::write(root.join(".env"), b"SECRET=dotfile-sentinel\n")?;
 
     // > 1024 B compressible payload (no precompressed siblings -> exercises on-the-fly compression).
     let compressible = "miraserve-file-cache-compressible-line-0123456789\n".repeat(90);
@@ -1512,7 +1512,7 @@ fn file_cache_oracle_workers2_h1_and_h2_parity_and_window() -> TestResult {
 }
 
 #[test]
-fn file_cache_oracle_credential_file_is_never_served_from_cache() -> TestResult {
+fn file_cache_oracle_credential_file_is_not_served_from_cache() -> TestResult {
     let _serial = oracle_test_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1539,7 +1539,7 @@ fn file_cache_oracle_credential_file_is_never_served_from_cache() -> TestResult 
         }
         // Hard-link the credential file into the docroot to verify credential protection beats
         // FileCache on both initial lookup and warm cache checks.
-        let alias = www.join("leaked-users.txt");
+        let alias = www.join("linked-users.txt");
         fs::hard_link(&users_file, &alias)?;
         fs::write(www.join("public.txt"), b"public ok\n")?;
 
@@ -1591,8 +1591,8 @@ site "auth.oracle.test" {{
             .await?;
             assert_eq!(pub_resp.body, b"public ok\n");
 
-            // Hard-linked credential file MUST return identical 404 on both uncached and cached
-            // sites, NEVER hit or fill FileCache, and NEVER leak its contents.
+            // Hard-linked credential file returns identical 404 on both uncached and cached
+            // sites, skips FileCache hits and fills, and does not return file contents.
             let cred_resp = assert_parity(
                 &server,
                 openat2_ok,
@@ -1600,9 +1600,9 @@ site "auth.oracle.test" {{
                 addr,
                 &roots,
                 proto,
-                "GET /leaked-users.txt credential denial",
+                "GET /linked-users.txt credential denial",
                 Method::GET,
-                "/leaked-users.txt",
+                "/linked-users.txt",
                 &[],
                 StatusCode::NOT_FOUND,
                 CacheExpectation::Bypass,
@@ -1610,7 +1610,7 @@ site "auth.oracle.test" {{
             .await?;
             assert!(
                 !String::from_utf8_lossy(&cred_resp.body).contains("$2y$04$"),
-                "credential hash must never appear in response body"
+                "credential hash must not appear in response body"
             );
         }
 

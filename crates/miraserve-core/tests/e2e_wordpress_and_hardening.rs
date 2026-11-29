@@ -317,13 +317,13 @@ site "static-only-index-php.example.test" {{
         assert_eq!(status, expected_status, "unexpected status for {evil_path}");
         assert!(
             !body.windows(21).any(|w| w == b"TOP_SECRET_PHP_SOURCE"),
-            "PHP source leaked on {evil_path}!"
+            "PHP source returned on {evil_path}"
         );
     }
     assert_eq!(
         fpm_hits.load(Ordering::Acquire),
         0,
-        "blocked WordPress exploits must NEVER invoke PHP-FPM"
+        "blocked WordPress paths must not invoke PHP-FPM"
     );
 
     // 3. WordPress pretty permalink (GET and POST REST API) hits try-files -> *.php FastCGI
@@ -403,7 +403,7 @@ site "static-only-index-php.example.test" {{
     assert_eq!(
         fpm_hits.load(Ordering::Acquire),
         3,
-        "blocked uploads/index.php must never invoke PHP-FPM"
+        "blocked uploads/index.php must not invoke PHP-FPM"
     );
 
     // 3c. `GET /wp-admin` without trailing slash returns 301 -> `/wp-admin/`!
@@ -497,9 +497,9 @@ site "static-only-index-php.example.test" {{
     // 5. Static directory `index "index.php"` with and without a FastCGI route (Live HTTPS):
     //    - On a site WITH a `*.php` FastCGI route, `static { index "index.php" }` uses the
     //      unified directory-index resolver to execute `index.php` via PHP-FPM on `/` and `/sub/`
-    //      (and 301 redirects `/sub` -> `/sub/`), NEVER leaking `TOP_SECRET_PHP_SOURCE`.
+    //      (and 301 redirects `/sub` -> `/sub/`), without returning `TOP_SECRET_PHP_SOURCE`.
     //    - On a static-only site WITHOUT a `*.php` FastCGI route, `static { index "index.php" }`
-    //      rejects `/`, `/sub`, and `/sub/` with 404 Not Found, NEVER leaking PHP source.
+    //      rejects `/`, `/sub`, and `/sub/` with 404 Not Found, without returning PHP source.
     let tcp_idx = TcpStream::connect(https_addr).await?;
     let tls_idx = TlsConnector::from(Arc::clone(&cli_tls))
         .connect(ServerName::try_from("index-php.example.test")?, tcp_idx)
@@ -530,7 +530,7 @@ site "static-only-index-php.example.test" {{
         );
         assert!(
             !body.windows(21).any(|w| w == b"TOP_SECRET_PHP_SOURCE"),
-            "PHP source leaked via directory index on {dir_path}!"
+            "PHP source returned via directory index on {dir_path}"
         );
     }
     idx_conn_task.abort();
@@ -561,11 +561,11 @@ site "static-only-index-php.example.test" {{
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "static-only index.php route must reject {dir_path} instead of leaking PHP source"
+            "static-only index.php route must return 404 for {dir_path}"
         );
         assert!(
             !body.windows(21).any(|w| w == b"TOP_SECRET_PHP_SOURCE"),
-            "PHP source leaked via static-only directory index on {dir_path}!"
+            "PHP source returned via static-only directory index on {dir_path}"
         );
     }
     so_conn_task.abort();

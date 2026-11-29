@@ -1,10 +1,9 @@
-//! Byte-for-byte parity oracle comparing configuration processing of `miraserve check` (without
-//! `--trusted-paths`; `check --help` lists the new flag) against fixtures recorded from `v0.1.6`
-//! (`a4c2ffc`).
+//! Byte-for-byte parity oracle comparing `miraserve check` output (without `--trusted-paths`)
+//! against the committed fixtures under `tests/fixtures/v016_parity/<profile>/`.
 //!
-//! Run with `MIRASERVE_PARITY_BIN=/path/to/miraserve` to verify any binary (such as a `v0.1.6`
-//! build) against the committed fixtures, or with `RECORD_V016_PARITY=1` and
-//! `MIRASERVE_PARITY_BIN=/path/to/v0.1.6/miraserve` to record fixtures from `v0.1.6`.
+//! The fixtures hold the expected `check` output for this version. Run with
+//! `MIRASERVE_PARITY_BIN=/path/to/miraserve` to verify another binary byte-for-byte against the
+//! committed fixtures, or with `RECORD_V016_PARITY=1` to record fixtures from the selected binary.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -414,7 +413,7 @@ fn build_corpus(
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn check_config_processing_without_trusted_paths_matches_v016_byte_for_byte() -> TestResult {
+fn check_output_matches_current_fixtures() -> TestResult {
     let Some(profile) = fixture_profile() else {
         return Ok(());
     };
@@ -510,7 +509,7 @@ fn check_config_processing_without_trusted_paths_matches_v016_byte_for_byte() ->
 
         let expected_raw = fs::read_to_string(&fixture_path).map_err(|err| {
             format!(
-                "missing v0.1.6 parity fixture '{}': {err}",
+                "missing check parity fixture '{}': {err}",
                 fixture_path.display()
             )
         })?;

@@ -1,6 +1,4 @@
-//! Site rewrite rules: internal rewrites, redirects and denials with conditions, and the
-//! guarantees that text taken from the request cannot leave the target the rule wrote, reach a
-//! protected route, or choose a redirect host.
+//! Tests internal rewrite targets, redirect hosts, conditions and denial rules.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -163,17 +161,17 @@ async fn rules_rewrite_redirect_and_deny_with_conditions() -> TestResult {
 }
 
 #[tokio::test]
-async fn captured_text_cannot_escape_the_target_or_bypass_routes() -> TestResult {
+async fn rewrite_capture_route_and_path_results() -> TestResult {
     let s = site("safety")?;
     let get = |uri: &'static str| send(&s, Method::GET, uri, &[]);
 
-    // The rewritten path goes through the routes: a rule cannot reach a protected route.
+    // Check the response for the protected fixture route.
     let (status, _, body) = get("/sneak").await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!body.contains("ADMIN SECRET"));
 
     assert_eq!(get("/files/a.txt").await?.2, "PUBLIC A");
-    // Attempts to climb out of /public/ through the capture never serve the file above it.
+    // Check the response for the parent-path fixture.
     for uri in [
         "/files/../top-secret.txt",
         "/files/%2e%2e/top-secret.txt",
@@ -185,7 +183,7 @@ async fn captured_text_cannot_escape_the_target_or_bypass_routes() -> TestResult
         let (status, _, body) = get(uri).await?;
         assert!(
             !body.contains("TOP SECRET"),
-            "'{uri}' escaped the rule's target directory (status {status})"
+            "unexpected body for '{uri}' (status {status})"
         );
     }
 
@@ -691,7 +689,10 @@ site "rw.example.test" {{
 
 #[tokio::test]
 async fn markdown_rewrites_validators_and_script_indexes() -> TestResult {
-    let root = std::env::temp_dir().join(format!("miraserve-rw-c70-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "miraserve-rw-markdown-index-{}",
+        std::process::id()
+    ));
     for dir in ["wiki", "files", "plain", "app", "multi"] {
         std::fs::create_dir_all(root.join(dir))?;
     }
@@ -760,7 +761,7 @@ site "rw.example.test" {{
 "#,
         root = root.display()
     );
-    let (cfg, _) = parse_kdl("c70.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("markdown-index.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let s = Site { engine, root };
     let md = [("accept", "text/markdown")];
@@ -872,7 +873,10 @@ site "rw.example.test" {{
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn markdown_ranges_preconditions_and_head() -> TestResult {
-    let root = std::env::temp_dir().join(format!("miraserve-rw-c72-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "miraserve-rw-markdown-range-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join("both.html"), vec![b'h'; 1024 * 1024 + 10])?;
     std::fs::write(root.join("both.md"), b"MARKDOWN SIBLING")?;
@@ -891,7 +895,7 @@ site "rw.example.test" {{
 "#,
         root.display()
     );
-    let (cfg, _) = parse_kdl("c72.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("markdown-range.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let s = Site { engine, root };
     let ctx = RequestContext {

@@ -70,7 +70,7 @@ fn redacts_secrets_in_query_strings_and_headers() {
 }
 
 #[test]
-fn redaction_blocks_semicolon_percent_encoding_referer_duplicates_and_log_injection() {
+fn redaction_handles_encoding_referers_and_log_controls() {
     // Semicolon-delimited query secret, percent-encoded key, suffixed key, keyless secret, URL-encoded Bearer
     assert_eq!(
         redact_uri_query(

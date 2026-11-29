@@ -38,8 +38,10 @@ impl TempDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path =
-            std::env::temp_dir().join(format!("miraserve-w5-{tag}-{}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "miraserve-tenant-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -167,7 +169,7 @@ async fn https_get(
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn tenant_owned_missing_roots_wasm_and_intermediate_symlink_error_pages_never_break_other_sites()
+async fn tenant_owned_missing_roots_wasm_and_intermediate_symlink_error_pages_keep_other_sites_serving()
 -> TestResult {
     let tmp = TempDir::new("tenant-iso")?;
     let healthy_root = tmp.path.join("healthy");
@@ -186,7 +188,7 @@ async fn tenant_owned_missing_roots_wasm_and_intermediate_symlink_error_pages_ne
         broken_routes_root.join("index.html"),
         b"broken-routes-home-ok",
     )?;
-    fs::write(secret_dir.join("404.html"), b"OTHER_TENANT_SECRET_LEAK")?;
+    fs::write(secret_dir.join("404.html"), b"OTHER_TENANT_SENTINEL")?;
 
     #[cfg(unix)]
     std::os::unix::fs::symlink(&secret_dir, &error_dir_symlink)?;
@@ -296,7 +298,7 @@ site "broken-routes.example" {{
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(
-        !body_404.contains("OTHER_TENANT_SECRET_LEAK"),
+        !body_404.contains("OTHER_TENANT_SENTINEL"),
         "absolute error page with symlinked intermediate directory MUST NOT read target file"
     );
 
@@ -506,12 +508,12 @@ site "a2.example" {{
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn g3_tenant_fifos_in_error_pages_and_wasm_never_stall_startup_or_sibling_sites() -> TestResult
+async fn tenant_fifos_in_error_pages_and_wasm_do_not_stall_startup_or_sibling_sites() -> TestResult
 {
     use std::process::Command;
     use std::time::Duration;
 
-    let tmp = TempDir::new("g3-fifo")?;
+    let tmp = TempDir::new("tenant-fifo")?;
     let healthy_root = tmp.path.join("healthy");
     let rel_fifo_root = tmp.path.join("rel-fifo");
     let abs_fifo_root = tmp.path.join("abs-fifo");
@@ -549,7 +551,7 @@ async fn g3_tenant_fifos_in_error_pages_and_wasm_never_stall_startup_or_sibling_
     fs::write(&key_path, &dev_pem.key_pem)?;
 
     let (server, _, kdl) = start_server_with_free_port_within(
-        "g3-fifo.kdl",
+        "tenant-fifo.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -649,7 +651,7 @@ site "wasm-fifo.example" {{
 
     // Reload with the exact same FIFO config MUST also finish promptly without blocking!
     let reload_handle = tokio::task::spawn_blocking(move || {
-        let res = server.reload_from_str("g3-fifo-reload.kdl", &kdl);
+        let res = server.reload_from_str("tenant-fifo-reload.kdl", &kdl);
         (server, res)
     });
     let (server, reload_res) = tokio::time::timeout(Duration::from_secs(5), reload_handle)
@@ -664,9 +666,9 @@ site "wasm-fifo.example" {{
 /// Reload rejects a candidate document root that overlaps the active rotating log directory and
 /// keeps the previous configuration active.
 #[tokio::test]
-async fn g7_p1_reload_refuses_docroot_overlapping_active_log_directory_and_keeps_old_config()
--> TestResult {
-    let tmp = TempDir::new("g7-reload-log-conflict")?;
+async fn reload_refuses_docroot_overlapping_active_log_directory_and_keeps_old_config() -> TestResult
+{
+    let tmp = TempDir::new("reload-log-conflict")?;
     let www = tmp.path.join("www");
     let logs = tmp.path.join("logs");
     fs::create_dir_all(&www)?;
@@ -685,7 +687,7 @@ async fn g7_p1_reload_refuses_docroot_overlapping_active_log_directory_and_keeps
 
     let log_file = logs.join("access.log");
     let (server, tls_port, _) = start_server_with_free_port(
-        "g7-v1.kdl",
+        "log-conflict-v1.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -749,9 +751,9 @@ site "evil.example" {{
         logs = logs.to_string_lossy().replace('\\', "/"),
     );
     let err = server
-        .reload_from_str("g7-conflict.kdl", &kdl_conflict)
+        .reload_from_str("log-conflict-v2.kdl", &kdl_conflict)
         .err()
-        .ok_or("expected reload exposing active log directory to fail")?;
+        .ok_or("expected reload pointing to active log directory to fail")?;
     assert!(
         matches!(err, CoreError::UnsafeDocroot(_)),
         "expected CoreError::UnsafeDocroot, got: {err:?}"
@@ -772,8 +774,8 @@ site "evil.example" {{
 /// via traversal-only directory descriptors (`O_PATH` on Linux) and serve its custom body both
 /// before AND after a real live reload.
 #[tokio::test]
-async fn g2_external_absolute_custom_error_page_survives_live_reload() -> TestResult {
-    let tmp = TempDir::new("g2-abs-err-reload")?;
+async fn external_absolute_custom_error_page_survives_live_reload() -> TestResult {
+    let tmp = TempDir::new("abs-err-reload")?;
     let www = tmp.path.join("www");
     let err_dir = tmp.path.join("shared-errors");
     fs::create_dir_all(&www)?;
@@ -792,7 +794,7 @@ async fn g2_external_absolute_custom_error_page_survives_live_reload() -> TestRe
     fs::write(&key_path, &dev_pem.key_pem)?;
 
     let (server, _, kdl) = start_server_with_free_port(
-        "g2-err-v1.kdl",
+        "abs-err-v1.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -840,7 +842,7 @@ site "errpage.example" {{
 
     // Update the external error page and perform a real live reload.
     fs::write(&abs_404, b"<html>CUSTOM-EXTERNAL-404-V2</html>")?;
-    let generation = server.reload_from_str("g2-err-v2.kdl", &kdl)?;
+    let generation = server.reload_from_str("abs-err-v2.kdl", &kdl)?;
     assert!(generation >= 1);
 
     let (s2, b2) = https_get(https_addr, &connector, "errpage.example", "/missing").await?;
@@ -858,11 +860,11 @@ site "errpage.example" {{
 /// 1. A valid startup config with a rotating log directory reloads unchanged cleanly (parity).
 /// 2. Reloading a config that introduces a custom `client-ca` or `ai-publish` `require-signature`
 ///    verification key inside the active rotating log directory MUST fail closed with
-///    `CoreError::UnsafeDocroot`, leaving the previous config serving uninterrupted.
+///    `CoreError::UnsafeDocroot`, leaving the previous config active.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g7_r3_p1_p2_reload_parity_and_trust_anchor_under_rotating_log_dir() -> TestResult {
-    let tmp = TempDir::new("g7-r3-reload-trust")?;
+async fn reload_parity_and_trust_anchor_under_rotating_log_dir() -> TestResult {
+    let tmp = TempDir::new("reload-trust")?;
     let www = tmp.path.join("www");
     let logs = tmp.path.join("logs");
     let tls_dir = tmp.path.join("tls");
@@ -871,7 +873,7 @@ async fn g7_r3_p1_p2_reload_parity_and_trust_anchor_under_rotating_log_dir() -> 
     fs::create_dir_all(&logs)?;
     fs::create_dir_all(&tls_dir)?;
     fs::create_dir_all(&publish_store)?;
-    fs::write(www.join("index.html"), b"HELLO-G7-R3")?;
+    fs::write(www.join("index.html"), b"HELLO-RELOAD-TRUST")?;
 
     let cert_path = tls_dir.join("server.pem");
     let key_path = tls_dir.join("server.key");
@@ -891,7 +893,7 @@ async fn g7_r3_p1_p2_reload_parity_and_trust_anchor_under_rotating_log_dir() -> 
 
     let access_log = logs.join("access.log");
     let (server, tls_port, base_kdl) = start_server_with_free_port(
-        "g7-r3-v1.kdl",
+        "reload-trust-v1.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -921,7 +923,7 @@ site "g7trust.example" {{
     .await?;
 
     // 1. Unchanged config reloads cleanly (startup/reload parity).
-    let generation = server.reload_from_str("g7-r3-same.kdl", &base_kdl)?;
+    let generation = server.reload_from_str("reload-trust-same.kdl", &base_kdl)?;
     assert!(generation >= 1);
 
     // 2. Reload introducing custom `client-ca` inside the rotating log directory MUST fail closed.
@@ -944,7 +946,7 @@ site "g7trust.example" {{
         ca = ca_in_logs.to_string_lossy().replace('\\', "/"),
         www = www.to_string_lossy().replace('\\', "/"),
     );
-    let ca_err = server.reload_from_str("g7-r3-ca.kdl", &ca_kdl);
+    let ca_err = server.reload_from_str("reload-trust-ca.kdl", &ca_kdl);
     assert!(
         matches!(ca_err, Err(CoreError::UnsafeDocroot(_))),
         "reload introducing client-ca inside rotating log dir must fail closed, got: {ca_err:?}"
@@ -974,7 +976,7 @@ site "g7trust.example" {{
         storage = publish_store.to_string_lossy().replace('\\', "/"),
         sig_pub = sig_pub_in_logs.to_string_lossy().replace('\\', "/"),
     );
-    let pub_err = server.reload_from_str("g7-r3-pub.kdl", &pub_kdl);
+    let pub_err = server.reload_from_str("reload-trust-pub.kdl", &pub_kdl);
     assert!(
         matches!(pub_err, Err(CoreError::UnsafeDocroot(_))),
         "reload introducing publish signature key inside rotating log dir must fail closed, got: {pub_err:?}"
@@ -990,7 +992,7 @@ site "g7trust.example" {{
     let connector = build_h1_tls_connector(&dev_pem.cert_pem)?;
     let (status, body) = https_get(https_addr, &connector, "g7trust.example", "/").await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, "HELLO-G7-R3");
+    assert_eq!(body, "HELLO-RELOAD-TRUST");
 
     server.shutdown().await;
     Ok(())
@@ -1001,9 +1003,9 @@ site "g7trust.example" {{
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g7_r4_p1_tenant_symlink_error_page_into_log_dir_never_blocks_sibling_startup_or_reload()
+async fn tenant_symlink_error_page_into_log_dir_does_not_block_sibling_startup_or_reload()
 -> TestResult {
-    let tmp = TempDir::new("g7-r4-tenant-errpage")?;
+    let tmp = TempDir::new("tenant-errpage")?;
     let bad_tenant_root = tmp.path.join("tenant-a");
     let sibling_root = tmp.path.join("tenant-b");
     let logs = tmp.path.join("logs");
@@ -1033,7 +1035,7 @@ async fn g7_r4_p1_tenant_symlink_error_page_into_log_dir_never_blocks_sibling_st
     fs::write(&key_path, &dev_pem.key_pem)?;
 
     let (server, _, kdl) = start_server_with_free_port(
-        "g7-r4-errpage.kdl",
+        "tenant-errpage.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -1088,12 +1090,12 @@ site "good-sibling.example" {{
     assert_eq!(sa, StatusCode::NOT_FOUND);
     assert!(
         !ba.contains("PRIVATE-LOG-SECRET"),
-        "bad tenant symlinked error page must NEVER expose private log contents: {ba}"
+        "tenant symlinked error page must not return private log contents: {ba}"
     );
 
     // 3. Healthy sibling can still accept a live reload while bad tenant's symlink exists!
     fs::write(sibling_root.join("index.html"), b"SIBLING-OK-V2")?;
-    let generation = server.reload_from_str("g7-r4-errpage-reload.kdl", &kdl)?;
+    let generation = server.reload_from_str("tenant-errpage-reload.kdl", &kdl)?;
     assert!(generation >= 1);
     let (sb2, bb2) = https_get(https_addr, &connector, "good-sibling.example", "/").await?;
     assert_eq!(sb2, StatusCode::OK);
@@ -1110,8 +1112,8 @@ site "good-sibling.example" {{
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g7_r4_p1_p2_moved_log_alias_and_outward_trust_symlink_refused_on_reload() -> TestResult {
-    let tmp = TempDir::new("g7-r4-moved-alias")?;
+async fn moved_log_alias_and_outward_trust_symlink_refused_on_reload() -> TestResult {
+    let tmp = TempDir::new("moved-alias")?;
     let www = tmp.path.join("www");
     let logs_a = tmp.path.join("logs-a");
     let logs_b = tmp.path.join("logs-b");
@@ -1127,7 +1129,7 @@ async fn g7_r4_p1_p2_moved_log_alias_and_outward_trust_symlink_refused_on_reload
     let cert_path = tls_dir.join("server.pem");
     let key_path = tls_dir.join("server.key");
     let (_, dev_pem) = miraserve_tls::generate_dev_certificate(
-        &["stable.example".to_owned(), "leak-logs.example".to_owned()],
+        &["stable.example".to_owned(), "log-root.example".to_owned()],
         &build_crypto_provider(false),
     )?;
     fs::write(&cert_path, &dev_pem.cert_pem)?;
@@ -1145,7 +1147,7 @@ async fn g7_r4_p1_p2_moved_log_alias_and_outward_trust_symlink_refused_on_reload
     let server_log_b = logs_b.join("server.log");
 
     let (server, tls_port, _) = start_server_with_free_port(
-        "g7-r4-alias-v1.kdl",
+        "moved-alias-v1.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -1195,7 +1197,7 @@ site "stable.example" {{
         ca = outward_ca_in_logs_b.to_string_lossy().replace('\\', "/"),
         www = www.to_string_lossy().replace('\\', "/"),
     );
-    let sym_err = server.reload_from_str("g7-r4-outward-ca.kdl", &outward_ca_kdl);
+    let sym_err = server.reload_from_str("moved-alias-outward-ca.kdl", &outward_ca_kdl);
     assert!(
         matches!(sym_err, Err(CoreError::UnsafeDocroot(_))),
         "reload introducing outward-pointing trust-file symlink in rotating log dir must fail, got: {sym_err:?}"
@@ -1205,7 +1207,7 @@ site "stable.example" {{
     fs::remove_file(&alias)?;
     std::os::unix::fs::symlink(&logs_b, &alias)?;
 
-    let expose_logs_a_kdl = format!(
+    let logs_a_docroot_kdl = format!(
         r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h1"
@@ -1217,7 +1219,7 @@ server {{
 site "stable.example" {{
     root "{www}"
 }}
-site "leak-logs.example" {{
+site "log-root.example" {{
     root "{logs_a}"
 }}
 "#,
@@ -1226,7 +1228,7 @@ site "leak-logs.example" {{
         www = www.to_string_lossy().replace('\\', "/"),
         logs_a = logs_a.to_string_lossy().replace('\\', "/"),
     );
-    let moved_err = server.reload_from_str("g7-r4-expose-logs-a.kdl", &expose_logs_a_kdl);
+    let moved_err = server.reload_from_str("moved-alias-logs-a.kdl", &logs_a_docroot_kdl);
     assert!(
         matches!(moved_err, Err(CoreError::UnsafeDocroot(_))),
         "reload after log alias moved to another granted dir MUST fail closed, got: {moved_err:?}"
@@ -1245,7 +1247,7 @@ site "leak-logs.example" {{
     assert_eq!(b_ok, "ORIGINAL-SITE-OK");
 
     let (s_leak, b_leak) =
-        https_get(https_addr, &connector, "leak-logs.example", "/access.log").await?;
+        https_get(https_addr, &connector, "log-root.example", "/access.log").await?;
     assert_ne!(s_leak, StatusCode::OK);
     assert!(!b_leak.contains("SECRET-ACCESS-LOG-A"));
 
@@ -1254,7 +1256,7 @@ site "leak-logs.example" {{
 }
 
 /// Writes a dev certificate covering `hosts` into `dir` and returns `(cert, key, cert_pem)`.
-fn r5_dev_cert(
+fn reload_dev_cert(
     dir: &std::path::Path,
     hosts: &[&str],
 ) -> Result<(PathBuf, PathBuf, String), Box<dyn std::error::Error>> {
@@ -1270,7 +1272,9 @@ fn r5_dev_cert(
     Ok((cert_path, key_path, dev_pem.cert_pem))
 }
 
-fn r5_https_addr(server: &miraserve_core::RunningServer) -> Result<std::net::SocketAddr, String> {
+fn reload_https_addr(
+    server: &miraserve_core::RunningServer,
+) -> Result<std::net::SocketAddr, String> {
     server
         .bound_listeners()
         .iter()
@@ -1285,8 +1289,8 @@ fn r5_https_addr(server: &miraserve_core::RunningServer) -> Result<std::net::Soc
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g7_r5_p1_tenant_wasm_symlink_into_log_dir_isolated_to_route_with_rotation() -> TestResult {
-    let tmp = TempDir::new("r5-wasm-rot")?;
+async fn tenant_wasm_symlink_into_log_dir_isolated_to_route_with_rotation() -> TestResult {
+    let tmp = TempDir::new("wasm-rot")?;
     let tenant_root = tmp.path.join("tenant");
     let sibling_root = tmp.path.join("sibling");
     let logs = tmp.path.join("logs");
@@ -1300,12 +1304,12 @@ async fn g7_r5_p1_tenant_wasm_symlink_into_log_dir_isolated_to_route_with_rotati
     let module = tenant_root.join("edge.wasm");
     std::os::unix::fs::symlink(&access_log, &module)?;
 
-    let (cert, key, cert_pem) = r5_dev_cert(
+    let (cert, key, cert_pem) = reload_dev_cert(
         &tmp.path.join("tls"),
         &["tenant.example", "sibling.example"],
     )?;
     let (server, _, kdl) = start_server_with_free_port(
-        "r5-wasm-rot.kdl",
+        "wasm-rot.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -1341,7 +1345,7 @@ site "sibling.example" {{
         },
     )
     .await?;
-    let addr = r5_https_addr(&server)?;
+    let addr = reload_https_addr(&server)?;
     let connector = build_h1_tls_connector(&cert_pem)?;
 
     let (s_edge, b_edge) = https_get(addr, &connector, "tenant.example", "/edge/x").await?;
@@ -1352,7 +1356,7 @@ site "sibling.example" {{
     assert_eq!(b_sib, "SIBLING-V1");
 
     fs::write(sibling_root.join("index.html"), b"SIBLING-V2")?;
-    let generation = server.reload_from_str("r5-wasm-rot-reload.kdl", &kdl)?;
+    let generation = server.reload_from_str("wasm-rot-reload.kdl", &kdl)?;
     assert!(generation >= 1);
     let (s_sib2, b_sib2) = https_get(addr, &connector, "sibling.example", "/").await?;
     assert_eq!(s_sib2, StatusCode::OK);
@@ -1377,9 +1381,8 @@ site "sibling.example" {{
     ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"
 )]
 #[allow(clippy::too_many_lines)]
-async fn g7_r5_p1_intermediate_symlink_error_page_sandboxed_builtin_page_and_no_widening()
--> TestResult {
-    let tmp = TempDir::new("r5-errpage-ll")?;
+async fn intermediate_symlink_error_page_sandboxed_builtin_page_and_no_widening() -> TestResult {
+    let tmp = TempDir::new("errpage-ll")?;
     let tenant_root = tmp.path.join("tenant");
     let sibling_root = tmp.path.join("sibling");
     let unrelated = tmp.path.join("unrelated");
@@ -1393,12 +1396,12 @@ async fn g7_r5_p1_intermediate_symlink_error_page_sandboxed_builtin_page_and_no_
     let errors_link = tenant_root.join("errors");
     std::os::unix::fs::symlink(&unrelated, &errors_link)?;
 
-    let (cert, key, cert_pem) = r5_dev_cert(
+    let (cert, key, cert_pem) = reload_dev_cert(
         &tmp.path.join("tls"),
         &["tenant.example", "sibling.example"],
     )?;
     let (server, _, kdl) = start_server_with_free_port(
-        "r5-errpage-ll.kdl",
+        "errpage-ll.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -1436,7 +1439,7 @@ site "sibling.example" {{
         },
     )
     .await?;
-    let addr = r5_https_addr(&server)?;
+    let addr = reload_https_addr(&server)?;
     let connector = build_h1_tls_connector(&cert_pem)?;
 
     let (s404, b404) = https_get(addr, &connector, "tenant.example", "/missing").await?;
@@ -1457,7 +1460,7 @@ site "sibling.example" {{
         "Landlock policy must not grant read access to the unrelated directory"
     );
 
-    let generation = server.reload_from_str("r5-errpage-ll-reload.kdl", &kdl)?;
+    let generation = server.reload_from_str("errpage-ll-reload.kdl", &kdl)?;
     assert!(generation >= 1);
     let (s_sib2, _) = https_get(addr, &connector, "sibling.example", "/").await?;
     assert_eq!(s_sib2, StatusCode::OK);
@@ -1469,14 +1472,14 @@ site "sibling.example" {{
 /// A NON-rotating log placed beside (not inside) a site root starts and
 /// reloads unchanged; the same placement with rotation (directory-wide write grant) is refused.
 #[tokio::test]
-async fn g7_r5_p2_non_rotating_log_beside_docroot_starts_and_reloads() -> TestResult {
-    let tmp = TempDir::new("r5-plain-log")?;
+async fn non_rotating_log_beside_docroot_starts_and_reloads() -> TestResult {
+    let tmp = TempDir::new("plain-log")?;
     let www = tmp.path.join("www");
     fs::create_dir_all(&www)?;
     fs::write(www.join("index.html"), b"BESIDE-OK")?;
     let access_log = tmp.path.join("access.log");
 
-    let (cert, key, cert_pem) = r5_dev_cert(&tmp.path.join("tls"), &["beside.example"])?;
+    let (cert, key, cert_pem) = reload_dev_cert(&tmp.path.join("tls"), &["beside.example"])?;
     let make_kdl = |tls_port: u16| {
         format!(
             r#"
@@ -1504,7 +1507,7 @@ site "beside.example" {{
             let tls_port = reserve_free_port()?;
             let kdl = make_kdl(tls_port);
 
-            let (cfg_rot, _) = parse_kdl("r5-plain-rot.kdl", &kdl)?;
+            let (cfg_rot, _) = parse_kdl("plain-rot.kdl", &kdl)?;
             let refused = MiraServeServer::start(
                 Arc::new(ConfigStore::new(cfg_rot)),
                 ServerOptions {
@@ -1520,7 +1523,7 @@ site "beside.example" {{
                 "a rotating log whose directory contains the site root must be refused"
             );
 
-            let (cfg, _) = parse_kdl("r5-plain.kdl", &kdl)?;
+            let (cfg, _) = parse_kdl("plain.kdl", &kdl)?;
             match MiraServeServer::start(
                 Arc::new(ConfigStore::new(cfg)),
                 ServerOptions {
@@ -1548,12 +1551,12 @@ site "beside.example" {{
         };
         pair
     };
-    let addr = r5_https_addr(&server)?;
+    let addr = reload_https_addr(&server)?;
     let connector = build_h1_tls_connector(&cert_pem)?;
     let (status, body) = https_get(addr, &connector, "beside.example", "/").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "BESIDE-OK");
-    let generation = server.reload_from_str("r5-plain-reload.kdl", &kdl)?;
+    let generation = server.reload_from_str("plain-reload.kdl", &kdl)?;
     assert!(generation >= 1);
 
     server.shutdown().await;
@@ -1721,11 +1724,11 @@ fn spawn_unconfined_mock_acme_ca(
 #[tokio::test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
 #[allow(clippy::too_many_lines)]
-async fn r7_p1_enforced_landlock_acme_loads_cached_cert_and_reaches_local_ca() -> TestResult {
+async fn enforced_landlock_acme_loads_cached_cert_and_reaches_local_ca() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::Ordering;
 
-    let tmp = TempDir::new("r7-acme-landlock")?;
+    let tmp = TempDir::new("acme-landlock")?;
     let www = tmp.path.join("www");
     let acme_state = tmp.path.join("nested-ungranted").join("acme-state");
     let cfg_dir = tmp.path.join("cfg");
@@ -1773,7 +1776,7 @@ site "{domain}" {{
         www = www.display(),
     );
     fs::write(&cfg_path, &kdl)?;
-    let (cfg, _) = parse_kdl("r7-acme-ll.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("acme-ll.kdl", &kdl)?;
     let acme_cfg = cfg
         .server
         .tls
@@ -1926,15 +1929,15 @@ site "{domain}" {{
 #[tokio::test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
 #[allow(clippy::too_many_lines)]
-async fn g7_r6_enforced_replaced_error_page_dir_requires_restart_and_keeps_old_generation()
--> TestResult {
+async fn enforced_replaced_error_page_dir_requires_restart_and_keeps_old_generation() -> TestResult
+{
     enum FixtureOp {
         ReplaceChild,
         ReplaceDir,
         Cleanup,
     }
 
-    let tmp = TempDir::new("r6-errdir-replaced")?;
+    let tmp = TempDir::new("errdir-replaced")?;
     let www = tmp.path.join("www");
     let errors = tmp.path.join("errors");
     fs::create_dir_all(&www)?;
@@ -1942,7 +1945,7 @@ async fn g7_r6_enforced_replaced_error_page_dir_requires_restart_and_keeps_old_g
     fs::write(www.join("index.html"), b"SITE")?;
     fs::write(errors.join("404.html"), b"<h1>ORIGINAL-404</h1>")?;
 
-    let (cert, key, cert_pem) = r5_dev_cert(&tmp.path.join("tls"), &["errdir.example"])?;
+    let (cert, key, cert_pem) = reload_dev_cert(&tmp.path.join("tls"), &["errdir.example"])?;
     let make_kdl = |tls_port: u16| {
         format!(
             r#"
@@ -2007,7 +2010,7 @@ site "errdir.example" {{
     });
 
     let (server, _, kdl) = start_server_with_free_port(
-        "r6-errdir.kdl",
+        "errdir.kdl",
         make_kdl,
         ServerOptions {
             apply_sandbox: true,
@@ -2015,7 +2018,7 @@ site "errdir.example" {{
         },
     )
     .await?;
-    let addr = r5_https_addr(&server)?;
+    let addr = reload_https_addr(&server)?;
     let connector = build_h1_tls_connector(&cert_pem)?;
     let (s1, b1) = https_get(addr, &connector, "errdir.example", "/missing").await?;
     assert_eq!(s1, StatusCode::NOT_FOUND);
@@ -2029,7 +2032,7 @@ site "errdir.example" {{
     ack_rx
         .recv()?
         .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
-    let generation = server.reload_from_str("r6-errdir-child.kdl", &kdl)?;
+    let generation = server.reload_from_str("errdir-child.kdl", &kdl)?;
     assert!(generation >= 1);
     let (_, b2) = https_get(addr, &connector, "errdir.example", "/missing").await?;
     assert!(
@@ -2042,7 +2045,7 @@ site "errdir.example" {{
     ack_rx
         .recv()?
         .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
-    let refused = server.reload_from_str("r6-errdir-replaced.kdl", &kdl);
+    let refused = server.reload_from_str("errdir-replaced.kdl", &kdl);
     assert!(
         matches!(refused, Err(CoreError::RestartRequired(_))),
         "a replaced error-page directory must require a restart, got: {refused:?}"
@@ -2066,16 +2069,16 @@ site "errdir.example" {{
 /// is refused (the old generation keeps serving) even though nothing else changed, and once it is
 /// a real directory the same reload succeeds.
 #[tokio::test]
-async fn g7_r11_p2_reload_refuses_candidate_grant_failure_but_accepts_missing_tree() -> TestResult {
-    let tmp = TempDir::new("r11-reload-grant")?;
+async fn reload_refuses_candidate_grant_failure_but_accepts_missing_tree() -> TestResult {
+    let tmp = TempDir::new("reload-grant")?;
     let www = tmp.path.join("www");
     fs::create_dir_all(&www)?;
     fs::write(www.join("index.html"), b"GRANT-OK")?;
     let optional_tree = tmp.path.join("optional-tree");
 
-    let (cert, key, cert_pem) = r5_dev_cert(&tmp.path.join("tls"), &["grant.example"])?;
+    let (cert, key, cert_pem) = reload_dev_cert(&tmp.path.join("tls"), &["grant.example"])?;
     let (server, _, kdl) = start_server_with_free_port(
-        "r11-grant.kdl",
+        "reload-grant.kdl",
         |tls_port| {
             format!(
                 r#"
@@ -2105,15 +2108,15 @@ site "grant.example" {{
         },
     )
     .await?;
-    let addr = r5_https_addr(&server)?;
+    let addr = reload_https_addr(&server)?;
     let connector = build_h1_tls_connector(&cert_pem)?;
 
     // Missing optional tree: unchanged reload is fine.
-    let g1 = server.reload_from_str("r11-grant-missing.kdl", &kdl)?;
+    let g1 = server.reload_from_str("reload-grant-missing.kdl", &kdl)?;
 
     // Regular file at the tree path: refused, old generation still serves.
     fs::write(&optional_tree, b"not a directory")?;
-    let refused = server.reload_from_str("r11-grant-file.kdl", &kdl);
+    let refused = server.reload_from_str("reload-grant-file.kdl", &kdl);
     match &refused {
         Err(CoreError::Sandbox(err)) => assert!(
             err.to_string().contains("not a directory"),
@@ -2128,7 +2131,7 @@ site "grant.example" {{
     // Real directory: the same reload succeeds.
     fs::remove_file(&optional_tree)?;
     fs::create_dir_all(&optional_tree)?;
-    let g2 = server.reload_from_str("r11-grant-dir.kdl", &kdl)?;
+    let g2 = server.reload_from_str("reload-grant-dir.kdl", &kdl)?;
     assert!(g2 > g1, "a valid reload must publish a new generation");
 
     server.shutdown().await;
@@ -2219,7 +2222,7 @@ server {{
     assert_eq!(s_evil, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         !b_evil.contains("PRIVATE"),
-        "the log directory is never served"
+        "the log directory is not served"
     );
 
     server.shutdown().await;

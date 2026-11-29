@@ -16,10 +16,10 @@ use crate::ir::{
     normalize_route_pattern_with_mode, normalize_upstream_url, sanitize_diagnostic_text,
 };
 
-/// Maximum block nesting depth accepted by the Nginx AST parser (prevents stack overflow on hostile input).
+/// Maximum block nesting depth accepted by the Nginx AST parser (bounds recursion depth).
 const MAX_BLOCK_DEPTH: usize = 32;
 
-/// Security directives that cannot be auto-translated without widening access.
+/// Directives that require an explicit access policy.
 const NGINX_SECURITY_DIRECTIVES: &[&str] = &[
     "auth_basic",
     "auth_basic_user_file",
@@ -49,12 +49,7 @@ fn is_safe_nginx_directive_name(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Nginx directives that only tune performance, buffering, logging, compression, caching or TLS
-/// session behaviour. Dropping one never changes WHO may reach a path or WHAT content a path
-/// serves, so they are the only directives the importer may leave untranslated.
-///
-/// Everything not listed here and not explicitly translated is treated as a blocker: an importer
-/// that does not understand a directive cannot know it is harmless.
+/// Directives the importer skips in this scope.
 const NGINX_INERT_DIRECTIVES: &[&str] = &[
     "access_log",
     "error_log",
@@ -370,7 +365,7 @@ fn proxy_pass_pool_name<'u>(body: &[NginxItem], upstreams: &'u NginxUpstreams) -
     })
 }
 
-/// Returns `true` when dropping this Nginx directive cannot widen access or change served content
+/// Returns `true` when this Nginx directive is in the ignored inert list
 /// (see [`NGINX_INERT_DIRECTIVES`]). `gzip*`, `brotli*`, `open_file_cache*`, `proxy_cache*` and
 /// `fastcgi_cache*` families are inert as a whole.
 fn is_nginx_inert_directive(lower: &str) -> bool {
@@ -953,9 +948,7 @@ pub(crate) fn parse_nginx_raw_with_path(
         doc.push_security_downgrade(
             Some(overflow_line),
             "nesting",
-            format!(
-                "Nginx block nesting exceeded parser limit ({MAX_BLOCK_DEPTH}); deeper blocks could not be verified and sites were withheld"
-            ),
+            format!("Nginx block nesting exceeded parser limit ({MAX_BLOCK_DEPTH})."),
         );
     }
 
@@ -1065,7 +1058,7 @@ fn collect_servers(
                             Some(*line),
                             name.clone(),
                             format!(
-                                "Inherited Nginx `{name}` directive outside `server {{}}` cannot be auto-translated; server routes withheld"
+                                "Inherited Nginx `{name}` outside `server {{}}`: Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1089,7 +1082,7 @@ fn collect_servers(
                         Some(*line),
                         lower.clone(),
                         format!(
-                            "Inherited Nginx `{lower}` outside `server {{}}` is not reproduced by MiraServe and is not known to be inert; server routes withheld"
+                            "Inherited Nginx `{lower}` outside `server {{}}`: Port this directive's access policy before deployment."
                         ),
                     );
                 } else if matches!(
@@ -1119,9 +1112,7 @@ fn collect_servers(
                                 doc.push_security_downgrade(
                                     Some(*line),
                                     lower.clone(),
-                                    format!(
-                                        "Inherited Nginx `{lower} {hdr_label}` cannot be auto-translated ({reason}); server routes withheld"
-                                    ),
+                                    format!("Inherited Nginx `{lower} {hdr_label}`: {reason}"),
                                 );
                             }
                         }
@@ -1133,9 +1124,7 @@ fn collect_servers(
                         doc.push_note(
                             Some(*line),
                             "include",
-                            format!(
-                                "Nginx include `{safe_target}` matched known stock non-ACL path (assumed safe, not read)"
-                            ),
+                            format!("Recognized stock Nginx include path '{safe_target}'."),
                         );
                     } else {
                         scope_blockers.push((*line, "include".to_owned()));
@@ -1143,7 +1132,7 @@ fn collect_servers(
                             Some(*line),
                             "include",
                             format!(
-                                "Unexpanded Nginx `include {safe_target}` may contain inherited access/auth controls and cannot be safely imported without reading it"
+                                "Unexpanded Nginx `include {safe_target}` outside `server {{}}`: Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1161,7 +1150,7 @@ fn collect_servers(
                         Some(*line),
                         name.clone(),
                         format!(
-                            "Inherited Nginx security block `{name} {{ ... }}` outside `server {{}}` cannot be auto-translated; server routes withheld"
+                            "Inherited Nginx block `{name} {{ ... }}` outside `server {{}}`: Port this directive's access policy before deployment."
                         ),
                     );
                 }
@@ -1237,7 +1226,7 @@ fn process_server_block(
                             Some(*line),
                             name.clone(),
                             format!(
-                                "Server-level Nginx security directive '{name}' cannot be auto-translated; site routes withheld to avoid exposing protected resources"
+                                "Server-level Nginx directive '{name}': Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1251,9 +1240,7 @@ fn process_server_block(
                         doc.push_note(
                             Some(*line),
                             "include",
-                            format!(
-                                "Nginx include `{safe_target}` matched known stock non-ACL path (assumed safe, not read)"
-                            ),
+                            format!("Recognized stock Nginx include path '{safe_target}'."),
                         );
                     } else {
                         // Never echo raw untrusted include targets into KDL comments.
@@ -1262,7 +1249,7 @@ fn process_server_block(
                             Some(*line),
                             "include",
                             format!(
-                                "Unexpanded server-level Nginx `include {safe_target}` may enforce auth/ACLs; site routes withheld"
+                                "Unexpanded server-level Nginx `include {safe_target}`: Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1279,7 +1266,7 @@ fn process_server_block(
                                     Some(*line),
                                     "listen",
                                     format!(
-                                        "Nginx Unix-socket listener `listen {first}` cannot be mapped to a public TCP listener safely; configure explicitly"
+                                        "Nginx Unix-socket listener `listen {first}`: configure an explicit TCP listener before deployment."
                                     ),
                                 );
                             } else {
@@ -1298,7 +1285,7 @@ fn process_server_block(
                                         Some(*line),
                                         "listen",
                                         format!(
-                                            "Nginx listener `listen {first}` uses a hostname or unsupported bind syntax that cannot be resolved safely; site withheld to prevent unintended public exposure"
+                                            "Nginx listener `listen {first}`: Configure an explicit listener address and a port from 1 through 65535 before deployment."
                                         ),
                                     );
                                 }
@@ -1400,9 +1387,7 @@ fn process_server_block(
                                     doc.push_security_downgrade(
                                         Some(*line),
                                         lower.clone(),
-                                        format!(
-                                            "Server-level Nginx `{lower} {hdr_label}` cannot be auto-translated ({reason}); site routes withheld"
-                                        ),
+                                        format!("Server-level Nginx `{lower} {hdr_label}`: {reason}"),
                                     );
                                 }
                             }
@@ -1429,9 +1414,7 @@ fn process_server_block(
                                     doc.push_security_downgrade(
                                         Some(*line),
                                         lower.clone(),
-                                        format!(
-                                            "Server-level Nginx `{lower} {hdr_label}` cannot be auto-translated ({reason}); site routes withheld"
-                                        ),
+                                        format!("Server-level Nginx `{lower} {hdr_label}`: {reason}"),
                                     );
                                 }
                             }
@@ -1444,7 +1427,7 @@ fn process_server_block(
                             Some(*line),
                             "client_max_body_size",
                             format!(
-                                "Nginx `client_max_body_size {val}` is not auto-translated; configure `server.limits.max-body-size` in MiraServe KDL if you need a non-default upload limit"
+                                "Nginx `client_max_body_size {val}`: Configure `server.limits.max-body-bytes` before deployment."
                             ),
                         );
                     }
@@ -1465,7 +1448,7 @@ fn process_server_block(
                                     Some(*line),
                                     "return",
                                     format!(
-                                        "Server-level access denial 'return {}' cannot be auto-translated; site withheld",
+                                        "Server-level Nginx 'return {}': Port this directive's access policy before deployment.",
                                         args.join(" ")
                                     ),
                                 );
@@ -1505,7 +1488,7 @@ fn process_server_block(
                             Some(*line),
                             label.clone(),
                             format!(
-                                "Server-level Nginx directive '{label}' is not translated and is not known to be inert; site withheld because it may change what is served or who may reach it"
+                                "Server-level Nginx directive '{label}': Port this directive's access policy before deployment."
                             ),
                         );
                     }
@@ -1561,7 +1544,7 @@ fn process_server_block(
                         Some(*line),
                         name.clone(),
                         format!(
-                            "Server-level Nginx block '{name}' enforces access/security controls that cannot be auto-translated"
+                            "Server-level Nginx block '{name}': Port this directive's access policy before deployment."
                         ),
                     );
                 } else if lower_block == "types" {
@@ -1579,7 +1562,7 @@ fn process_server_block(
                         Some(*line),
                         label.clone(),
                         format!(
-                            "Server-level Nginx block '{label}' is not translated and is not known to be inert; site withheld because it may change what is served or who may reach it"
+                            "Server-level Nginx block '{label}': Port this directive's access policy before deployment."
                         ),
                     );
                 }
@@ -1602,7 +1585,7 @@ fn process_server_block(
                 Some(loc_line),
                 "deny",
                 format!(
-                    "Nginx dotfile deny block '{raw_pat}' is NOT enforced automatically on reverse-proxy routes; block dotfile paths explicitly or restrict upstream"
+                    "For Nginx dotfile rule '{raw_pat}', configure the corresponding access rule on the upstream or restrict the affected route."
                 ),
             );
         } else {
@@ -1626,7 +1609,7 @@ fn process_server_block(
                 Some(loc_line),
                 "deny",
                 format!(
-                    "Nginx deny location '{raw_pat}' cannot be auto-translated without preset \"wordpress-hardened\"; site routes withheld"
+                    "Nginx location '{raw_pat}': Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -1639,7 +1622,7 @@ fn process_server_block(
         doc.push_security_downgrade(
             None,
             "return",
-            "Nginx `return 444` silent connection drop cannot be auto-translated (MiraServe serves a default response on unmatched Host headers instead of resetting TCP); review host filtering manually",
+            "Nginx `return 444`: Configure the intended host policy before deployment.",
         );
         if site.hosts.is_empty() && !has_non_redirect_content && site.root.is_none() {
             return;
@@ -1661,7 +1644,7 @@ fn process_server_block(
                 Some(ret_line),
                 "return",
                 format!(
-                    "Server-level access denial 'return {ret_args}' cannot be auto-translated; site withheld"
+                    "Server-level Nginx 'return {ret_args}': Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -1902,7 +1885,7 @@ fn process_location_block(
                 Some(sec_line),
                 directive.clone(),
                 format!(
-                    "Nginx location '{raw_pat}' uses '{directive}' which cannot be auto-translated; route omitted to avoid exposing protected endpoint"
+                    "Nginx location '{raw_pat}' ({directive}): Port this directive's access policy before deployment."
                 ),
             );
         }
@@ -1910,7 +1893,7 @@ fn process_location_block(
     }
 
     // Strictly classify regex PHP locations so allow-lists like
-    // `^/(index|wp-login|wp-cron)\.php$` emit exact routes (NEVER widened to `*.php`), multi-
+    // `^/(index|wp-login|wp-cron)\.php$` emit exact routes (not `*.php`), multi-
     // extension regexes like `\.(php|phtml|php5)$` emit one FastCGI route per extension, and
     // untranslatable PHP regexes fail closed with a security downgrade!
     let patterns: Vec<String> = if is_regex {
@@ -1924,7 +1907,7 @@ fn process_location_block(
                         Some(line),
                         "location",
                         format!(
-                            "Nginx PHP regex location '{raw_pat}' cannot be represented faithfully without widening or narrowing PHP execution; configure explicit routes manually"
+                            "Nginx PHP regex location '{raw_pat}': Configure the FastCGI route for this source scope before deployment."
                         ),
                     );
                 } else if proxy_targets.is_some() || try_files.is_some() {
@@ -2037,9 +2020,7 @@ fn collect_location_directives(
                         doc.push_note(
                             Some(*line),
                             "include",
-                            format!(
-                                "Nginx include `{safe_target}` matched known stock non-ACL path (assumed safe, not read)"
-                            ),
+                            format!("Recognized stock Nginx include path '{safe_target}'."),
                         );
                     } else {
                         security_blockers.push((*line, "include".to_owned()));
@@ -2107,7 +2088,7 @@ fn collect_location_directives(
                             Some(*line),
                             "client_max_body_size",
                             format!(
-                                "Nginx location `client_max_body_size {val}` is not auto-translated; configure `server.limits.max-body-size` in MiraServe KDL if needed"
+                                "Nginx location `client_max_body_size {val}`: Configure `server.limits.max-body-bytes` before deployment."
                             ),
                         );
                     }

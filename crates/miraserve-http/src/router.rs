@@ -323,7 +323,7 @@ fn acme_webroot_with_reserved(
     if !reserved.is_empty() {
         tracing::error!(
             acme_webroot = %webroot.display(),
-            "configured credential files are named inside the acme-webroot challenge directory; those names are never answered (move the credentials elsewhere)"
+            "configured credential files are named inside the acme-webroot challenge directory; move the credentials out of the challenge directory"
         );
     }
     (Some(webroot), reserved)
@@ -1143,7 +1143,7 @@ enum CompiledHandler {
 /// Returns `true` when the last path segment looks like a filename with an extension (e.g.
 /// `/assets/app.css`, `/img/hero.webp`), and `false` for directories (`/`, `/about/`),
 /// extensionless routes (`/about`, `/wp-json/wp/v2/posts`), hidden dotfiles (`/.env`), or trailing
-/// dots (`/foo.`). Pure byte scan, zero allocation.
+/// dots (`/foo.`). Pure byte scan without allocation.
 #[inline]
 fn path_has_file_extension(canonical_path: &str) -> bool {
     if canonical_path.ends_with('/') {
@@ -1918,7 +1918,7 @@ impl CompiledRouter {
     }
 
     /// Synchronously classifies an incoming HTTP/2 request at `service.call` time (no filesystem
-    /// I/O, zero allocation on canonical lowercase requests) to decide whether its stream future
+    /// I/O, no allocation on canonical lowercase requests) to decide whether its stream future
     /// runs inside the connection's own task ([`crate::h2_intask::StreamExec::InTask`]) or as its
     /// own spawned Tokio task ([`crate::h2_intask::StreamExec::Spawn`], v0.1.4's model).
     ///
@@ -2242,8 +2242,7 @@ impl CompiledRouter {
         );
 
         // 3. Domain-scoped, method-restricted RFC 8555 ACME HTTP-01 challenge responder.
-        //    Fast path: guard with the static prefix so non-ACME requests never enter (or include
-        //    in `pipeline_tracked`'s inline state) the async webroot lookup future.
+        //    The ACME path prefix guards the async webroot lookup.
         let mut acme_probed_fs = false;
         if !path_flags.has_strict_fs_violation()
             && orig_canonical_path.starts_with(ACME_HTTP01_PREFIX)
@@ -2345,7 +2344,7 @@ impl CompiledRouter {
             return resp;
         };
 
-        // 4. Enforce TLS SNI/Host binding & per-site TLS 1.3 policy (defeats HTTP/2 coalescing downgrade).
+        // 4. Enforce TLS SNI/Host binding & per-site TLS 1.3 policy (for HTTP/2 coalescing).
         if ctx.is_https
             && let Some(tls) = &ctx.tls
         {
@@ -4705,7 +4704,7 @@ async fn handle_ai_publish_mcp(
         return resp;
     }
 
-    // Fast header-level authentication precheck BEFORE buffering request body!
+    // Header-level authentication precheck before buffering the request body.
     {
         let auth_ctx = McpPublishAuthContext {
             endpoint_path: &endpoint_path,
@@ -4936,13 +4935,13 @@ fn owner_dir_violation(
                     real.display()
                 ));
             }
-            None => return Some("the document root's location cannot be verified".to_owned()),
+            None => return Some("Could not resolve the opened document root.".to_owned()),
         }
     }
     None
 }
 
-/// Opens a static server that never serves `secret_files`.
+/// Opens a static server with the configured credential-file identities.
 fn open_static(
     secret_files: &Arc<[(u64, u64)]>,
     root: impl AsRef<std::path::Path>,
@@ -5216,9 +5215,7 @@ fn compile_site(
         .map(|preset| Arc::new(SitePresetGuard::new(preset)));
     let bot_auth = match &site.bot_auth {
         Some(ba) => {
-            // Atomic reload isolation: build a FRESH per-site AgentKeyRegistry from KDL
-            // so removed keys vanish immediately upon reload commit, failed reloads never mutate
-            // live registries, and Site A's KDL keys never bleed into Site B!
+            // Build a fresh per-site key registry from this configuration.
             let site_keys = Arc::new(AgentKeyRegistry::new());
             site_keys
                 .load_from_bot_auth_config(ba)
@@ -5963,7 +5960,7 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
     // path; Markdown never carries a static descriptor across sibling policy checks.
     let mut lookup = None;
     if !site.routed_fastcgi_extensions.is_empty() {
-        // Opt-in file-cache fast path ahead of the FastCGI script directory-index disk probe:
+        // Opt-in file-cache lookup ahead of the FastCGI script directory-index disk probe:
         // compiled out entirely when `CACHE_ATTACHED` is false. Hits remain unaffected by
         // `RequestCacheNoAdmit`.
         if CACHE_ATTACHED {
@@ -7471,7 +7468,7 @@ async fn execute_wasm_plugin(
         }
         Err(err) => {
             let (status, label) = err.http_status_and_label();
-            // Record full fuel budget only on actual fuel exhaustion; never expose raw
+            // Record full fuel budget only on actual fuel exhaustion; do not include raw
             // Wasmtime internals to clients or misclassify guest traps as security blocks.
             let fuel_charged = if matches!(err, miraserve_wasm::WasmError::FuelExhausted { .. }) {
                 runtime.config().max_fuel
@@ -8273,8 +8270,7 @@ impl http_body::Body for StreamingCompressedBody {
 }
 
 /// Worker-loop counterpart of [`StreamingCompressedBody`]: bounds inline compression to
-/// [`WORKER_LOOP_COMPRESS_CHUNK_BYTES`] (64 KiB) per poll and yields between pieces so one
-/// stream cannot starve other connections sharing the same single-thread worker event loop.
+/// [`WORKER_LOOP_COMPRESS_CHUNK_BYTES`] (64 KiB) per poll and yields between pieces.
 struct YieldingStreamingCompressedBody {
     inner: HttpBody,
     compressor: StreamCompressor,
@@ -8617,7 +8613,7 @@ async fn compress_buffered_on_worker_pool(
     enc: ContentEncoding,
     raw: Bytes,
 ) -> BufferedCompressOutcome {
-    // Try an immediately available permit first (zero waiter-budget charge). If all permits are
+    // Try an immediately available permit first (no waiter-budget charge). If all permits are
     // busy, charge `raw.len()` against the process-wide 32 MiB waiter byte budget and release the
     // charge as soon as a permit is acquired or the waiting future is dropped. When the waiter
     // budget is full, return uncompressed immediately rather than letting idle waiters accumulate
@@ -9145,7 +9141,7 @@ fn proxied_response_fails_instance_guards<B: http_body::Body>(
 /// Synchronous header-stage half of proxied-response compression: handles categorical guards,
 /// `Vary: Accept-Encoding`, instance guards, encoding negotiation, and unknown-length incremental
 /// streaming without awaiting, returning `ControlFlow::Continue` only when a known-length body
-/// must be buffered and compressed asynchronously (so bypassed/streaming responses pay zero async
+/// must be buffered and compressed asynchronously (so bypassed/streaming responses skip async
 /// future state inside `execute_route` and zero boxing).
 #[allow(clippy::too_many_lines)]
 fn try_compress_proxied_response_sync(
@@ -9258,7 +9254,7 @@ fn try_compress_proxied_response_sync(
 }
 
 /// Async buffering + compression half of proxied-response compression, boxed out of
-/// `execute_route` so bypassed and streaming responses add zero state to `pipeline_tracked`.
+/// `execute_route` so bypassed and streaming responses add no state to `pipeline_tracked`.
 #[allow(clippy::too_many_lines)]
 async fn buffer_and_compress_proxied_response(
     resp: Response<PipeRespBody>,
@@ -10449,8 +10445,7 @@ site "b.example" {
         use miraserve_tls::AcmeChallengeStore;
         use std::sync::Arc;
 
-        let dir =
-            std::env::temp_dir().join(format!("miraserve-diet2-framing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("miraserve-framing-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("ok.txt"), b"hello")?;
         let root_kdl = dir.display().to_string().replace('\\', "/");
@@ -10544,7 +10539,7 @@ site "example.test" {{
                     .header(TRANSFER_ENCODING, "chunked")
                     .body(empty_http_body())?,
                 StatusCode::BAD_REQUEST,
-                "cl_te_smuggle",
+                "cl_and_te",
             ),
             (
                 Request::builder()
@@ -10653,7 +10648,7 @@ site "with-route-hdrs.example" {{
     route "/app/*" {{
         try-files "{{path}}" "/./version.json"
         headers {{
-            set "x-app" "must-not-leak"
+            set "x-app" "route-only"
         }}
     }}
 }}
@@ -10985,7 +10980,7 @@ site "md-prot.example" {{
 // Linux and Android only: the file cache admits a response only when its file was selected by the
 // link-free lookup, which exists on those platforms alone (see `miraserve-static`).
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-mod file_cache_p1_3_tests {
+mod file_cache_probe_tests {
     use super::{
         ACME_WEBROOT_PROBE_TEST_HOOK, AFTER_REWRITES_TEST_HOOK, ROUTER_ACME_PROBED_FS_SET,
         ROUTER_CACHE_LOOKUP_OR_ADMIT_CALLS, ROUTER_CACHE_SITE_BRANCH_HITS,
@@ -11074,14 +11069,14 @@ mod file_cache_p1_3_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn p1_3_acme_webroot_delayed_probe_miss_declines_admission_while_hits_and_acme_unaffected()
+    async fn acme_webroot_delayed_probe_miss_declines_admission_while_hits_and_acme_unaffected()
     -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
 
         let _lock = ROUTER_HOOK_TEST_LOCK.lock().await;
         let _clear = ClearHooksGuard;
 
-        let base = temp_dir("p1-3-acme")?;
+        let base = temp_dir("fc-acme-probe")?;
         let webroot = base.join("acme-webroot");
         let challenges = webroot.join(".well-known").join("acme-challenge");
         std::fs::create_dir_all(&challenges)?;
@@ -11125,7 +11120,7 @@ site "acme-tf.example.test" {{
             root_static = kdl_path(&root_static),
             root_tf = kdl_path(&root_tf),
         );
-        let (cfg, _) = parse_kdl("acme-p1-3.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("acme-probe.kdl", &kdl)?;
         let clock = ManualClock::new();
         let engine = HttpEngine::from_config_with_file_cache_clock(
             &cfg,
@@ -11156,7 +11151,7 @@ site "acme-tf.example.test" {{
         assert_eq!(
             engine.telemetry().file_cache_counts().2,
             0,
-            "P1-3: direct static fallthrough after ACME webroot probe must NOT admit"
+            "direct static fallthrough after ACME webroot probe must NOT admit"
         );
         assert_eq!(engine.file_cache_budget_used(), 0);
 
@@ -11185,7 +11180,7 @@ site "acme-tf.example.test" {{
         assert_eq!(
             engine.telemetry().file_cache_counts().2,
             0,
-            "P1-3: try-files fallthrough after ACME webroot probe must NOT admit"
+            "try-files fallthrough after ACME webroot probe must NOT admit"
         );
         *ACME_WEBROOT_PROBE_TEST_HOOK
             .write()
@@ -11207,7 +11202,7 @@ site "acme-tf.example.test" {{
         assert_eq!(st_hit, StatusCode::OK);
         assert_eq!(
             body_hit, b"warm-v1",
-            "P1-3: ACME webroot miss must leave fresh cache hits unaffected"
+            "ACME webroot miss must leave fresh cache hits unaffected"
         );
         assert_eq!(engine.telemetry().file_cache_counts().0, 1);
 
@@ -11221,7 +11216,7 @@ site "acme-tf.example.test" {{
         assert_eq!(
             body_acme,
             key_auth.as_bytes(),
-            "P1-3: newly installed ACME webroot token must still answer before static dispatch"
+            "newly installed ACME webroot token must still answer before static dispatch"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -11232,11 +11227,11 @@ site "acme-tf.example.test" {{
     /// probe), the earlier pre-rewrite sample MUST win over the later index-probe sample.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn p1_3_filesystem_rewrite_plus_fastcgi_index_probe_keeps_earlier_sample() -> TestResult {
+    async fn filesystem_rewrite_plus_fastcgi_index_probe_keeps_earlier_sample() -> TestResult {
         let _lock = ROUTER_HOOK_TEST_LOCK.lock().await;
         let _clear = ClearHooksGuard;
 
-        let base = temp_dir("p1-3-rw-fcgi")?;
+        let base = temp_dir("fc-rw-fcgi")?;
         let root = base.join("root");
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub)?;
@@ -11309,7 +11304,7 @@ site "rw-fcgi.example.test" {{
         assert_eq!(st_exp, StatusCode::OK);
         assert_eq!(
             body_exp, b"index-v2",
-            "P1-3: earlier pre-rewrite sample (0ms -> 100ms) must win over later FastCGI index sample (60ms -> 160ms)"
+            "earlier pre-rewrite sample (0ms -> 100ms) must win over later FastCGI index sample (60ms -> 160ms)"
         );
 
         // Part 2: Rewrite takes 120 ms (> 100 ms window) before FastCGI index probe -> MUST NOT
@@ -11329,7 +11324,7 @@ site "rw-fcgi.example.test" {{
         assert_eq!(
             engine.telemetry().file_cache_counts().2,
             fills_before,
-            "P1-3: when earlier pre-rewrite sample already expired, later index probe must NOT admit"
+            "when earlier pre-rewrite sample already expired, later index probe must NOT admit"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -11344,14 +11339,14 @@ site "rw-fcgi.example.test" {{
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r3_cache_off_request_set_zero_clock_reads_and_zero_cache_calls() -> TestResult {
+    async fn cache_off_request_set_zero_clock_reads_and_zero_cache_calls() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::AtomicUsize;
 
         let _lock = ROUTER_HOOK_TEST_LOCK.lock().await;
         let _clear = ClearHooksGuard;
 
-        let base = temp_dir("r3-cache-off-zero")?;
+        let base = temp_dir("cache-off-zero")?;
         let webroot = base.join("acme-webroot");
         let challenges = webroot.join(".well-known").join("acme-challenge");
         std::fs::create_dir_all(&challenges)?;
@@ -11411,7 +11406,7 @@ site "off-fcgi.example.test" {{
             webroot = kdl_path(&webroot),
             off_root = kdl_path(&off_root),
         );
-        let (cfg_off, _) = parse_kdl("r3-all-off.kdl", &kdl_all_off)?;
+        let (cfg_off, _) = parse_kdl("cache-all-off.kdl", &kdl_all_off)?;
         let clock_off = ManualClock::new();
         let engine_off = HttpEngine::from_config_with_file_cache_clock(
             &cfg_off,
@@ -11469,7 +11464,7 @@ site "off-fcgi.example.test" {{
         assert_eq!(
             ROUTER_CACHE_SITE_BRANCH_HITS.load(Ordering::Relaxed),
             0,
-            "cache-off all-off server must never enter site file-cache branch"
+            "cache-off all-off server must not enter site file-cache branch"
         );
         assert_eq!(
             ROUTER_CACHE_LOOKUP_OR_ADMIT_CALLS.load(Ordering::Relaxed),
@@ -11541,7 +11536,7 @@ site "on-mixed.example.test" {{
             off_root = kdl_path(&off_root),
             on_root = kdl_path(&on_root),
         );
-        let (cfg_mixed, _) = parse_kdl("r3-mixed.kdl", &kdl_mixed)?;
+        let (cfg_mixed, _) = parse_kdl("cache-mixed.kdl", &kdl_mixed)?;
         let clock_mixed = ManualClock::new();
         let engine_mixed = HttpEngine::from_config_with_file_cache_clock(
             &cfg_mixed,
@@ -11634,8 +11629,8 @@ site "on-mixed.example.test" {{
     /// their `has_file_cache` boolean accurately so cache-off sites/routes execute one boolean
     /// check at site dispatch and zero downstream cache-option checks.
     #[test]
-    fn r1_item4_cached_has_file_cache_flags_on_router_site_and_route() -> TestResult {
-        let base = temp_dir("r1-item4-flags")?;
+    fn cached_has_file_cache_flags_on_router_site_and_route() -> TestResult {
+        let base = temp_dir("file-cache-flags")?;
         let off_root = base.join("off");
         let on_root = base.join("on");
         std::fs::create_dir_all(&off_root)?;
@@ -11665,7 +11660,7 @@ site "on.example.test" {{
             off = kdl_path(&off_root),
             on = kdl_path(&on_root),
         );
-        let (cfg, _) = parse_kdl("r1-item4-flags.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("file-cache-flags.kdl", &kdl)?;
         let router =
             super::CompiledRouter::compile(&cfg, &Arc::new(super::AgentKeyRegistry::new()))?;
         assert!(router.has_file_cache);
@@ -12226,7 +12221,7 @@ site "acme.nb.test" {{
     /// `Vary: Accept-Encoding` when the waiter budget is saturated, and refund waiter bytes on
     /// cancellation/drop.
     #[test]
-    fn p2_2_compression_waiter_drops_frames_and_bounds_waiter_bytes()
+    fn compression_waiter_drops_frames_and_bounds_waiter_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
         let _serial = COMPRESS_POOL_TEST_LOCK
             .lock()
@@ -12324,14 +12319,14 @@ site "acme.nb.test" {{
     /// respond, redirect, fastcgi-without-root, acme-webroot) from configs that serve or inspect
     /// static document roots (`site.root`, `static`, `try-files`, `fastcgi` with `root`).
     #[test]
-    fn p1_c_compiled_router_has_static_work_inventory() -> Result<(), Box<dyn std::error::Error>> {
+    fn compiled_router_has_static_work_inventory() -> Result<(), Box<dyn std::error::Error>> {
         use miraserve_config::parse_kdl;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let tmp =
-            std::env::temp_dir().join(format!("miraserve-p1c-inv-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("miraserve-inv-{}-{nanos}", std::process::id()));
         let webroot = tmp.join("acme");
         let docroot = tmp.join("www");
         std::fs::create_dir_all(&webroot)?;
@@ -13453,7 +13448,7 @@ site "h1only.test" {{
     ///   `identity` is excluded.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p2_2_compression_saturation_respects_identity_q0_and_wildcard_q0()
+    fn compression_saturation_respects_identity_q0_and_wildcard_q0()
     -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
         use http_body_util::BodyExt as _;
@@ -14213,7 +14208,7 @@ site "h1only.test" {{
     /// the v0.1.4 source via a literal table (zero calls to production guard helpers).
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn round8_proxy_vary_structural_across_all_outcomes_and_guards()
+    fn proxy_vary_structural_across_all_outcomes_and_guards()
     -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{
             CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, TRAILER,
@@ -14603,7 +14598,7 @@ site "h1only.test" {{
                 )
                 .await;
                 assert!(r.headers().get(CONTENT_ENCODING).is_none());
-                assert_vary_behavior("saturated-zstd-residual", upstream_vary, r.headers());
+                assert_vary_behavior("saturated-zstd-fallback", upstream_vary, r.headers());
             }
 
             drop(waiter_a);
@@ -15368,7 +15363,7 @@ site "h1only.test" {{
     ///    when the upstream streams it without `Content-Length`; MiraServe compresses it as
     ///    `Content-Encoding: gzip` with `Vary: Accept-Encoding`.
     #[test]
-    fn round9_codex_small_cl_then_chunked_identity_excluded_preserves_vary()
+    fn small_cl_then_chunked_identity_excluded_preserves_vary()
     -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 
@@ -15485,7 +15480,7 @@ site "h1only.test" {{
     ///    an uncompressed identity `200` on cache miss.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn round10_codex_200_then_304_with_vary_origin_preserves_accept_encoding()
+    fn proxy_200_then_304_with_vary_origin_preserves_accept_encoding()
     -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{
             CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY,
@@ -15525,7 +15520,7 @@ site "h1only.test" {{
         }
 
         // Hold `COMPRESS_POOL_TEST_LOCK` so Step 1's buffered gzip compression cannot
-        // race `round8_proxy_vary_structural_across_all_outcomes_and_guards`'s forced-failure hook.
+        // race `proxy_vary_structural_across_all_outcomes_and_guards`'s forced-failure hook.
         let _serial = COMPRESS_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -15613,7 +15608,7 @@ site "h1only.test" {{
                 assert_eq!(
                     polls.load(Ordering::SeqCst),
                     0,
-                    "304 body must never be polled/touched"
+                    "304 body must not be polled/touched"
                 );
                 assert!(out_304.headers().get(CONTENT_ENCODING).is_none());
                 assert_eq!(
@@ -15734,7 +15729,7 @@ site "h1only.test" {{
     ///    forwarded WITHOUT `Vary` and with zero body polls so the stored `Vary` survives.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn round11_codex_head_and_304_without_vary_preserve_stored_dimensions()
+    fn proxy_head_and_304_without_vary_preserve_stored_dimensions()
     -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{
             CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY,
@@ -15774,7 +15769,7 @@ site "h1only.test" {{
         }
 
         // Hold `COMPRESS_POOL_TEST_LOCK` around the buffered gzip step so this test cannot race
-        // `round8_proxy_vary_structural_across_all_outcomes_and_guards`'s forced-failure hook.
+        // `proxy_vary_structural_across_all_outcomes_and_guards`'s forced-failure hook.
         let _serial = COMPRESS_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -15859,7 +15854,7 @@ site "h1only.test" {{
                     assert_eq!(
                         polls.load(Ordering::SeqCst),
                         0,
-                        "HEAD without Vary must never poll body"
+                        "HEAD without Vary must not poll body"
                     );
                     assert!(out_head.headers().get(CONTENT_ENCODING).is_none());
                     assert!(out_head.headers().get(CONTENT_LENGTH).is_none());
@@ -15914,7 +15909,7 @@ site "h1only.test" {{
                         assert_eq!(
                             polls.load(Ordering::SeqCst),
                             0,
-                            "304 without Vary must never poll body"
+                            "304 without Vary must not poll body"
                         );
                         assert!(out_304.headers().get(CONTENT_ENCODING).is_none());
                         assert!(
@@ -15951,8 +15946,7 @@ site "h1only.test" {{
     /// - `HEAD` failing any non-method categorical guard stays untouched even with upstream `Vary`.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn round10_proxy_head_vary_matches_get_categorical_guards()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn proxy_head_vary_matches_get_categorical_guards() -> Result<(), Box<dyn std::error::Error>> {
         use http::header::{
             CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, TRAILER,
             VARY,
@@ -16054,7 +16048,7 @@ site "h1only.test" {{
                         assert_eq!(
                             polls.load(Ordering::SeqCst),
                             0,
-                            "{label}: HEAD body must never be polled"
+                            "{label}: HEAD body must not be polled"
                         );
                         assert!(out.headers().get(CONTENT_ENCODING).is_none());
                         if status == StatusCode::OK {
@@ -16172,7 +16166,7 @@ site "h1only.test" {{
                         assert_eq!(
                             polls.load(Ordering::SeqCst),
                             0,
-                            "{label}: HEAD body must never be polled"
+                            "{label}: HEAD body must not be polled"
                         );
                         let expected: Vec<&str> = up_vary.into_iter().collect();
                         assert_eq!(
@@ -16193,7 +16187,7 @@ site "h1only.test" {{
     /// `basic-auth`, ACME, upgrades (`CONNECT` / extended `CONNECT` / `Upgrade`), and error paths.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn round6_classify_h2_stream_exec_all_handlers_and_edge_cases()
+    fn classify_h2_stream_exec_all_handlers_and_edge_cases()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::h2_intask::StreamExec;
         use http::Request;
@@ -16203,7 +16197,7 @@ site "h1only.test" {{
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let tmp = std::env::temp_dir().join(format!(
-            "miraserve-r6-classify-{}-{}",
+            "miraserve-h2-classify-{}-{}",
             std::process::id(),
             nanos
         ));
@@ -16330,7 +16324,7 @@ site "proxy-only.test" {{
 "#
         );
 
-        let (cfg, _) = parse_kdl("r6-classify.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("h2-classify.kdl", &kdl)?;
         let keys = Arc::new(miraserve_ai::AgentKeyRegistry::default());
         let router = super::CompiledRouter::compile(&cfg, &keys)?;
         let acme = miraserve_tls::AcmeChallengeStore::new();
@@ -16695,7 +16689,7 @@ site "proxy-only.test" {{
     /// 3. Full `HttpEngine::classify_h2_stream_exec` + `StreamHandoff::set` (and consume) on
     ///    non-canonical requests (percent-encoded path + upper-case host).
     #[test]
-    fn round6_classify_h2_stream_exec_cost_measurement() -> Result<(), Box<dyn std::error::Error>> {
+    fn classify_h2_stream_exec_cost_measurement() -> Result<(), Box<dyn std::error::Error>> {
         use crate::HttpEngine;
         use crate::h2_intask::{InTaskExec, StreamExec};
         use http::Request;
@@ -16707,7 +16701,7 @@ site "proxy-only.test" {{
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let tmp = std::env::temp_dir().join(format!(
-            "miraserve-r6-bench-{}-{}",
+            "miraserve-h2-bench-{}-{}",
             std::process::id(),
             nanos
         ));
@@ -16735,7 +16729,7 @@ site "bench.test" {{
 }}
 "#
         );
-        let (cfg, _) = parse_kdl("r6-bench.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("h2-bench.kdl", &kdl)?;
         let keys = Arc::new(miraserve_ai::AgentKeyRegistry::default());
         let acme = Arc::new(miraserve_tls::AcmeChallengeStore::new());
         let router = super::CompiledRouter::compile(&cfg, &keys)?;
@@ -16813,7 +16807,7 @@ site "bench.test" {{
         assert_eq!(hits_eng_noncanon, ITERS);
 
         eprintln!(
-            "[round7 classify cost] held-router canonical: {total_calls} calls in {} us (~{} ns/call); \
+            "[h2 classify cost] held-router canonical: {total_calls} calls in {} us (~{} ns/call); \
              engine+handoff canonical: {} us (~{} ns/call); \
              engine+handoff non-canonical: {} us (~{} ns/call)",
             held_ns / 1_000,
@@ -17500,7 +17494,7 @@ site "route-set-vary.example" {{
     /// remain in the smaller 12-key bucket.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn static_markdown_negotiation_real_path_never_regrows_header_map()
+    fn static_markdown_negotiation_real_path_does_not_regrow_header_map()
     -> Result<(), Box<dyn std::error::Error>> {
         use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
         use base64::Engine as _;
@@ -17875,8 +17869,8 @@ site "{host}" {{
                 }
             }
 
-            // 4. Ordinary non-Markdown 304 on default Strict HTTPS site stays in the 12-key bucket
-            //    (zero extra bytes vs baseline) and does not regrow.
+            // 4. Ordinary non-Markdown 304 on default Strict HTTPS site uses the 12-key bucket
+            //    and does not regrow.
             {
                 let kdl = format!(
                     r#"

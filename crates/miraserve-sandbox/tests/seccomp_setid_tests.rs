@@ -206,20 +206,19 @@ fn verify_openat2_and_strict_exec_rules(
     )
     .map_err(|e| format!("openat2(O_RDONLY) failed: {e}"))?;
 
-    let residual_fd = openat2(
+    let created_fd = openat2(
         dir_fd,
-        "openat2_residual_suid",
+        "created-file",
         OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC,
         both_setid,
         ResolveFlags::BENEATH,
     )
-    .map_err(|e| format!("openat2(O_CREAT, S_ISUID|S_ISGID) residual open failed: {e}"))?;
-    let residual_st =
-        fstat(&residual_fd).map_err(|e| format!("fstat residual file failed: {e}"))?;
-    if (residual_st.st_mode & 0o6000) != 0o6000 {
+    .map_err(|e| format!("opening test file: {e}"))?;
+    let created_stat = fstat(&created_fd).map_err(|e| format!("inspecting test file: {e}"))?;
+    if (created_stat.st_mode & 0o6000) != 0o6000 {
         return Err(format!(
-            "openat2 residual file did not retain S_ISUID|S_ISGID bits: mode={:04o}",
-            residual_st.st_mode & 0o7777
+            "unexpected test file mode: {:04o}",
+            created_stat.st_mode & 0o7777
         ));
     }
 
@@ -499,16 +498,16 @@ r_shm, _ = expect_ok_or_errno("shmget IPC_CREAT|IPC_EXCL", (errno.ENOSYS,), NR["
 if r_shm >= 0:
     call(NR["shmctl"], r_shm, 0, 0)
 
-# openat2: read-only works; O_CREAT + set-ID succeeds AND retains S_ISUID|S_ISGID (documented residual).
+# openat2 read and creation cases
 how_ro = ctypes.create_string_buffer(struct.pack("<QQQ", O_RDONLY, 0, 0x08))
 fd_ro = expect_ok("openat2 O_RDONLY", NR["openat2"], dir_fd, ctypes.c_char_p(b"existing.txt"), ctypes.byref(how_ro), 24)
 os.close(fd_ro)
 how_suid = ctypes.create_string_buffer(struct.pack("<QQQ", O_CREAT | O_RDWR, 0o6644, 0x08))
-fd_suid = expect_ok("openat2 O_CREAT set-ID", NR["openat2"], dir_fd, ctypes.c_char_p(b"py_openat2_suid"), ctypes.byref(how_suid), 24)
+fd_suid = expect_ok("openat2 creation", NR["openat2"], dir_fd, ctypes.c_char_p(b"py_openat2_suid"), ctypes.byref(how_suid), 24)
 st_suid = os.fstat(fd_suid)
 os.close(fd_suid)
 if (st_suid.st_mode & 0o6000) != 0o6000:
-    fail(f"expected S_ISUID|S_ISGID on openat2 residual file, got {st_suid.st_mode:o}")
+    fail(f"unexpected test file mode: {st_suid.st_mode:o}")
 
 # x86_64 legacy non-*at syscalls
 if arch == "x86_64":
@@ -682,7 +681,7 @@ tid_box = []
 setup_err = []
 ready = threading.Event()
 
-def victim():
+def worker():
     tid_box.append(threading.get_native_id())
     ctypes.set_errno(0)
     if libc.prctl(38, 1, 0, 0, 0) != 0:
@@ -705,10 +704,10 @@ def victim():
     )
     print("UNEXPECTED_RETURN", flush=True)
 
-t = threading.Thread(target=victim, daemon=True)
+t = threading.Thread(target=worker, daemon=True)
 t.start()
 if not ready.wait(5.0):
-    fail("victim thread did not finish setup")
+    fail("worker thread did not finish setup")
 if setup_err:
     fail(setup_err[0])
 tid = tid_box[0]
@@ -718,7 +717,7 @@ for _ in range(200):
         print(f"KILL_THREAD_MAIN_ALIVE:{tid}", flush=True)
         os._exit(0)
     time.sleep(0.01)
-fail(f"victim thread {tid} still present at {task_dir}")
+fail(f"worker thread {tid} still present at {task_dir}")
 "#;
 
 fn run_io_uring_probe(python_bin: &str) -> Result<String, String> {
@@ -924,7 +923,9 @@ fn kernel_enforces_landlock() -> Result<bool, String> {
             Ok(EnforcementStatus::Enforced | EnforcementStatus::PartiallyEnforced) => Ok(true),
             Ok(other) => Err(format!("unexpected Landlock probe status: {other:?}")),
             Err(SandboxError::Landlock(msg))
-                if msg.contains("kernel does not support Landlock LSM") =>
+                if msg.contains(
+                    "Run this configuration on a Linux kernel with Landlock enabled.",
+                ) =>
             {
                 Ok(false)
             }
@@ -1006,11 +1007,11 @@ fn verify_o_tmpfile_under_landlock_socket_tree(
         both_setid,
         ResolveFlags::BENEATH,
     )
-    .map_err(|e| format!("openat2(O_TMPFILE, set-ID) in socket-tree unexpectedly failed: {e}"))?;
-    let st = fstat(&tmp_fd).map_err(|e| format!("fstat socket-tree O_TMPFILE failed: {e}"))?;
+    .map_err(|e| format!("opening test file: {e}"))?;
+    let st = fstat(&tmp_fd).map_err(|e| format!("inspecting test file: {e}"))?;
     if (st.st_mode & 0o6000) != 0o6000 {
         return Err(format!(
-            "socket-tree O_TMPFILE did not retain S_ISUID|S_ISGID: {:04o}",
+            "unexpected test file mode: {:04o}",
             st.st_mode & 0o7777
         ));
     }
@@ -1064,11 +1065,11 @@ fn verify_o_tmpfile_linkat_and_acme_control(
         both_setid,
         ResolveFlags::BENEATH,
     )
-    .map_err(|e| format!("openat2(O_TMPFILE, set-ID) in acme_dir failed: {e}"))?;
-    let acme_st = fstat(&acme_tmp).map_err(|e| format!("fstat acme_dir O_TMPFILE failed: {e}"))?;
+    .map_err(|e| format!("opening test file: {e}"))?;
+    let acme_st = fstat(&acme_tmp).map_err(|e| format!("inspecting test file: {e}"))?;
     if (acme_st.st_mode & 0o6000) != 0o6000 {
         return Err(format!(
-            "acme_dir O_TMPFILE did not retain S_ISUID|S_ISGID: {:04o}",
+            "unexpected test file mode: {:04o}",
             acme_st.st_mode & 0o7777
         ));
     }
@@ -1086,8 +1087,7 @@ fn verify_o_tmpfile_linkat_and_acme_control(
 
 /// Check file creation and linking in socket-tree and ACME directories under the installed policy.
 #[test]
-fn landlock_socket_tree_allows_openat2_o_tmpfile_setid_and_blocks_named_creation_and_linkat()
--> TestResult {
+fn landlock_socket_tree_creation_and_link_results() -> TestResult {
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
     use rustix::io::Errno;
 

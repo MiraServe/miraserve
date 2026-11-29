@@ -62,7 +62,7 @@ pub(crate) struct KeydArgs {
     pub(crate) allow_peer_user: Option<String>,
 
     /// Deprecated: allow Unix socket peers matching `keyd`'s primary GID (`0660` socket).
-    /// Prefer `--allow-peer-user <user>` to restrict signing to the exact worker UID.
+    /// Prefer `--allow-peer-user <user>`.
     #[arg(long)]
     pub(crate) allow_group_peers: bool,
 
@@ -278,9 +278,7 @@ pub(crate) fn run_keyd(args: &KeydArgs) -> ExitCode {
             }
         }
     } else if args.allow_group_peers {
-        warn!(
-            "--allow-group-peers is deprecated; prefer --allow-peer-user <worker-user> so only the exact worker UID is authorized (R4-KEYD-1)"
-        );
+        warn!("--allow-group-peers is deprecated; prefer --allow-peer-user <worker-user>");
         KeydUnixPeerPolicy::SameUidOrGroup
     } else {
         KeydUnixPeerPolicy::SameUidOnly

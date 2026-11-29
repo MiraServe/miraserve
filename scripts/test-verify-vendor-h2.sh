@@ -532,7 +532,7 @@ make_vendored_mode_copy "$C_NL_VENDOR"
 expect_fail "(d) literal newline member name in vendor/h2" "[tree-raw]" \
     env H2_CRATE_ARCHIVE="$ARCHIVE_CACHE" "$C_NL_VENDOR/scripts/verify-vendor-h2.sh"
 
-# 2(c). Failing `sort` producer in manifest pipeline (would silently pass under `find | sort | while`).
+# Check that a manifest sort failure stops verification.
 FAKE_SORT_BIN="$TMPDIR_WORK/fake_sort_bin"
 mkdir -p "$FAKE_SORT_BIN"
 cat > "$FAKE_SORT_BIN/sort" <<'SH'

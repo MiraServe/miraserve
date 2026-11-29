@@ -98,9 +98,11 @@ fn rfc9421_web_bot_auth_verifies_ed25519_and_enforces_unverified_ai_ua_policy() 
         other => return Err(format!("expected Verified, got {other:?}").into()),
     }
 
-    // 2. Tampered path invalidates RFC 9421 signature!
-    let tampered_uri: Uri = "/admin/secrets".parse()?;
-    assert!(verify_rfc9421_request(&Method::GET, &tampered_uri, &headers, &registry, now).is_err());
+    // 2. Modified path invalidates RFC 9421 signature.
+    let different_uri: Uri = "/admin/secrets".parse()?;
+    assert!(
+        verify_rfc9421_request(&Method::GET, &different_uri, &headers, &registry, now).is_err()
+    );
 
     // 3. Expired signature rejected
     assert!(
@@ -138,7 +140,7 @@ fn rfc9421_web_bot_auth_verifies_ed25519_and_enforces_unverified_ai_ua_policy() 
     let mut bad_sig_hdrs = headers.clone();
     bad_sig_hdrs.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"));
     assert!(matches!(
-        guard.evaluate(&Method::GET, &tampered_uri, &bad_sig_hdrs, ip),
+        guard.evaluate(&Method::GET, &different_uri, &bad_sig_hdrs, ip),
         BotAuthOutcome::Reject {
             status: StatusCode::FORBIDDEN,
             ..
@@ -353,7 +355,7 @@ async fn mcp_gateway_enforces_rbac_depth_oauth_metadata_and_redacts_secrets() ->
         Some("docs_search")
     );
 
-    // 2.5 Unauthenticated, forged, expired, or wrong-scope MCP JWT -> 401 + WWW-Authenticate
+    // 2.5 Unauthenticated, invalid-signature, expired, or wrong-scope MCP JWT -> 401 + WWW-Authenticate
     let wrong_scope_jwt = format!(
         "Bearer {}",
         miraserve_ai::sign_mcp_oauth_jwt(
@@ -368,7 +370,7 @@ async fn mcp_gateway_enforces_rbac_depth_oauth_metadata_and_redacts_secrets() ->
     );
     for bad_auth in [
         None,
-        Some("Bearer forged-opaque-token"),
+        Some("Bearer invalid-opaque-token"),
         Some("Bearer a.b.c"),
         Some(wrong_scope_jwt.as_str()),
     ] {
@@ -467,7 +469,7 @@ async fn mcp_gateway_enforces_rbac_depth_oauth_metadata_and_redacts_secrets() ->
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
 
-    // 5.7 Raw Authorization header without space MUST NOT leak into redacted principal!
+    // 5.7 Raw Authorization header without space is omitted from the redacted principal.
     let mut raw_auth = HeaderMap::new();
     raw_auth.insert(
         AUTHORIZATION,
@@ -595,10 +597,10 @@ fn markdown_content_negotiation_and_html_conversion() {
     assert_eq!(markdown_sibling_path("/assets/logo.png"), None);
     assert_eq!(markdown_sibling_path("/llms.txt"), None);
 
-    let html = "<html><head><style>body{color:red}</style></head><body><h1>MiraServe</h1><script>alert(1)</script><p>Fast &amp; safe.</p><ul><li>PQC</li><li>MCP</li></ul></body></html>";
+    let html = "<html><head><style>body{color:red}</style></head><body><h1>MiraServe</h1><script>alert(1)</script><p>Static &amp; dynamic.</p><ul><li>PQC</li><li>MCP</li></ul></body></html>";
     let md = html_to_markdown(html);
     assert!(md.contains("# MiraServe"));
-    assert!(md.contains("Fast & safe."));
+    assert!(md.contains("Static & dynamic."));
     assert!(md.contains("- PQC"));
     assert!(!md.contains("alert(1)"));
     assert!(!md.contains("color:red"));
@@ -835,7 +837,7 @@ async fn mcp_gateway_fetches_jwks_at_exact_path_and_verifies_eddsa_jwt() -> Test
 ///   pass through `BotAuthGuard` instead of getting rejected 403.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn mcp_wave2_hardening_and_bot_auth_non_web_bot_signature_passthrough() -> TestResult {
+async fn mcp_hardening_and_bot_auth_non_web_bot_signature_passthrough() -> TestResult {
     // Spawn mock upstream MCP server handling JSON-RPC client responses and SSE tools/list.
     let up_listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = up_listener.local_addr()?;
@@ -890,7 +892,7 @@ async fn mcp_wave2_hardening_and_bot_auth_non_web_bot_signature_passthrough() ->
         "Bearer {}",
         miraserve_ai::sign_mcp_oauth_jwt(
             &oauth_kp,
-            "agent-wave2",
+            "agent-bot-auth",
             now_jwt.saturating_add(300),
             Some("https://idp.example.test"),
             Some("https://ai.example.test"),
@@ -1010,11 +1012,11 @@ async fn mcp_wave2_hardening_and_bot_auth_non_web_bot_signature_passthrough() ->
     assert!(sse_text.contains("docs_search"), "sse: {sse_text}");
     assert!(
         !sse_text.contains("docs_delete"),
-        "denied tool leaked in SSE: {sse_text}"
+        "denied tool appeared in SSE: {sse_text}"
     );
     assert!(
         !sse_text.contains("shell_exec"),
-        "unlisted tool leaked in SSE: {sse_text}"
+        "unlisted tool appeared in SSE: {sse_text}"
     );
 
     // 7. Non-`web-bot-auth` `Signature` header (e.g. ActivityPub / Stripe webhook)
@@ -1089,7 +1091,7 @@ impl hyper::body::Body for MpscFrameBody {
 /// - RFC 9728 metadata omits `authorization_servers` when `jwt-issuer` is unset.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round3_mcp_precision_sse_timeout_kidless_jwks_and_metadata() -> TestResult {
+async fn mcp_precision_sse_timeout_kidless_jwks_and_metadata() -> TestResult {
     use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
     use std::time::Duration;
 
@@ -1308,7 +1310,7 @@ async fn round3_mcp_precision_sse_timeout_kidless_jwks_and_metadata() -> TestRes
 /// and explicit `jwt-issuer` requirement for `authorization_servers`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round4_mcp_canonical_envelope_blocks_case_folding_and_smuggled_fields() -> TestResult {
+async fn mcp_envelope_field_and_case_validation() -> TestResult {
     let seen_bodies: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_bodies);
@@ -1414,11 +1416,11 @@ async fn round4_mcp_canonical_envelope_blocks_case_folding_and_smuggled_fields()
         ),
         (
             "Unexpected top-level field in request",
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool"},"extra":"smuggled"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool"},"extra":"unexpected"}"#,
         ),
         (
             "Unexpected field in tools/call params",
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool","injected":true}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool","extra_param":true}}"#,
         ),
         (
             "Client response with both result and error",
@@ -1444,7 +1446,7 @@ async fn round4_mcp_canonical_envelope_blocks_case_folding_and_smuggled_fields()
     }
     assert!(
         seen_bodies.lock().map_err(|_| "mutex poisoned")?.is_empty(),
-        "upstream must NEVER receive any smuggled/case-colliding payload"
+        "upstream must not receive rejected extra-field or case-colliding payloads"
     );
 
     // Valid tools/call with `_meta` + arbitrary-precision numbers forwards canonical JSON cleanly!
@@ -1488,7 +1490,7 @@ async fn round4_mcp_canonical_envelope_blocks_case_folding_and_smuggled_fields()
 /// - Permits MCP 2025-11-25 `params.task` in `tools/call`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round5_mcp_charset_bypass_method_allowlist_case_fold_sentinel_and_get_sse() -> TestResult {
+async fn mcp_charset_validation_method_allowlist_case_fold_sentinel_and_get_sse() -> TestResult {
     let seen_ct: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_bodies: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1706,8 +1708,7 @@ async fn round5_mcp_charset_bypass_method_allowlist_case_fold_sentinel_and_get_s
 /// `deny-tools` matches case-insensitively (`kill_*` blocks `KILL_POD`), and non-ASCII tool names
 /// (e.g. Kelvin sign U+212A) are always denied.
 #[test]
-fn r6_mcp_1_allow_tools_is_case_sensitive_deny_is_case_insensitive_and_blocks_non_ascii()
--> TestResult {
+fn mcp_allow_tools_is_case_sensitive_deny_is_case_insensitive_and_blocks_non_ascii() -> TestResult {
     let gw = McpGateway::new(McpGatewayConfig {
         upstream: "http://127.0.0.1:1".to_owned(),
         oauth_resource_metadata: false,
@@ -1786,7 +1787,7 @@ fn r6_mcp_1_allow_tools_is_case_sensitive_deny_is_case_insensitive_and_blocks_no
 /// Leading UTF-8 BOM (`\u{FEFF}`) on POST `tools/list` SSE and streaming GET SSE
 /// (including split across initial chunks) is stripped before event filtering.
 #[tokio::test]
-async fn r6_mcp_2_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -> TestResult {
+async fn mcp_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1863,7 +1864,7 @@ async fn r6_mcp_2_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -
     assert!(get_text.contains("read_file"), "got: {get_text}");
     assert!(
         !get_text.contains("secret_exec"),
-        "R6-MCP-2: split BOM must NOT bypass GET SSE filter: {get_text}"
+        "GET SSE filter must omit denied tool with split BOM: {get_text}"
     );
 
     // 2. POST tools/list SSE with BOM
@@ -1881,7 +1882,7 @@ async fn r6_mcp_2_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -
     assert!(post_text.contains("read_file"), "got: {post_text}");
     assert!(
         !post_text.contains("secret_exec"),
-        "R6-MCP-2: leading BOM must NOT bypass POST SSE filter: {post_text}"
+        "POST SSE filter must omit denied tool with leading BOM: {post_text}"
     );
 
     up_task.abort();
@@ -1891,7 +1892,7 @@ async fn r6_mcp_2_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -
 /// A GET SSE event terminated by bare `\r\r` is filtered and emitted immediately without
 /// stalling waiting for more bytes, and a split `\r\n\r` + `\n` boundary does not corrupt the next event.
 #[tokio::test]
-async fn r6_mcp_3_get_sse_emits_bare_cr_cr_events_immediately_without_stalling() -> TestResult {
+async fn mcp_get_sse_emits_bare_cr_cr_events_immediately_without_stalling() -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1951,7 +1952,7 @@ async fn r6_mcp_3_get_sse_emits_bare_cr_cr_events_immediately_without_stalling()
     let mut body = resp.into_body();
     let frame1 = tokio::time::timeout(std::time::Duration::from_millis(500), body.frame())
         .await
-        .map_err(|_| "R6-MCP-3: bare \\r\\r SSE event stalled instead of emitting immediately")?
+        .map_err(|_| "bare \\r\\r SSE event stalled instead of emitting immediately")?
         .ok_or("unexpected EOF")??;
     let text1 = String::from_utf8(frame1.into_data().map_err(|_| "non-data")?.to_vec())?;
     assert!(text1.contains("read_file"), "got: {text1}");
@@ -1968,8 +1969,7 @@ async fn r6_mcp_3_get_sse_emits_bare_cr_cr_events_immediately_without_stalling()
 /// `notifications/tasks/status` (MCP 2025-11-25) is permitted, AND a GET SSE
 /// stream with empty `allow-tools` & `deny-tools` (default-deny) still filters all tools out.
 #[tokio::test]
-async fn r6_mcp_4_allows_notifications_tasks_status_and_r5_mcp_5_filters_empty_allow_get_sse()
--> TestResult {
+async fn mcp_allows_notifications_tasks_status_and_filters_empty_allow_get_sse() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = listener.local_addr()?;
 
@@ -2033,7 +2033,7 @@ async fn r6_mcp_4_allows_notifications_tasks_status_and_r5_mcp_5_filters_empty_a
     let (notif_resp, blocked) = gw.handle_with_outcome(notif_req, None, "https").await;
     assert!(
         !blocked && notif_resp.status() == StatusCode::ACCEPTED,
-        "R6-MCP-4: notifications/tasks/status must be permitted, got status={} blocked={blocked}",
+        "notifications/tasks/status must be permitted, got status={} blocked={blocked}",
         notif_resp.status()
     );
 
@@ -2049,7 +2049,7 @@ async fn r6_mcp_4_allows_notifications_tasks_status_and_r5_mcp_5_filters_empty_a
     let get_text = String::from_utf8(get_resp.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         !get_text.contains("hidden_tool"),
-        "R5-MCP-5: default-deny GET SSE must filter all tools out, got: {get_text}"
+        "default-deny GET SSE must filter all tools out, got: {get_text}"
     );
 
     up_task.abort();
@@ -2065,8 +2065,7 @@ async fn r6_mcp_4_allows_notifications_tasks_status_and_r5_mcp_5_filters_empty_a
 ///   non-JSON `data: ping` keep-alive frames without killing the stream.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn r7_mcp_1_2_3_status_2xx_array_root_tool_name_charset_and_get_sse_keepalive_bom()
--> TestResult {
+async fn mcp_status_2xx_array_root_tool_name_charset_and_get_sse_keepalive_bom() -> TestResult {
     let up_listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = up_listener.local_addr()?;
 
@@ -2194,7 +2193,7 @@ async fn r7_mcp_1_2_3_status_2xx_array_root_tool_name_charset_and_get_sse_keepal
     let body_201 = String::from_utf8(resp_201.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         body_201.contains("read_file") && !body_201.contains("\"exec\""),
-        "R7-MCP-1: 201 Created tools/list must filter denied tools, got: {body_201}"
+        "201 Created tools/list must filter denied tools, got: {body_201}"
     );
 
     // 2. JSON array root on `tools/list` MUST be rejected fail-closed (502)!
@@ -2208,7 +2207,7 @@ async fn r7_mcp_1_2_3_status_2xx_array_root_tool_name_charset_and_get_sse_keepal
     let (resp_arr, blocked_arr) = gw.handle_with_outcome(list_arr, None, "https").await;
     assert!(
         blocked_arr && resp_arr.status() == StatusCode::BAD_GATEWAY,
-        "R7-MCP-1: JSON array root on tools/list must fail closed with 502, got status={} blocked={blocked_arr}",
+        "JSON array root on tools/list must fail closed with 502, got status={} blocked={blocked_arr}",
         resp_arr.status()
     );
 
@@ -2228,7 +2227,7 @@ async fn r7_mcp_1_2_3_status_2xx_array_root_tool_name_charset_and_get_sse_keepal
         let (call_resp, blocked) = gw.handle_with_outcome(call_req, None, "https").await;
         assert!(
             blocked && call_resp.status() == StatusCode::FORBIDDEN,
-            "R7-MCP-2: malformed tool name {:?} must be denied 403, got status={} blocked={blocked}",
+            "malformed tool name {:?} must be denied 403, got status={} blocked={blocked}",
             bad_tool,
             call_resp.status()
         );
@@ -2263,7 +2262,7 @@ async fn r7_mcp_1_2_3_status_2xx_array_root_tool_name_charset_and_get_sse_keepal
             && get_text.contains("data: ping")
             && get_text.contains("safe_tool")
             && !get_text.contains("\"exec\""),
-        "R7-MCP-3: GET SSE must strip leading BOM, preserve `data: ping`, and filter denied tools, got: {get_text}"
+        "GET SSE must strip leading BOM, preserve `data: ping`, and filter denied tools, got: {get_text}"
     );
 
     up_task.abort();

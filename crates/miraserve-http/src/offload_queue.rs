@@ -268,7 +268,7 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
     fn schedule_drainer(self: &Arc<Self>, mut token: DrainerToken<T>, allow_inline_fallback: bool) {
         let queue = Arc::clone(self);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // Tokio `spawn_blocking` tasks are non-mandatory: if `handle`'s runtime is shutting
+            // Tokio `spawn_blocking` tasks are best-effort: if `handle`'s runtime is shutting
             // down (e.g. a worker runtime or embedded runtime dropping), Tokio drops the closure
             // unexecuted. Enable a single detached-thread fallback in `DrainerToken::drop` so
             // queued records are never stranded on runtime teardown.
@@ -802,14 +802,14 @@ mod tests {
             q.enqueue(make_item(1, false));
             a_paused_rx
                 .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "Drainer A never reached after_release_hook")?;
+                .map_err(|_| "Drainer A did not reach after_release_hook")?;
 
             // 2. While A is parked between release and return, enqueue [2, 3, 4].
             //    Item 2 starts Drainer B and parks B inside the sink with [2, 3, 4] in its batch.
             q.enqueue(make_item(2, true));
             b_entered_rx
                 .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "Drainer B never entered blocked sink for item 2")?;
+                .map_err(|_| "Drainer B did not enter blocked sink for item 2")?;
             q.enqueue(make_item(3, false));
             q.enqueue(make_item(4, false));
 
@@ -1062,7 +1062,7 @@ mod tests {
             });
             entered_rx
                 .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "blocked item never entered sink")?;
+                .map_err(|_| "blocked item did not enter sink")?;
 
             let t0 = Instant::now();
             let timed_out = q.flush_until_async(t0 + Duration::from_millis(30)).await;
@@ -1139,7 +1139,7 @@ mod tests {
             assert_eq!(
                 outcome,
                 OffloadDrainOutcome::clean(),
-                "record enqueued during Tokio runtime shutdown must drain cleanly, never strand"
+                "record enqueued during Tokio runtime shutdown must drain cleanly without stranding"
             );
         }
 

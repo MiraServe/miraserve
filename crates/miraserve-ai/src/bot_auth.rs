@@ -98,7 +98,7 @@ impl AgentKeyRegistry {
     ///
     /// # Errors
     /// Returns a descriptive error string if any public key fails to decode or the key file
-    /// cannot be safely read as a bounded regular file.
+    /// cannot be read as a bounded regular file.
     pub fn load_from_bot_auth_config(&self, cfg: &BotAuthConfig) -> Result<usize, String> {
         let mut count = 0_usize;
 
@@ -397,7 +397,7 @@ impl BotAuthGuard {
                     };
                 }
                 Err(reason) => {
-                    // Fail closed: invalid or tampered RFC 9421 signature NEVER falls through to Pass!
+                    // Invalid RFC 9421 signature does not fall through to Pass.
                     return BotAuthOutcome::Reject {
                         status: StatusCode::FORBIDDEN,
                         reason,
@@ -463,7 +463,7 @@ pub fn is_declared_ai_user_agent(headers: &HeaderMap) -> bool {
 /// assuming `"https"` connection scheme.
 ///
 /// # Errors
-/// Returns a static error reason if headers are malformed, missing mandatory covered
+/// Returns a static error reason if headers are malformed, missing required covered
 /// components (`@authority`, `@method`, `@path`, and `@query` when present), missing
 /// `tag="web-bot-auth"`, missing/expired/overlong replay window, unknown `keyid`, or
 /// Ed25519 signature verification fails.
@@ -509,7 +509,7 @@ pub fn verify_rfc9421_request_with_scheme(
 
     let parsed_input = parse_signature_input(sig_input_raw)?;
 
-    // Enforce unique covered components and mandatory request-binding components.
+    // Enforce unique covered components and required request-binding components.
     let mut seen = HashSet::with_capacity(parsed_input.components.len());
     for &comp in &parsed_input.components {
         if !seen.insert(comp) {
@@ -528,7 +528,7 @@ pub fn verify_rfc9421_request_with_scheme(
         return Err("Signature-Input missing required tag=\"web-bot-auth\"");
     }
 
-    // Enforce mandatory created & expires timestamps with bounded replay window (<= 300s).
+    // Enforce required created & expires timestamps with bounded replay window (<= 300s).
     let created = parsed_input
         .created
         .ok_or("Signature-Input missing required created timestamp")?;

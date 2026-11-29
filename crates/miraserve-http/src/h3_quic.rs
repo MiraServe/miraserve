@@ -1,20 +1,7 @@
 //! QUIC transport for the HTTP/3 library, on Quinn.
 //!
-//! This is the `h3-quinn` crate (version 0.0.10, MIT, copyright (c) 2020 h3 authors; licence
-//! text below) with two changes to its send stream, which MiraServe needs and the crate does
-//! not offer:
-//!
-//! - Ending a request's stream (`poll_finish`) waits until the peer has acknowledged all of it, and
-//!   fails if the peer stopped the stream instead. Upstream returns as soon as the end is
-//!   queued, and Quinn reports a stream the peer has stopped as ended successfully.
-//! - A write that waits (for credit of the stream or of the connection) fails when the peer
-//!   has stopped the stream. Quinn does not report the stop while the connection has no
-//!   credit.
-//!
-//! So a request's task knows when its answer has been delivered, and a cancellation by the
-//! peer is always seen. [`Shared`] tells the server two things about the connection's streams
-//! (whether a stream's end is queued; how many stop notifications Quinn still holds for
-//! streams that were reset here). Everything else is upstream's code.
+//! This module adapts h3-quinn 0.0.10 (MIT, copyright (c) 2020 h3 authors). Send operations poll
+//! Quinn for stop notifications and acknowledgments. [`Shared`] records stream state.
 //!
 //! Copyright (c) 2020 h3 authors
 //!

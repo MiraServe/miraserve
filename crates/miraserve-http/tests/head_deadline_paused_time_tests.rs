@@ -147,7 +147,7 @@ async fn settle() {
     assert_eq!(
         tokio::time::Instant::now(),
         before,
-        "settle() must never advance paused virtual time"
+        "settle() must not advance paused virtual time"
     );
 }
 
@@ -827,7 +827,7 @@ async fn upgraded_websocket_connection_outlives_both_timeouts() -> TestResult {
 /// timers (`HeadDeadlineIo` and `first_req_deadline`) never fire on HTTP/2 connections — NOT that
 /// an HTTP/2 connection survived 120 s of real HTTP/2 idleness.
 #[tokio::test(start_paused = true)]
-async fn connection_going_http2_never_triggers_h1_phase_timers() -> TestResult {
+async fn connection_going_http2_does_not_trigger_h1_phase_timers() -> TestResult {
     let engine = build_engine("2s", "5s", "")?;
     let (client, server) = tokio::io::duplex(64 * 1024);
     let peer: SocketAddr = "198.51.100.23:50000".parse()?;

@@ -82,22 +82,20 @@ pub(crate) fn open_regular_file_safe(canon_path: &Path) -> std::io::Result<fs::F
 /// Outcome of attempting to expand an `include` / `Include` / `IncludeOptional` directive on disk.
 #[derive(Debug)]
 pub(crate) enum BoundedIncludeResult {
-    /// Target resolved safely inside the config root and all matching regular files were read.
-    /// The vector may be empty when `optional == true` and the glob matched zero files in an
+    /// Target resolved inside the config root and all matching regular files were read.
+    /// The vector may be empty when `optional == true` and the glob matched no files in an
     /// existing directory under the config root.
     Expanded(Vec<(PathBuf, String)>),
-    /// Target could not be resolved safely inside the config root, exceeded safety bounds,
+    /// Target did not resolve inside the config root, exceeded configured limits,
     /// or caused an include cycle; caller must fall back to allow-list or fail closed.
     Unavailable,
 }
 
 impl IncludeContext {
-    /// Creates a bounded include context anchored to the directory containing `source_path`.
+    /// Creates a bounded include context for `source_path`.
     ///
-    /// When `allow_parent_server_root` is `true` (Apache) and `source_path` resides inside a
-    /// `conf/` subdirectory (such as RHEL `/etc/httpd/conf/httpd.conf`), the confining root is
-    /// the parent directory (`/etc/httpd`) so `IncludeOptional conf.d/*.conf` resolves safely
-    /// within the server root while still blocking all traversal outside it.
+    /// A canonicalized source root takes precedence. For an Apache main file directly under
+    /// `conf/`, the path-derived include root is the directory above `conf/`.
     pub(crate) fn from_source_path(
         source_path: &Path,
         allow_parent_server_root: bool,

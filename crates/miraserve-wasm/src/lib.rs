@@ -119,7 +119,7 @@ impl WasmError {
         )
     }
 
-    /// Returns a generic client response message without exposing raw Wasmtime internals.
+    /// Returns a generic client response message without including internal Wasmtime details.
     #[must_use]
     pub const fn client_safe_message(&self) -> &'static str {
         match self {

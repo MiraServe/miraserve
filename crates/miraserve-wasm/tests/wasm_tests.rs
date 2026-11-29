@@ -1,7 +1,7 @@
 //! Threat Model T7 security & isolation tests for `miraserve-wasm`:
 //! - Normal HTTP plugin response headers/body + deterministic CPU fuel metering
-//! - Infinite loop DoS defense (`WasmError::FuelExhausted`)
-//! - Linear memory ceiling enforcement (`StoreLimits` blocking memory bombs)
+//! - Fuel exhaustion in a looping module (`WasmError::FuelExhausted`)
+//! - Linear memory ceiling enforcement (`StoreLimits` rejecting excessive memory growth)
 //! - Zero ambient filesystem/env capability enforcement
 
 use std::time::Duration;
@@ -80,7 +80,7 @@ async fn infinite_loop_plugin_is_terminated_deterministically_by_fuel_limit() ->
         base_config(1024 * 1024, 25_000),
         infinite_loop_wat.as_bytes(),
     )?;
-    let req = Request::builder().uri("/edge/dos").body(Bytes::new())?;
+    let req = Request::builder().uri("/edge/loop").body(Bytes::new())?;
 
     let err = runtime.execute(req, true).await;
     assert!(
@@ -91,9 +91,9 @@ async fn infinite_loop_plugin_is_terminated_deterministically_by_fuel_limit() ->
 }
 
 #[tokio::test]
-async fn memory_bomb_plugin_is_blocked_by_store_limits() -> TestResult {
+async fn plugin_memory_growth_respects_store_limit() -> TestResult {
     // 1. Dynamic memory.grow beyond 256 KiB (4 Wasm pages) returns -1!
-    let grow_bomb_wat = r#"
+    let grow_limit_wat = r#"
 (module
   (memory (export "memory") 1)
   (func (export "miraserve_handle") (param i32 i32 i32 i32) (result i32)
@@ -106,7 +106,7 @@ async fn memory_bomb_plugin_is_blocked_by_store_limits() -> TestResult {
 )
 "#;
     let runtime_grow =
-        WasmPluginRuntime::from_bytes(base_config(256 * 1024, 500_000), grow_bomb_wat.as_bytes())?;
+        WasmPluginRuntime::from_bytes(base_config(256 * 1024, 500_000), grow_limit_wat.as_bytes())?;
     let grow_res = runtime_grow
         .execute(Request::builder().uri("/grow").body(Bytes::new())?, true)
         .await;
@@ -116,7 +116,7 @@ async fn memory_bomb_plugin_is_blocked_by_store_limits() -> TestResult {
     );
 
     // 2. Static initial memory declaration (100 pages = 6.25 MiB) exceeding 256 KiB fails.
-    let static_bomb_wat = r#"
+    let static_limit_wat = r#"
 (module
   (memory (export "memory") 100)
   (func (export "miraserve_handle") (param i32 i32 i32 i32) (result i32)
@@ -126,11 +126,11 @@ async fn memory_bomb_plugin_is_blocked_by_store_limits() -> TestResult {
 "#;
     let runtime_static = WasmPluginRuntime::from_bytes(
         base_config(256 * 1024, 500_000),
-        static_bomb_wat.as_bytes(),
+        static_limit_wat.as_bytes(),
     )?;
     let err = runtime_static
         .execute(
-            Request::builder().uri("/static-bomb").body(Bytes::new())?,
+            Request::builder().uri("/static-limit").body(Bytes::new())?,
             true,
         )
         .await;
@@ -156,7 +156,7 @@ async fn ambient_filesystem_import_is_denied_in_sandbox() -> TestResult {
         WasmPluginRuntime::from_bytes(base_config(1024 * 1024, 500_000), evil_fs_wat.as_bytes())?;
     let err = runtime
         .execute(
-            Request::builder().uri("/fs-escape").body(Bytes::new())?,
+            Request::builder().uri("/fs-access").body(Bytes::new())?,
             true,
         )
         .await;
@@ -168,8 +168,7 @@ async fn ambient_filesystem_import_is_denied_in_sandbox() -> TestResult {
 }
 
 #[tokio::test]
-async fn wasm_audit_regressions_epoch_timeout_header_hygiene_and_offset0_preservation() -> TestResult
-{
+async fn wasm_epoch_timeout_header_hygiene_and_offset0_preservation() -> TestResult {
     // 1. Timeout returns `WasmError::Timeout`.
     let spin_wat = r#"
 (module

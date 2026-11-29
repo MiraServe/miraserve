@@ -392,8 +392,8 @@ async fn open_worker_pinned_connections(
         }
     }
 
-    let (conn0, info0) = w0.ok_or("never landed a client connection on worker 0")?;
-    let (conn1, info1) = w1.ok_or("never landed a client connection on worker 1")?;
+    let (conn0, info0) = w0.ok_or("did not land a client connection on worker 0")?;
+    let (conn1, info1) = w1.ok_or("did not land a client connection on worker 1")?;
     Ok((conn0, conn1, info0, info1))
 }
 
@@ -494,7 +494,7 @@ site "shared.proxy.test" {{
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
-async fn workers_two_each_worker_reuses_own_upstream_connection_and_never_crosses() -> TestResult {
+async fn workers_two_each_worker_reuses_own_upstream_connection_exclusively() -> TestResult {
     let _serial = pool_test_lock().lock().await;
     let events: Arc<Mutex<Vec<ProxyPoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let events_cb = Arc::clone(&events);
@@ -657,7 +657,7 @@ site "pools.workers.test" {{
 }
 
 /// Reloading replaces the proxy (closing old idle connections from the reload thread and creating
-/// fresh per-worker pools for the new upstream) and safely handles reloads that change
+/// fresh per-worker pools for the new upstream) and handles reloads that change
 /// `server.workers` (`2 -> 1 -> "shared"`, where out-of-range worker indices fall back to Shared).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

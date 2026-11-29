@@ -183,8 +183,7 @@ pub(crate) fn redirect_headers(
 ///
 /// - Always strips any upstream/plugin `Alt-Svc` before emitting MiraServe's own H3 port.
 /// - Under [`SecurityHeadersPolicy::Strict`] or when `force_overwrite` is `true` (e.g. for
-///   sandboxed WASM plugins), unconditionally overwrites operator-managed security headers
-///   so untrusted plugins or weakened upstreams cannot downgrade protection.
+///   sandboxed WASM plugins), overwrites operator-managed security headers.
 pub(crate) fn apply_security_headers(
     headers: &mut HeaderMap,
     policy: SecurityHeadersPolicy,

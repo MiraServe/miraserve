@@ -12,7 +12,8 @@
 //!   written identically to `miraserve::access` and security logs.
 //! - Client-supplied request fields (`path`, `host`, `method`, `login_url`) are
 //!   sanitized and escaped for the target output format (HTML, JSON, Markdown, or plain text).
-//! - Never reveals MiraServe version, OS, module list, stack traces, file paths, or upstreams.
+//! - Built-in templates substitute catalog text, status, sanitized request fields, `request_id`,
+//!   UTC time, CSP nonce, retry delay, and welcome connection fields.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -267,16 +268,10 @@ pub fn catalog_status_codes() -> Vec<u16> {
 /// Number of random bytes consumed per request ID (80 bits, ULID spec).
 const REQUEST_ID_RAND_CHUNK: usize = 10;
 
-/// Number of request IDs served from each `SystemRandom` refill on a worker thread.
+/// Each refill supplies the ten random bytes for each of 256 request IDs.
 ///
-/// Security argument: every byte still comes directly from `aws_lc_rs::rand::SystemRandom`
-/// (`RAND_bytes`, AWS-LC's CSPRNG). Slicing disjoint 10-byte segments from a 2560-byte
-/// `SystemRandom::fill` call has the exact same joint uniform distribution (80 bits of
-/// independent cryptographic entropy per ID) as 256 separate 10-byte calls, while cutting FFI
-/// calls into `RAND_bytes` by 256x. The buffer is thread-local (no lock contention, no
-/// cross-thread sharing), consumed slices are zeroed immediately, and remaining bytes are zeroed
-/// on thread exit. Worker threads never `fork()` after serving begins, and CSP nonces
-/// (`generate_csp_nonce`) remain unbuffered direct `SystemRandom` calls.
+/// The buffer is thread-local, consumed slices are zeroed on use, and remaining bytes are
+/// zeroed on thread exit. CSP nonces (`generate_csp_nonce`) call `SystemRandom` directly.
 const REQUEST_ID_RAND_BATCH: usize = 256;
 const REQUEST_ID_RAND_BUF_LEN: usize = REQUEST_ID_RAND_CHUNK * REQUEST_ID_RAND_BATCH;
 
@@ -381,7 +376,7 @@ const fn crockford_digit(val: u64) -> u8 {
     }
 }
 
-/// Stack-stored 26-character Crockford Base32 ULID request identifier (zero heap allocation).
+/// Stack-stored 26-character Crockford Base32 ULID request identifier (stored inline on the stack).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestId {
     bytes: [u8; 26],
@@ -540,7 +535,7 @@ pub fn format_unix_secs_utc(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
-/// Formats a human-readable connection TLS summary for `welcome.html` without leaking
+/// Formats a human-readable connection TLS summary for `welcome.html` without including
 /// software versions, ciphersuite internals, or OS details.
 #[must_use]
 pub const fn format_tls_summary(is_https: bool, tls: Option<&TlsConnectionInfo>) -> &'static str {
@@ -566,7 +561,7 @@ pub const fn format_http_protocol(version: Version) -> &'static str {
     }
 }
 
-/// Selects the output representation from the request's `Accept` header(s) per `design/README.md`:
+/// Selects the output representation from the request's `Accept` header(s):
 /// - `application/json` or `application/problem+json` -> [`PageFormat::ProblemJson`]
 /// - `text/markdown` -> [`PageFormat::Markdown`]
 /// - `text/html` -> [`PageFormat::Html`]
@@ -866,7 +861,7 @@ pub fn render_error_response(
     let format = negotiate_format(req_headers);
     let status_u16 = ctx.status.as_u16();
 
-    // Effective Retry-After for 429 and 503 (always present on both statuses per design/README.md).
+    // Effective Retry-After for 429 and 503 (always present on both statuses).
     let retry_after = match status_u16 {
         429 | 503 => Some(
             ctx.retry_after_secs
@@ -1019,7 +1014,7 @@ pub fn render_welcome_response(
 
 /// Renders the built-in HTML error page deterministically for testing and snapshot verification.
 ///
-/// Uses `href=""` (RFC 3986 same-document reload) for empty action hrefs per `design/README.md`.
+/// Uses `href=""` (RFC 3986 same-document reload) for empty action hrefs.
 #[must_use]
 pub fn render_error_html_deterministic(
     status: StatusCode,
@@ -1113,7 +1108,7 @@ fn render_error_html_with_options(
         .replace("{{time}}", &escaped_time);
 
     // Sync the CSS progress-bar animation duration with dynamic Retry-After values inside the
-    // existing nonce'd `<style>` block (zero inline style attributes, 100% strict CSP compliant!).
+    // existing nonce'd `<style>` block (no inline style attributes).
     if entry.extra.as_deref() == Some("retry") && retry_secs != DEFAULT_RETRY_AFTER_SECS {
         let clamped_css_secs = retry_secs.min(86_400);
         let override_css = format!(":root{{--retry:{clamped_css_secs}s}}\n</style>");

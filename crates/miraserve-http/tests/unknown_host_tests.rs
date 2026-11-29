@@ -139,7 +139,7 @@ site "a.example.test" {{
     let body = resp.into_body().collect().await?.to_bytes();
     assert!(
         !String::from_utf8_lossy(&body).contains("outside the root"),
-        "a symlink leaving the site root must never be served as the error page"
+        "a symlink leaving the site root must not be served as the error page"
     );
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
@@ -196,7 +196,7 @@ site "a.example.test" {{
 /// body.
 #[cfg(unix)]
 #[tokio::test]
-async fn absolute_error_page_symlink_is_never_served() -> TestResult {
+async fn absolute_error_page_symlink_is_not_served() -> TestResult {
     let base = std::env::temp_dir().join(format!("miraserve-abs-errpage-{}", std::process::id()));
     let root = base.join("site");
     let pages = base.join("pages");

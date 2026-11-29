@@ -195,7 +195,7 @@ fn observer_resolution_covers_root_and_nonroot_cases() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestResult {
+fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_prefix_rules() -> TestResult {
     use std::os::unix::fs::symlink;
 
     let root = make_tmpfs_root("guard")?;
@@ -234,7 +234,7 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
     assert_eq!(err.0, root);
     assert_eq!(
         err.2,
-        "could not be verified on this filesystem (identity mapping could not be established)"
+        "inspect ownership and mode on the service filesystem (identity mapping could not be established)"
     );
 
     // 2. Overflow UID matching component owner -> never a pass!
@@ -244,7 +244,7 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
         .ok_or("overflow uid match must fail")?;
     assert_eq!(
         err.2,
-        "could not be verified on this filesystem (unmapped overflow uid)"
+        "inspect ownership and mode on the service filesystem (unmapped overflow uid)"
     );
 
     // 3. Relative path & ACME `..` & ACME `/` rejected before walking!
@@ -252,10 +252,7 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
     let rel_err = walk_at(&ctx, &root, Path::new("rel/pool.sock"), 1)
         .err()
         .ok_or("relative path must fail")?;
-    assert_eq!(
-        rel_err.2,
-        "not verified: relative path depends on the working directory of the server"
-    );
+    assert_eq!(rel_err.2, "use an absolute path");
     let dd_err = walk_at(&ctx, &root, Path::new("/good/../tree"), 2)
         .err()
         .ok_or("ACME .. must fail")?;
@@ -300,7 +297,7 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
         .ok_or("ACME unknown service uid must fail")?;
     assert_eq!(
         acme_unk.2,
-        "not verified: service uid is unknown; cannot verify ACME directory owner"
+        "service uid is unknown. Run as the configured service account"
     );
 
     // 6. Sticky world-writable symlink with unknown service uid fails!
@@ -311,14 +308,13 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
         assert_eq!(
             unk_sym.2,
             "symbolic link whose own parent or target chain is untrusted \
-             (not verified: service uid is unknown in sticky world-writable directory)"
+             (service uid is unknown for this sticky directory)"
         );
     }
 
     // 7. Absent final exact socket under existing trusted parent returns verified prefix;
     //    missing intermediate directory or trailing slash on exact socket fails with W034 reason.
-    let miss_dir_reason =
-        "not found; if it is created later the permissions it would inherit are not verified";
+    let miss_dir_reason = "not found; check the owner and mode after creation";
     let abs_ok = walk_at(&ctx, &root, Path::new("/good/absent.sock"), 1).map_err(|f| f.2)?;
     assert_eq!(abs_ok, Some((good.clone(), OsString::from("absent.sock"))));
     let abs_mid = walk_at(&ctx, &root, Path::new("/good/future/pool.sock"), 1)
@@ -353,8 +349,7 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
         assert_eq!(
             prod_gw.2,
             format!(
-                "group or other writable (other accounts with search permission may be able to \
-                 create or replace sockets); directory is controlled by uid {euid} (the socket \
+                "group or other writable; directory is controlled by uid {euid} (the socket \
                  producer)"
             )
         );
@@ -379,11 +374,11 @@ fn walk_at_enforces_fs_guard_leaves_acme_sticky_symlink_and_p2_rules() -> TestRe
         .ok_or("missing under sticky must fail")?;
     assert_eq!(
         stky_miss.2,
-        "missing component 'missing_mid' under a parent where another account could create it, \
-         and if it is created later the permissions it would inherit are not verified"
+        "missing component 'missing_mid' under a writable parent, and check the owner and mode \
+         after creation"
     );
 
-    // 10. Small pass 3: every missing directory component across all directory roles (0 socket-tree,
+    // 10. Every missing directory component across all directory roles (0 socket-tree,
     //     2 ACME, 3 rotating log) fails with W034 reason; fmt_os is injective.
     for role in [0_u8, 2, 3] {
         let m_mid = walk_at(&ctx, &root, Path::new("/good/new/sub"), role)

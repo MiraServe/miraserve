@@ -1,6 +1,6 @@
-//! Tests for propagating the trusted-proxy-peeled effective
-//! client IP to FastCGI `REMOTE_ADDR`, MCP gateway forwarding/audit, and `miraserve::access` logs
-//! while never allowing untrusted peers to spoof `X-Forwarded-For`.
+//! Tests for propagating the resolved client IP from a trusted proxy to FastCGI `REMOTE_ADDR`,
+//! MCP gateway forwarding/audit, and `miraserve::access` logs, and stripping client-supplied
+//! forwarding headers from untrusted peers. The untrusted-peer case uses the socket peer address.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -82,12 +82,12 @@ where
     Ok(())
 }
 
-/// Behind a trusted proxy (`127.0.0.1/32`), FastCGI receives the real client IP in
-/// `REMOTE_ADDR` and MCP gateway receives the real client IP in its forwarded/audit context,
-/// while an untrusted peer cannot spoof either.
+/// Behind a trusted proxy (`127.0.0.1/32`), FastCGI receives the resolved client IP in
+/// `REMOTE_ADDR` and MCP gateway receives it in its forwarded/audit context.
+/// The untrusted-peer case uses the socket peer address and strips client-supplied forwarding
+/// headers.
 #[tokio::test]
-async fn r6_xff_3_effective_client_ip_propagates_to_fastcgi_remote_addr_and_mcp_gateway()
--> TestResult {
+async fn effective_client_ip_propagates_to_fastcgi_remote_addr_and_mcp_gateway() -> TestResult {
     // 1. Mock FastCGI TCP responder echoing `REMOTE_ADDR`.
     let fcgi_listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = fcgi_listener.local_addr()?;
@@ -130,7 +130,7 @@ async fn r6_xff_3_effective_client_ip_propagates_to_fastcgi_remote_addr_and_mcp_
 
     // Create a temporary site root with `index.php` so FastCGI `exists_regular_file` passes.
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root_dir = std::env::temp_dir().join(format!("miraserve-r6-xff-3-{stamp}"));
+    let root_dir = std::env::temp_dir().join(format!("miraserve-xff-prop-{stamp}"));
     std::fs::create_dir_all(&root_dir)?;
     std::fs::write(
         root_dir.join("index.php"),
@@ -164,7 +164,7 @@ site "app.example.test" {{
         mcp_addr.port(),
     );
 
-    let (cfg, _) = parse_kdl("r6-xff-3.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("xff-prop.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
 
     let trusted_ctx = RequestContext {
@@ -193,11 +193,12 @@ site "app.example.test" {{
         fcgi_body.contains("REMOTE_ADDR=203.0.113.88")
             && fcgi_body.contains("HTTP_X_REAL_IP=203.0.113.88")
             && fcgi_body.contains("HTTP_FORWARDED=<none>"),
-        "R6-XFF-3/R7-XFF-3: FastCGI must receive effective client IP in REMOTE_ADDR & HTTP_X_REAL_IP, got: {fcgi_body}"
+        "FastCGI must receive effective client IP in REMOTE_ADDR & HTTP_X_REAL_IP, got: {fcgi_body}"
     );
 
-    // Untrusted peer sending spoofed XFF/X-Real-IP/X-Forwarded-Proto/Forwarded must keep its
-    // real socket IP (`198.51.100.9`) AND have ALL spoofed forwarding headers stripped.
+    // Untrusted peer sending client-supplied forwarding headers.
+    // The untrusted-peer case uses the socket peer address (`198.51.100.9`) and strips those
+    // headers.
     let untrusted_ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
         remote_port: Some(54322),
@@ -206,7 +207,7 @@ site "app.example.test" {{
         is_https: true,
         tls: None,
     };
-    let spoof_req = Request::builder()
+    let untrusted_req = Request::builder()
         .method(Method::GET)
         .uri("/index.php")
         .header(HOST, "app.example.test")
@@ -215,17 +216,16 @@ site "app.example.test" {{
         .header("x-forwarded-proto", "http")
         .header("forwarded", "for=203.0.113.88")
         .body(empty_http_body())?;
-    let spoof_resp = engine.handle_request(spoof_req, &untrusted_ctx).await;
-    assert_eq!(spoof_resp.status(), StatusCode::OK);
-    let spoof_body =
-        String::from_utf8(spoof_resp.into_body().collect().await?.to_bytes().to_vec())?;
+    let resp = engine.handle_request(untrusted_req, &untrusted_ctx).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_body = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
-        spoof_body.contains("REMOTE_ADDR=198.51.100.9")
-            && spoof_body.contains("HTTP_X_FORWARDED_FOR=<none>")
-            && spoof_body.contains("HTTP_X_REAL_IP=<none>")
-            && spoof_body.contains("HTTP_X_FORWARDED_PROTO=<none>")
-            && spoof_body.contains("HTTP_FORWARDED=<none>"),
-        "R6-XFF-3/R7-XFF-3: untrusted peer must have spoofed forwarding headers stripped before FastCGI, got: {spoof_body}"
+        resp_body.contains("REMOTE_ADDR=198.51.100.9")
+            && resp_body.contains("HTTP_X_FORWARDED_FOR=<none>")
+            && resp_body.contains("HTTP_X_REAL_IP=<none>")
+            && resp_body.contains("HTTP_X_FORWARDED_PROTO=<none>")
+            && resp_body.contains("HTTP_FORWARDED=<none>"),
+        "untrusted peer must have client forwarding headers stripped before FastCGI, got: {resp_body}"
     );
 
     // Trusted proxy sends MCP JSON-RPC request -> MCP gateway forwards effective client IP `203.0.113.88`!
@@ -243,7 +243,7 @@ site "app.example.test" {{
     let mcp_body = String::from_utf8(mcp_resp.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         mcp_body.contains(r#""xff":"203.0.113.88""#),
-        "R6-XFF-3: MCP gateway must propagate effective client IP (got {mcp_body})"
+        "MCP gateway must propagate effective client IP (got {mcp_body})"
     );
 
     fcgi_task.abort();
@@ -256,7 +256,7 @@ site "app.example.test" {{
 /// `response_write_idle` and back-pressured 64 B/s trickle readers below `min_response_rate_bps`)
 /// while never killing quiet SSE streams that write immediately without socket backpressure!
 #[tokio::test]
-async fn r7_dos_1_write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestResult {
+async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestResult {
     use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
 
@@ -294,11 +294,11 @@ async fn r7_dos_1_write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -
     }
     assert!(
         got_timeout,
-        "R7-DOS-1: slow trickle reader below min_response_rate_bps must fail with TimedOut"
+        "slow trickle reader below min_response_rate_bps must fail with TimedOut"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "R7-DOS-1: slow reader took too long to terminate: {:?}",
+        "slow reader took too long to terminate: {:?}",
         started.elapsed()
     );
     trickle_reader.abort();
@@ -312,7 +312,7 @@ async fn r7_dos_1_write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -
     let dead_res = guarded2.write_all(&[b'B'; 256]).await;
     assert!(
         matches!(dead_res, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
-        "R7-DOS-1: 0 B/s stalled reader must time out at response_write_idle, got {dead_res:?}"
+        "0 B/s stalled reader must time out at response_write_idle, got {dead_res:?}"
     );
     assert!(dead_started.elapsed() < Duration::from_secs(2));
 

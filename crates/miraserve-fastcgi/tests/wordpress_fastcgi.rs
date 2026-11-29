@@ -115,10 +115,10 @@ async fn tcp_fastcgi_executes_wordpress_post_strips_httpoxy_and_parses_cgi_statu
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-www-form-urlencoded"),
     );
-    // Attempt HTTPoxy injection (CVE-2016-5385) — must NOT reach PHP-FPM as HTTP_PROXY!
+    // Proxy request-header filtering
     headers.insert(
         HeaderName::from_static("proxy"),
-        HeaderValue::from_static("http://evil.attacker:8080"),
+        HeaderValue::from_static("http://proxy.invalid:8080"),
     );
 
     let req = FastCgiRequest {
@@ -253,7 +253,7 @@ fn cgi_response_parser_rejects_1xx_whitespace_colon_and_strips_framing_headers()
         miraserve_fastcgi::cgi::parse_cgi_response(b"Content-Type : text/plain\r\n\r\nhi").is_err()
     );
 
-    // Strips forged Content-Length / Transfer-Encoding / Alt-Svc and sets authoritative Content-Length
+    // Strips upstream Content-Length / Transfer-Encoding / Alt-Svc and sets authoritative Content-Length
     let resp = miraserve_fastcgi::cgi::parse_cgi_response(
         b"Content-Type: text/plain\r\nContent-Length: 9999\r\nTransfer-Encoding: chunked\r\nAlt-Svc: h3=\":1234\"\r\n\r\nhello",
     )?;
@@ -277,8 +277,8 @@ fn cgi_response_parser_rejects_1xx_whitespace_colon_and_strips_framing_headers()
 /// on a fresh connection and does not retry POST; without the setting (the default), GET is not
 /// retried.
 #[tokio::test]
-async fn connection_dropped_by_backend_is_replayed_only_when_enabled_and_never_for_post()
--> TestResult {
+async fn connection_dropped_by_backend_is_replayed_only_when_enabled_and_not_for_post() -> TestResult
+{
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

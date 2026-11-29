@@ -1,5 +1,5 @@
 //! Integration tests for `miraserve-publish`: Ed25519 signing/verification, pre-flight
-//! secret/XSS/CSP/quota checks, atomic publish & rollback, retention GC, and MCP JSON-RPC.
+//! secret/inline-script/CSP/quota checks, atomic publish & rollback, retention GC, and MCP JSON-RPC.
 
 // `assert_is_empty` is new in clippy 1.100 and unknown to 1.95 (the minimum toolchain).
 // `assert!(x.is_empty())` says what these tests mean.
@@ -61,7 +61,7 @@ fn make_bundle(html: &str, note: &str, ts: u64) -> SiteBundle {
 }
 
 #[tokio::test]
-async fn signed_atomic_publish_rollback_retention_and_tamper_rejection() -> TestResult {
+async fn signed_atomic_publish_rollback_retention_and_modified_bundle_rejection() -> TestResult {
     let tmp = TempDir::new("store")?;
     let key = Ed25519SigningKey::generate()?;
     let pub_key_path = tmp.path.join("deploy-agent.pub");
@@ -104,14 +104,14 @@ async fn signed_atomic_publish_rollback_retention_and_tamper_rejection() -> Test
         Err(PublishError::MissingSignature)
     ));
 
-    // 2. Signed then tampered bundle rejected
-    let mut tampered = SignedBundle::sign(make_bundle("<h1>Clean</h1>", "v1", 100), &key);
-    tampered
+    // 2. Signed then modified bundle rejected
+    let mut modified = SignedBundle::sign(make_bundle("<h1>Clean</h1>", "v1", 100), &key);
+    modified
         .bundle
         .files
-        .insert("index.html".to_owned(), b"<h1>Tampered!</h1>".to_vec());
+        .insert("index.html".to_owned(), b"<h1>Modified!</h1>".to_vec());
     assert!(matches!(
-        store.publish(&tampered),
+        store.publish(&modified),
         Err(PublishError::InvalidSignature(_))
     ));
 
@@ -141,7 +141,7 @@ async fn signed_atomic_publish_rollback_retention_and_tamper_rejection() -> Test
         b"<h1>Version 3</h1>"
     );
 
-    // 4. Instant rollback restores V2 atomically!
+    // 4. Rollback selects V2.
     let rolled = store.rollback(None)?;
     assert_eq!(rolled.release_id, r2.release_id);
     let srv_v2 = store
@@ -157,7 +157,7 @@ async fn signed_atomic_publish_rollback_retention_and_tamper_rejection() -> Test
 }
 
 #[test]
-fn preflight_blocks_leaked_secrets_inline_xss_and_unsafe_csp() -> TestResult {
+fn preflight_secret_markup_and_csp_checks() -> TestResult {
     let tmp = TempDir::new("preflight")?;
     let key = Ed25519SigningKey::generate()?;
     let pub_key_path = tmp.path.join("agent.pub");
@@ -183,30 +183,30 @@ fn preflight_blocks_leaked_secrets_inline_xss_and_unsafe_csp() -> TestResult {
         mcp_endpoint: None,
     })?;
 
-    // Secret leak (Anthropic key)
-    let leaked = SignedBundle::sign(
+    // Credential pattern (Anthropic key)
+    let with_secret = SignedBundle::sign(
         make_bundle(
             "<p>key=sk-ant-api03-1234567890abcdef1234567890</p>",
-            "leak",
+            "secret-token",
             1,
         ),
         &key,
     );
-    let Err(PublishError::PreflightFailed(v)) = store.publish(&leaked) else {
+    let Err(PublishError::PreflightFailed(v)) = store.publish(&with_secret) else {
         return Err("expected NO_SECRETS preflight rejection".into());
     };
     assert!(v.iter().any(|x| x.rule == "NO_SECRETS"));
 
-    // Inline script XSS injection
-    let xss = SignedBundle::sign(
+    // Inline script element
+    let inline_script = SignedBundle::sign(
         make_bundle(
-            "<html><body><script>fetch('https://evil.test')</script></body></html>",
-            "xss",
+            "<html><body><script>fetch('https://example.invalid')</script></body></html>",
+            "inline-script",
             2,
         ),
         &key,
     );
-    let Err(PublishError::PreflightFailed(v)) = store.publish(&xss) else {
+    let Err(PublishError::PreflightFailed(v)) = store.publish(&inline_script) else {
         return Err("expected NO_INLINE_SCRIPTS rejection".into());
     };
     assert!(v.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"));
@@ -285,19 +285,19 @@ fn mcp_publish_endpoint_enforces_auth_and_executes_publish_and_rollback() -> Tes
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     // An unsigned 3-segment JWT returns 401.
-    let mut forged_headers = HeaderMap::new();
-    forged_headers.insert(
+    let mut unsigned_headers = HeaderMap::new();
+    unsigned_headers.insert(
         AUTHORIZATION,
         HeaderValue::from_static("Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhZ2VudCJ9.c2ln"),
     );
-    let forged_resp = handle_mcp_publish_http(
+    let unsigned_resp = handle_mcp_publish_http(
         &store,
         PublishAuthMode::OAuthJwt,
-        &forged_headers,
+        &unsigned_headers,
         &list_req,
         &ctx,
     );
-    assert_eq!(forged_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unsigned_resp.status(), StatusCode::UNAUTHORIZED);
 
     // Valid cryptographically signed EdDSA Bearer JWT -> tools/list succeeds
     let now_unix = SystemTime::now()
@@ -363,13 +363,18 @@ fn mcp_publish_endpoint_enforces_auth_and_executes_publish_and_rollback() -> Tes
     assert!(store.active_release().is_some());
 
     // mTLS mode ignores `X-Client-Cert-DN` when the TLS context has no verified client DN.
-    let mut spoof_mtls = HeaderMap::new();
-    spoof_mtls.insert(
+    let mut header_dn_only = HeaderMap::new();
+    header_dn_only.insert(
         http::header::HeaderName::from_static("x-client-cert-dn"),
         HeaderValue::from_static("CN=admin"),
     );
-    let mtls_denied =
-        handle_mcp_publish_http(&store, PublishAuthMode::Mtls, &spoof_mtls, &list_req, &ctx);
+    let mtls_denied = handle_mcp_publish_http(
+        &store,
+        PublishAuthMode::Mtls,
+        &header_dn_only,
+        &list_req,
+        &ctx,
+    );
     assert_eq!(mtls_denied.status(), StatusCode::UNAUTHORIZED);
 
     // Out-of-band verified mTLS context succeeds
@@ -432,7 +437,7 @@ fn mcp_publish_endpoint_enforces_auth_and_executes_publish_and_rollback() -> Tes
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_audit_regressions_manifest_preflight_and_rollback_hardening() -> TestResult {
+fn publish_manifest_preflight_and_rollback_hardening() -> TestResult {
     // 1. Bijective manifest: note with embedded `file:` line cannot collide with real file entry
     let mut files_a = BTreeMap::new();
     files_a.insert("a.txt".to_owned(), b"1".to_vec());
@@ -454,7 +459,7 @@ fn publish_audit_regressions_manifest_preflight_and_rollback_hardening() -> Test
 
     // 2. Preflight blocks pre-compressed `.gz`, Windows drive `C:evil`, non-UTF-8 HTML,
     //    SVG inline `<script>`, `onfocus`, `srcdoc`, entity-encoded `javascript:`,
-    //    `data-x="application/json"` spoof, reversed CSP meta attributes, and invalid-UTF-8 secrets
+    //    `data-x="application/json"` attribute, reversed CSP meta attributes, and invalid-UTF-8 secrets
     let checks = vec![
         PreflightCheck::NoSecrets,
         PreflightCheck::NoInlineScripts,
@@ -485,7 +490,7 @@ fn publish_audit_regressions_manifest_preflight_and_rollback_hardening() -> Test
             "NO_INLINE_SCRIPTS",
         ),
         (
-            "spoof.html",
+            "data-attr-script.html",
             b"<script data-x=\"application/json\">alert(1)</script>".as_slice(),
             "NO_INLINE_SCRIPTS",
         ),
@@ -632,7 +637,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         Err(PublishError::InvalidSignature(_))
     ));
 
-    // Publishing V2 signed with `new_key` succeeds, and tampering on disk breaks restore!
+    // Publishing V2 signed with `new_key` succeeds, and modifying files on disk breaks restore.
     let v2_rel = rotated_store.publish(&SignedBundle::sign(
         make_bundle("<h1>New Key V2</h1>", "v2", now_unix.saturating_add(1)),
         &new_key,
@@ -643,14 +648,14 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         Err(PublishError::InvalidSignature(_))
     ));
 
-    // Tamper V2 content on disk -> reopening under `new_key` MUST fail cryptographic re-verification!
+    // Modify V2 content on disk -> reopening under `new_key` must fail cryptographic re-verification.
     let v2_index = storage
         .join("releases")
         .join(&v2_rel.release_id)
         .join("public")
         .join("index.html");
-    fs::write(&v2_index, b"<h1>TAMPERED</h1>")?;
-    let tampered_store = ReleaseStore::open(AiPublishConfig {
+    fs::write(&v2_index, b"<h1>MODIFIED</h1>")?;
+    let modified_store = ReleaseStore::open(AiPublishConfig {
         storage: storage.to_string_lossy().into_owned(),
         keep_versions: 5,
         site_id: None,
@@ -665,20 +670,19 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         mcp_endpoint: None,
     })?;
     assert!(
-        tampered_store.active_release().is_none(),
-        "tampered release on disk must fail signature verification on activation"
+        modified_store.active_release().is_none(),
+        "modified release on disk must fail signature verification on activation"
     );
 
     // 2b. Legacy pre-manifest release (signature_verified=true,
-    //     signature_b64=None) fails closed with actionable `miraserve publish resign` hint;
-    //     `resign_release` refuses tampered files and cleanly migrates valid releases!
-    // Restore V2's clean index.html, strip signature_b64 to simulate a pre-manifest release.
+    //     signature_b64=None) fails with actionable `miraserve publish resign` hint;
+    //     `resign_release` refuses modified files and migrates unmodified releases.
     let v2_meta_path = storage
         .join("releases")
         .join(&v2_rel.release_id)
         .join("release.json");
     let v2_meta_orig = fs::read_to_string(&v2_meta_path)?;
-    // First test tampered file refuses resign_release!
+    // First test modified file refuses resign_release.
     let mut legacy_v2: serde_json::Value = serde_json::from_str(&v2_meta_orig)?;
     if let Some(obj) = legacy_v2.as_object_mut() {
         obj.remove("signature_b64");
@@ -710,12 +714,12 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         }
         other => return Err(format!("expected InvalidSignature, got {other:?}").into()),
     }
-    // Tampered file still on disk -> resign_release MUST refuse (manifest_sha256 mismatch)!
+    // Modified file still on disk -> resign_release must refuse (manifest_sha256 mismatch).
     assert!(matches!(
         legacy_store.resign_release(&v2_rel.release_id, &new_key),
         Err(PublishError::InvalidSignature(_))
     ));
-    // Restore V2's untampered content -> resign_release succeeds and restores activation!
+    // Restore V2's original content -> resign_release succeeds and restores activation.
     fs::write(&v2_index, b"<h1>New Key V2</h1>")?;
     // A release with no persisted signature is unsigned whatever its
     // `signature_verified` flag says, so migrating it needs the explicit per-release opt-in.
@@ -723,7 +727,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         legacy_store
             .resign_release(&v2_rel.release_id, &new_key)
             .is_err(),
-        "pre-manifest release must not be re-signed without include_unsigned (R8-PUB-1)"
+        "pre-manifest release must not be re-signed without include_unsigned"
     );
     let resigned = legacy_store.resign_release_with_options(
         &v2_rel.release_id,
@@ -789,7 +793,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
     let _ = ro.list_releases();
     assert!(
         staged_file.is_file(),
-        "open_read_only/list must NEVER delete in-flight staging directories"
+        "open_read_only/list must not delete in-flight staging directories"
     );
 
     let _concurrent_open = ReleaseStore::open(AiPublishConfig {
@@ -994,8 +998,8 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
 /// Publish preflight, rollback, Ed25519, JWT, and re-signing regression tests.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestResult {
-    let dir = TempDir::new("wave2-hardening")?;
+fn publish_auth_replay_preflight_resign_and_rollback_hardening() -> TestResult {
+    let dir = TempDir::new("auth-hardening")?;
     let key = Ed25519SigningKey::generate()?;
     let old_key = Ed25519SigningKey::generate()?;
     let pub_path = dir.path.join("pub.pem");
@@ -1027,7 +1031,7 @@ fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestRe
     for (label, html) in [
         ("abrupt-comment", "<!--><script>alert(1)</script>"),
         (
-            "rawtext-style-breakout",
+            "rawtext-style-closing",
             "<style><a title=\"</style><script>alert(1)</script>\"></style>",
         ),
         (
@@ -1039,7 +1043,7 @@ fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestRe
         let res = store.publish(&bad);
         assert!(
             matches!(res, Err(PublishError::PreflightFailed(_))),
-            "bypass payload '{label}' MUST fail NoInlineScripts preflight, got: {res:?}"
+            "markup fixture '{label}' must fail NoInlineScripts preflight, got: {res:?}"
         );
     }
 
@@ -1292,7 +1296,7 @@ fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestRe
 
     // 7. `resign_release_with_options` refuses unsigned releases unless `include_unsigned = true`
     //    and verifies `old_verifying_key` when provided!
-    let unsigned_dir = TempDir::new("wave2-resign")?;
+    let unsigned_dir = TempDir::new("auth-resign")?;
     let unsigned_store = ReleaseStore::open(AiPublishConfig {
         storage: unsigned_dir
             .path
@@ -1368,7 +1372,7 @@ fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestRe
 
 /// Publish preflight, JWT session, site-binding, and disk-sync regressions:
 /// - SVG/XML `<title><script>` and HTML `<svg><style><img onerror>` are rejected
-/// - `<script type="application/json">` closing-tag breakout, `.hxt`/`.xsl`/`.rss` served MIME types,
+/// - `<script type="application/json">` closing-tag sequence, `.hxt`/`.xsl`/`.rss` served MIME types,
 ///   `<script src="data:,alert(1)">`, DOCTYPE internal subsets, and BOM-less UTF-16 NUL bytes are
 ///   rejected
 /// - The repeated unclosed style-tag fixture is rejected within 200 ms.
@@ -1379,7 +1383,7 @@ fn publish_wave2_auth_replay_preflight_resign_and_rollback_hardening() -> TestRe
 ///   deploys on `site_status` immediately.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> TestResult {
+fn publish_preflight_site_binding_jti_replay_and_sync_hardening() -> TestResult {
     use base64::Engine as _;
 
     let checks = vec![
@@ -1401,7 +1405,7 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
             "NO_INLINE_SCRIPTS",
         ),
         (
-            "json-breakout.html",
+            "json-closing-tag.html",
             b"<script type=\"application/json\"><a title=\"</script><script>alert(1)</script>\"></script>",
             "NO_INLINE_SCRIPTS",
         ),
@@ -1453,11 +1457,11 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
         let v = miraserve_publish::run_preflight_checks(&bundle, &checks);
         assert!(
             v.iter().any(|x| x.rule == expected_rule),
-            "R3-PUB-1/2 payload '{name}' must trigger {expected_rule}, got: {v:?}"
+            "payload '{name}' must trigger {expected_rule}, got: {v:?}"
         );
     }
 
-    // Legitimate HTML with safe JSON-LD + external script + clean SVG still passes!
+    // Valid HTML with JSON-LD + external script + SVG passes preflight.
     let clean_bundle = SiteBundle {
         files: BTreeMap::from([
             (
@@ -1476,7 +1480,7 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
     let clean_v = miraserve_publish::run_preflight_checks(&clean_bundle, &checks);
     assert!(
         clean_v.is_empty(),
-        "legitimate markup should pass preflight: {clean_v:?}"
+        "valid markup should pass preflight: {clean_v:?}"
     );
 
     // 2. 5,000 repeated unclosed `<style>` tags must reject within the 200 ms bound.
@@ -1510,8 +1514,8 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
     assert!(uv.iter().any(|x| x.rule == "SAFE_PATH"));
 
     // 4. Site-ID manifest binding, strictly increasing timestamps,
-    //    redacted `signature_b64` in MCP responses, multi-request JWT with `jti`, and instant sync on `site_status`.
-    let tmp = TempDir::new("r3-pub-store")?;
+    //    redacted `signature_b64` in MCP responses, multi-request JWT with `jti`, and immediate sync on `site_status`.
+    let tmp = TempDir::new("pub-store-sync")?;
     let key = Ed25519SigningKey::generate()?;
     let pub_key_path = tmp.path.join("shared.pub");
     fs::write(&pub_key_path, key.verifying_key().to_encoded())?;
@@ -1560,7 +1564,7 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
             store_a.publish(&signed_a1),
             Err(PublishError::InvalidSignature(_))
         ),
-        "equal-timestamp bundle replay must be rejected (R3-PUB-5)"
+        "equal-timestamp bundle replay must be rejected"
     );
 
     // Bearer JWT carrying a `jti` claim must work across `initialize`, `tools/list`, and `tools/call`.
@@ -1627,7 +1631,7 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
     assert_eq!(
         r2.status(),
         StatusCode::OK,
-        "second request with same jti JWT must succeed (R3-PUB-3)"
+        "second request with same jti JWT must succeed"
     );
     let r2_json: Value = serde_json::from_slice(r2.body())?;
     let listed = r2_json
@@ -1667,11 +1671,11 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
     assert_eq!(
         active_obj.get("release_id").and_then(Value::as_str),
         Some(rel_a2.release_id.as_str()),
-        "site_status must immediately sync external CLI deploys from disk (R3-PUB-7)"
+        "site_status must immediately sync external CLI deploys from disk"
     );
     assert!(
         active_obj.get("signature_b64").is_none(),
-        "site_status must omit signature_b64 (R3-PUB-5)"
+        "site_status must omit signature_b64"
     );
 
     Ok(())
@@ -1681,7 +1685,7 @@ fn publish_round3_preflight_site_binding_jti_replay_and_sync_hardening() -> Test
 /// and timed rejection of unclosed tokens.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_round4_html5ever_roxmltree_scanner_regressions() {
+fn publish_html5ever_roxmltree_scanner_regressions() {
     let checks = vec![
         PreflightCheck::NoSecrets,
         PreflightCheck::NoInlineScripts,
@@ -1689,7 +1693,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
     ];
 
     // 1. Disallowed HTML5 / SVG / MathML / XML / SMIL constructs fail preflight.
-    let bypasses: &[(&str, &str)] = &[
+    let cases: &[(&str, &str)] = &[
         (
             "svg-close-math.html",
             r"<svg></math><style><img src=x onerror=alert(1)></style>",
@@ -1715,7 +1719,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
             r#"<math><annotation-xml encoding="text/html"><style><a title="</style><img src=x onerror=alert(1)>">"#,
         ),
         (
-            "svg-p-breakout.html",
+            "svg-p-closing.html",
             r#"<svg><p><style><a title="</style><img src=x onerror=alert(1)>">"#,
         ),
         (
@@ -1767,7 +1771,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
             r#"<!doctype html><html><body><svg><a><animate attributeName="href" values="0;javascript:alert(1)"/></a></svg></body></html>"#,
         ),
         (
-            "noscript-hidden-xss.html",
+            "noscript-inline-script.html",
             r"<!doctype html><html><body><noscript><img src=x onerror=alert(1)></noscript></body></html>",
         ),
         (
@@ -1792,7 +1796,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
         ),
     ];
 
-    for &(name, payload) in bypasses {
+    for &(name, payload) in cases {
         let bundle = SiteBundle {
             files: BTreeMap::from([(name.to_owned(), payload.as_bytes().to_vec())]),
             note: None,
@@ -1802,7 +1806,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
         let v = miraserve_publish::run_preflight_checks(&bundle, &checks);
         assert!(
             v.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"),
-            "R4-PUB-1 payload '{name}' MUST fail NO_INLINE_SCRIPTS, got: {v:?}"
+            "payload '{name}' MUST fail NO_INLINE_SCRIPTS, got: {v:?}"
         );
     }
 
@@ -1825,7 +1829,7 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
     let safe_v = miraserve_publish::run_preflight_checks(&safe_bundle, &checks);
     assert!(
         safe_v.is_empty(),
-        "R4-PUB-4 safe HTML page should pass preflight, got: {safe_v:?}"
+        "ordinary HTML page should pass preflight, got: {safe_v:?}"
     );
 
     // Each 5,000-token malformed fixture must be rejected within 200 ms.
@@ -1847,10 +1851,10 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
         };
         let t0 = std::time::Instant::now();
         let v = miraserve_publish::run_preflight_checks(&dos_bundle, &checks);
-        assert!(!v.is_empty(), "R4-PUB-6 malformed '{name}' must fail");
+        assert!(!v.is_empty(), "malformed '{name}' must fail");
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(200),
-            "R4-PUB-6 '{name}' took {:?} (expected linear O(N) time)",
+            "'{name}' took {:?} (expected linear O(N) time)",
             t0.elapsed()
         );
     }
@@ -1867,10 +1871,10 @@ fn publish_round4_html5ever_roxmltree_scanner_regressions() {
 ///   clock-skew publish.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_round4_wave2b_v2_upgrade_site_id_auth_separation_and_timestamp_reset() -> TestResult {
+fn publish_v2_upgrade_site_id_auth_separation_and_timestamp_reset() -> TestResult {
     use base64::Engine as _;
 
-    let tmp = TempDir::new("r4-w2b")?;
+    let tmp = TempDir::new("v2-upgrade")?;
     let bundle_key = Ed25519SigningKey::generate()?;
     let jwt_key = Ed25519SigningKey::generate()?;
     let bundle_pub_path = tmp.path.join("bundle.pub");
@@ -2109,8 +2113,8 @@ fn publish_round4_wave2b_v2_upgrade_site_id_auth_separation_and_timestamp_reset(
 /// - Preflight checks are re-run on activation/rollback and resign.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight() -> TestResult {
-    let tmp = TempDir::new("r5w2-publish")?;
+fn publish_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight() -> TestResult {
+    let tmp = TempDir::new("publish-verify")?;
     let storage = tmp.path.join("releases");
     let pub_path = tmp.path.join("bundle.pub");
     let jwt_pub_path = tmp.path.join("jwt.pub");
@@ -2212,7 +2216,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
     assert_eq!(
         fallback_store.active_release().map(|m| m.release_id),
         Some(rel1.release_id.clone()),
-        "startup must fall back to newest valid release when active fails (R5-PUB-1)"
+        "startup must fall back to newest valid release when active fails"
     );
 
     // The configured full DN rejects the test subjects containing a different CN value or only
@@ -2229,15 +2233,15 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
         is_https: true,
         verified_client_cert_dn: None,
     };
-    for spoofed_dn in [
+    for unmatched_dn in [
         r"CN=laptop\, CN\=deploy-bot",
         r"O=Corp, CN=laptop\, CN\=deploy-bot",
         "O=Corp",
         "CN=deploy-bot",
-        "O=Corp, CN=attacker",
+        "O=Corp, CN=other-client",
     ] {
-        let spoof_ctx = McpPublishAuthContext {
-            verified_client_cert_dn: Some(spoofed_dn),
+        let unmatched_ctx = McpPublishAuthContext {
+            verified_client_cert_dn: Some(unmatched_dn),
             ..base_ctx
         };
         assert_eq!(
@@ -2246,11 +2250,11 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
                 PublishAuthMode::Mtls,
                 &HeaderMap::new(),
                 &list_body,
-                &spoof_ctx,
+                &unmatched_ctx,
             )
             .status(),
             StatusCode::FORBIDDEN,
-            "spoofed/partial DN '{spoofed_dn}' must be rejected with 403 (R5-PUB-2)"
+            "unmatched DN '{unmatched_dn}' must be rejected with 403"
         );
     }
 
@@ -2277,13 +2281,13 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
         )
         .status(),
         StatusCode::UNAUTHORIZED,
-        "oauth-jwt must fail closed when require_signature is unset (R5-PUB-3)"
+        "oauth-jwt must fail closed when require_signature is unset"
     );
 
     // 4. Ed25519 replay cache persists across store reopen (simulating SIGHUP reload).
     let mut ed_hdrs = HeaderMap::new();
     let ts_str = now_unix.to_string();
-    let nonce = "r5-reload-nonce-001";
+    let nonce = "reload-nonce-001";
     let sig_b64 = bundle_key.sign_mcp_request(
         "new-site.example",
         "/_miraserve/publish",
@@ -2318,7 +2322,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
         )
         .status(),
         StatusCode::UNAUTHORIZED,
-        "replayed Ed25519 request must STILL be rejected after hot reload (R5-PUB-7)"
+        "replayed Ed25519 request must STILL be rejected after hot reload"
     );
 
     // 5. `resign --include-unsigned` with `old_verifying_key: None` must reject an
@@ -2342,7 +2346,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
                 },
             )
             .is_err(),
-        "resign --include-unsigned must NEVER skip old-key verification on already-signed releases (R5-PUB-6)"
+        "resign --include-unsigned must not skip old-key verification on already-signed releases"
     );
 
     // Check legacy release selection against the recorded allowlist.
@@ -2379,7 +2383,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
     foreign_cfg.storage = foreign_storage.to_string_lossy().into_owned();
     let foreign_store = ReleaseStore::open(foreign_cfg)?;
     let planted_v2 = foreign_store.publish(&SignedBundle::sign(
-        make_bundle("<h1>Planted Foreign V2</h1>", "planted", now_unix - 15),
+        make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 15),
         &bundle_key,
     ))?;
     let src_dir = foreign_storage
@@ -2394,7 +2398,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
     )?;
     assert!(
         v3_upgraded.rollback(Some(&planted_v2.release_id)).is_err(),
-        "newly planted foreign v2 release NOT in legacy-v2-allowlist.json MUST be rejected (R5-PUB-4)"
+        "Expected rollback to reject a release outside the retained list."
     );
     // After resigning `existing_v2` to v3, its ID is removed from legacy-v2-allowlist.json!
     v3_upgraded.resign_release_with_options(
@@ -2422,12 +2426,16 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
     let audit_log = fs::read_to_string(v2_storage.join("audit.log"))?;
     assert!(
         audit_log.contains("timestamp_watermark_reset"),
-        "expected audit.log entry for timestamp watermark reset (R5-PUB-11), got: {audit_log}"
+        "expected audit.log entry for timestamp watermark reset, got: {audit_log}"
     );
 
     // 8. Re-running preflight on activation & resign blocks stored HTML
     //    with inline script once `NoInlineScripts` is enabled!
-    let mut inline_b = make_bundle("<h1>Old</h1><script>alert(1)</script>", "xss", now_unix + 1);
+    let mut inline_b = make_bundle(
+        "<h1>Old</h1><script>alert(1)</script>",
+        "inline-script",
+        now_unix + 1,
+    );
     inline_b.site_id = Some("upgraded.example".to_owned());
     let inline_rel = v3_upgraded.publish(&SignedBundle::sign(inline_b, &bundle_key))?;
     let mut stricter_cfg = v2_cfg;
@@ -2440,7 +2448,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
             stricter_store.rollback(Some(&inline_rel.release_id)),
             Err(PublishError::PreflightFailed(_))
         ),
-        "rollback/activation must re-run preflight checks (R5-PUB-12)"
+        "rollback/activation must re-run preflight checks"
     );
     assert!(
         matches!(
@@ -2455,7 +2463,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
             ),
             Err(PublishError::PreflightFailed(_))
         ),
-        "resign must re-run preflight checks (R5-PUB-12)"
+        "resign must re-run preflight checks"
     );
 
     Ok(())
@@ -2477,7 +2485,7 @@ fn publish_round5_wave2_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight
 /// - Namespaced XHTML `<script x:type="application/json">` is not mistaken for `type`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh() {
+fn publish_scanner_perf_false_positives_script_policy_and_refresh() {
     let checks = vec![
         PreflightCheck::NoSecrets,
         PreflightCheck::NoInlineScripts,
@@ -2509,7 +2517,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
     }
     assert!(
         div_elapsed < std::time::Duration::from_secs(5),
-        "1 MB nested <div> took {div_elapsed:?} at best of 3 (expected well under 5 s, R5-PUB-8)"
+        "1 MB nested <div> took {div_elapsed:?} at best of 3 (expected well under 5 s)"
     );
 
     // 1b. `<table>` + `<i></i>` x 50k completes within the 10 s bound.
@@ -2525,7 +2533,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
     let foster_elapsed = t1.elapsed();
     assert!(
         foster_elapsed < std::time::Duration::from_secs(10),
-        "foster-parented table took {foster_elapsed:?} (expected O(N), R5-PUB-8)"
+        "foster-parented table took {foster_elapsed:?} (expected O(N))"
     );
 
     // 1c. `max-size` failure short-circuits markup scanning.
@@ -2533,7 +2541,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
     checks_with_cap.push(PreflightCheck::MaxSize(
         miraserve_config::ByteSize::from_bytes(64),
     ));
-    let oversize_xss = SiteBundle {
+    let oversize_script = SiteBundle {
         files: BTreeMap::from([(
             "big.html".to_owned(),
             format!("<script>alert(1)</script>{}", "a".repeat(200)).into_bytes(),
@@ -2542,11 +2550,11 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
         created_at_unix: 1,
         site_id: None,
     };
-    let cap_v = miraserve_publish::run_preflight_checks(&oversize_xss, &checks_with_cap);
+    let cap_v = miraserve_publish::run_preflight_checks(&oversize_script, &checks_with_cap);
     assert!(cap_v.iter().any(|v| v.rule == "MAX_SIZE"));
     assert!(
         !cap_v.iter().any(|v| v.rule == "NO_INLINE_SCRIPTS"),
-        "markup scan should be skipped once max-size already failed (R5-PUB-8): {cap_v:?}"
+        "markup scan should be skipped once max-size already failed: {cap_v:?}"
     );
 
     // 2. Ordinary valid real-world pages must pass with zero false positives.
@@ -2589,7 +2597,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
         let v = miraserve_publish::run_preflight_checks(&bundle, &checks);
         assert!(
             v.is_empty(),
-            "R5-PUB-9 ordinary page '{name}' had false positive violations: {v:?}"
+            "ordinary page '{name}' had false positive violations: {v:?}"
         );
     }
 
@@ -2658,7 +2666,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
         assert!(
             v.iter()
                 .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains("line ")),
-            "Wave 3 payload '{name}' MUST fail NO_INLINE_SCRIPTS with line info, got: {v:?}"
+            "payload '{name}' MUST fail NO_INLINE_SCRIPTS with line info, got: {v:?}"
         );
     }
 }
@@ -2667,7 +2675,7 @@ fn publish_round5_wave3_scanner_perf_false_positives_script_policy_and_refresh()
 /// `<script href="\/host/x.js">`, and cross-origin `xml:base` are rejected using WHATWG URL
 /// resolution against two distinct dummy origins.
 #[test]
-fn r6_pub_1_blocks_backslash_scheme_relative_urls_and_cross_origin_xml_base() {
+fn preflight_blocks_backslash_scheme_relative_urls_and_cross_origin_xml_base() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let cases: &[(&str, &str, &str)] = &[
         (
@@ -2707,7 +2715,7 @@ fn r6_pub_1_blocks_backslash_scheme_relative_urls_and_cross_origin_xml_base() {
         assert!(
             v.iter()
                 .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains(expected_reason)),
-            "R6-PUB-1 '{name}' must fail with reason containing '{expected_reason}', got: {v:?}"
+            "'{name}' must fail with reason containing '{expected_reason}', got: {v:?}"
         );
     }
 
@@ -2728,7 +2736,7 @@ fn r6_pub_1_blocks_backslash_scheme_relative_urls_and_cross_origin_xml_base() {
 /// HTML `<svg>` and standalone `.svg`) is validated so a benign first attribute cannot mask a
 /// cross-origin second attribute.
 #[test]
-fn r6_pub_2_checks_every_script_url_attribute_on_svg_and_html() {
+fn preflight_checks_every_script_url_attribute_on_svg_and_html() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let cases: &[(&str, &str)] = &[
         (
@@ -2756,7 +2764,7 @@ fn r6_pub_2_checks_every_script_url_attribute_on_svg_and_html() {
             v.iter()
                 .any(|x| x.rule == "NO_INLINE_SCRIPTS"
                     && x.detail.contains("same-origin relative path")),
-            "R6-PUB-2 '{name}' must fail with same-origin script violation, got: {v:?}"
+            "'{name}' must fail with same-origin script violation, got: {v:?}"
         );
     }
 
@@ -2775,7 +2783,7 @@ fn r6_pub_2_checks_every_script_url_attribute_on_svg_and_html() {
 /// `<script type="importmap">` and `<script type="speculationrules">` reject any
 /// cross-origin target URLs while allowing strictly same-origin relative mappings.
 #[test]
-fn r6_pub_3_importmap_and_speculationrules_enforce_same_origin_targets() {
+fn preflight_importmap_and_speculationrules_enforce_same_origin_targets() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let bad_cases: &[(&str, &str, &str)] = &[
         (
@@ -2811,7 +2819,7 @@ fn r6_pub_3_importmap_and_speculationrules_enforce_same_origin_targets() {
             v.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"
                 && x.detail.contains(kind)
                 && x.detail.contains("same-origin")),
-            "R6-PUB-3 '{name}' must fail with {kind} same-origin violation, got: {v:?}"
+            "'{name}' must fail with {kind} same-origin violation, got: {v:?}"
         );
     }
 
@@ -2834,7 +2842,7 @@ fn r6_pub_3_importmap_and_speculationrules_enforce_same_origin_targets() {
 /// 4. Excessive attributes on a single HTML or SVG element (>1024 attrs)
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r6_pub_6_eliminates_xml_quadratic_depth_attr_count_and_adoption_agency_dos() {
+fn preflight_bounds_xml_depth_attr_count_and_adoption_agency() {
     let checks = vec![PreflightCheck::NoInlineScripts, PreflightCheck::CspValid];
 
     // 1. 180k sibling `<g a="1"/>` SVG (< 2 MiB) must scan cleanly. The
@@ -2915,30 +2923,28 @@ fn r6_pub_6_eliminates_xml_quadratic_depth_attr_count_and_adoption_agency_dos() 
     );
     assert!(t1.elapsed() < std::time::Duration::from_secs(2));
 
-    // 3. HTML5 adoption-agency attribute amplification bomb (`<p>` followed by 95 `<b>` × 20 × 900 B
+    // 3. Nested markup attribute-budget case (`<p>` followed by 95 `<b>` x 20 x 900 B
     //    attributes, then 2,500 `<p>t`).
-    //    Must abort cleanly on the
-    //    attribute memory budget.
-    let mut bomb = String::with_capacity(1_900_000);
-    bomb.push_str("<!doctype html><html><body><p>");
+    let mut nested_markup = String::with_capacity(1_900_000);
+    nested_markup.push_str("<!doctype html><html><body><p>");
     let big_val = "x".repeat(900);
     for i in 0..95 {
-        bomb.push_str("<b");
+        nested_markup.push_str("<b");
         for j in 0..20 {
             use std::fmt::Write as _;
-            let _ = write!(bomb, " data-k{i}-{j}=\"{big_val}\"");
+            let _ = write!(nested_markup, " data-k{i}-{j}=\"{big_val}\"");
         }
-        bomb.push('>');
+        nested_markup.push('>');
     }
     for _ in 0..2_500 {
-        bomb.push_str("<p>t");
+        nested_markup.push_str("<p>t");
     }
-    bomb.push_str("</body></html>");
-    assert!(bomb.len() < 2 * 1024 * 1024);
+    nested_markup.push_str("</body></html>");
+    assert!(nested_markup.len() < 2 * 1024 * 1024);
     let t2 = std::time::Instant::now();
-    let v_bomb = miraserve_publish::run_preflight_checks(
+    let v_nested = miraserve_publish::run_preflight_checks(
         &SiteBundle {
-            files: BTreeMap::from([("bomb.html".to_owned(), bomb.into_bytes())]),
+            files: BTreeMap::from([("nested-attrs.html".to_owned(), nested_markup.into_bytes())]),
             note: None,
             created_at_unix: 1,
             site_id: None,
@@ -2946,10 +2952,10 @@ fn r6_pub_6_eliminates_xml_quadratic_depth_attr_count_and_adoption_agency_dos() 
         &checks,
     );
     assert!(
-        v_bomb
+        v_nested
             .iter()
             .any(|x| x.detail.contains("attribute memory budget")),
-        "adoption-agency bomb must abort on attribute memory budget, got: {v_bomb:?}"
+        "deeply nested markup must abort on attribute memory budget, got: {v_nested:?}"
     );
     assert!(t2.elapsed() < std::time::Duration::from_secs(2));
 
@@ -2999,10 +3005,10 @@ fn r6_pub_6_eliminates_xml_quadratic_depth_attr_count_and_adoption_agency_dos() 
     );
 }
 
-/// Accepts real-world benign sloppy HTML/SVG constructs while still blocking XSS hidden
-/// inside those exact constructs, and emits actionable guidance for >2 MiB markup files.
+/// Checks preflight HTML/SVG markup policy for allowed constructs, disallowed inline scripts
+/// and event handlers, and >2 MiB markup guidance.
 #[test]
-fn r6_pub_7_accepts_benign_sloppy_html_and_still_blocks_hidden_xss() {
+fn preflight_html_markup_policy() {
     let checks = vec![PreflightCheck::NoInlineScripts, PreflightCheck::CspValid];
     let benign: &[(&str, &str)] = &[
         (
@@ -3038,12 +3044,12 @@ fn r6_pub_7_accepts_benign_sloppy_html_and_still_blocks_hidden_xss() {
         );
         assert!(
             v.is_empty(),
-            "R6-PUB-7 benign markup '{name}' had false positives: {v:?}"
+            "benign markup '{name}' had false positives: {v:?}"
         );
     }
 
-    // Security check: XSS hidden inside those exact sloppy constructs MUST still be blocked!
-    let evil: &[(&str, &str, &str)] = &[
+    // Disallowed inline script and event-handler constructs must still be rejected.
+    let disallowed: &[(&str, &str, &str)] = &[
         (
             "dup-body-onload.html",
             r#"<!doctype html><html><body>ok<body onload="alert(1)"></body></html>"#,
@@ -3065,7 +3071,7 @@ fn r6_pub_7_accepts_benign_sloppy_html_and_still_blocks_hidden_xss() {
             "inline event handler",
         ),
     ];
-    for &(name, payload, expected_reason) in evil {
+    for &(name, payload, expected_reason) in disallowed {
         let v = miraserve_publish::run_preflight_checks(
             &SiteBundle {
                 files: BTreeMap::from([(name.to_owned(), payload.as_bytes().to_vec())]),
@@ -3078,7 +3084,7 @@ fn r6_pub_7_accepts_benign_sloppy_html_and_still_blocks_hidden_xss() {
         assert!(
             v.iter()
                 .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains(expected_reason)),
-            "R6-PUB-7 evil '{name}' must still fail with '{expected_reason}', got: {v:?}"
+            "disallowed markup '{name}' must fail with '{expected_reason}', got: {v:?}"
         );
     }
 
@@ -3104,7 +3110,7 @@ fn r6_pub_7_accepts_benign_sloppy_html_and_still_blocks_hidden_xss() {
 /// Meta CSP validator rejects `https://*`, `http://*:80`, `ws://*`, `wss:`, and
 /// `'unsafe-hashes'` on active script/object/frame/base directives while permitting scoped hosts.
 #[test]
-fn r6_pub_9_csp_meta_rejects_wildcard_scheme_hosts_and_unsafe_hashes() {
+fn preflight_csp_meta_rejects_wildcard_scheme_hosts_and_unsafe_hashes() {
     let checks = vec![PreflightCheck::CspValid];
     for policy in [
         "script-src https://*",
@@ -3129,7 +3135,7 @@ fn r6_pub_9_csp_meta_rejects_wildcard_scheme_hosts_and_unsafe_hashes() {
         assert!(
             v.iter()
                 .any(|x| x.rule == "CSP_VALID" && x.detail.contains("unsafe source")),
-            "R6-PUB-9 policy '{policy}' must fail CSP_VALID with unsafe source, got: {v:?}"
+            "policy '{policy}' must fail CSP_VALID with unsafe source, got: {v:?}"
         );
     }
 
@@ -3147,10 +3153,8 @@ fn r6_pub_9_csp_meta_rejects_wildcard_scheme_hosts_and_unsafe_hashes() {
 
 /// The release retains its original site binding when the requested source site ID differs.
 #[test]
-fn r6_pub_4_rebind_site_id_requires_matching_from_site_id_and_refuses_foreign_releases()
--> TestResult {
-    let dir =
-        std::env::temp_dir().join(format!("miraserve-r6-pub-4-rebind-{}", std::process::id()));
+fn rebind_site_id_requires_matching_from_site_id_and_refuses_foreign_releases() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-rebind-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let shared_key = Ed25519SigningKey::generate()?;
@@ -3220,7 +3224,7 @@ fn r6_pub_4_rebind_site_id_requires_matching_from_site_id_and_refuses_foreign_re
     );
     assert!(
         matches!(err_all, Err(PublishError::InvalidSignature(ref m)) if m.contains("from-site-id") && !m.contains("site-b.example")),
-        "resign_all must refuse foreign site-b release without echoing the foreign site_id (R6-PUB-4, R7-PUB-3), got: {err_all:?}"
+        "resign_all must refuse foreign site-b release without echoing the foreign site_id, got: {err_all:?}"
     );
     // The release retains its original site binding when the requested source site ID differs.
     assert!(
@@ -3260,9 +3264,8 @@ fn r6_pub_4_rebind_site_id_requires_matching_from_site_id_and_refuses_foreign_re
 /// preflight strictly, and cheap metadata checks (`site_id`, `signature_b64`) execute before
 /// reading `public/`.
 #[test]
-fn r8_pub_2_startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestResult {
-    let dir =
-        std::env::temp_dir().join(format!("miraserve-r6-pub-5-startup-{}", std::process::id()));
+fn startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-startup-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let key = Ed25519SigningKey::generate()?;
@@ -3304,7 +3307,7 @@ fn r8_pub_2_startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestRe
     assert_eq!(
         restarted.active_release().map(|r| r.release_id),
         None,
-        "R8-PUB-2: a release failing the current checks must not be served after a restart"
+        "a release failing the current checks must not be served after a restart"
     );
     assert!(restarted.active_static_server().is_none());
     // A second restart gives the same answer (no flip-flop between restart and reload).
@@ -3345,7 +3348,7 @@ fn r8_pub_2_startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestRe
     let err = wrong_site_store.rollback(Some(&live_rel.release_id));
     assert!(
         matches!(err, Err(PublishError::InvalidSignature(ref m)) if m.contains("site_id")),
-        "R6-PUB-5: site_id check must run BEFORE reading public/ files, got: {err:?}"
+        "site_id check must run BEFORE reading public/ files, got: {err:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -3353,12 +3356,10 @@ fn r8_pub_2_startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestRe
 }
 
 /// Anti-replay cache fails closed on corrupt `replay-cache.json` or malformed hex keys,
-/// and evicts expired entries on load so expired floods never permanently lock out publishes.
+/// and evicts expired entries on load so expired entries do not permanently lock out publishes.
 #[test]
-fn r6_pub_8_replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after_expiry()
--> TestResult {
-    let dir =
-        std::env::temp_dir().join(format!("miraserve-r6-pub-8-replay-{}", std::process::id()));
+fn replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after_expiry() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-replay-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let key = Ed25519SigningKey::generate()?;
@@ -3423,7 +3424,7 @@ fn r6_pub_8_replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after
     assert_eq!(
         send_list_req(&store, "nonce-corrupt-1"),
         503,
-        "R6-PUB-8/R7-PUB-4: corrupt replay-cache.json must fail closed with 503"
+        "corrupt replay-cache.json must fail closed with 503"
     );
 
     // 2. Malformed hex key in `replay-cache.json` -> must fail closed with 503.
@@ -3434,7 +3435,7 @@ fn r6_pub_8_replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after
     assert_eq!(
         send_list_req(&store, "nonce-badhex-2"),
         503,
-        "R6-PUB-8/R7-PUB-4: malformed hex entry in replay-cache.json must fail closed with 503"
+        "malformed hex entry in replay-cache.json must fail closed with 503"
     );
 
     // 3. Previously saturated cache with ONLY expired entries recovers cleanly after reload!
@@ -3451,7 +3452,7 @@ fn r6_pub_8_replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after
     assert_eq!(
         send_list_req(&reopened, "nonce-fresh-3"),
         200,
-        "R6-PUB-8: expired replay entries must be evicted cleanly on load"
+        "expired replay entries must be evicted cleanly on load"
     );
     // Exact replay of `nonce-fresh-3` is still rejected!
     assert_eq!(send_list_req(&reopened, "nonce-fresh-3"), 401);
@@ -3462,9 +3463,8 @@ fn r6_pub_8_replay_cache_fails_closed_on_corrupt_json_bad_hex_and_recovers_after
 
 /// Check legacy release selection against the recorded allowlist.
 #[test]
-fn r5_pub_4_deleting_legacy_v2_allowlist_on_v3_store_does_not_adopt_planted_v2_release()
--> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r5-pub-4-v2del-{}", std::process::id()));
+fn v3_store_requires_recorded_legacy_membership() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-v2del-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let key = Ed25519SigningKey::generate()?;
@@ -3498,7 +3498,7 @@ fn r5_pub_4_deleting_legacy_v2_allowlist_on_v3_store_does_not_adopt_planted_v2_r
     foreign_cfg.storage = foreign_storage.to_string_lossy().into_owned();
     foreign_cfg.site_id = None;
     let foreign_store = ReleaseStore::open_for_site(foreign_cfg, None)?;
-    let b_v2 = make_bundle("<h1>Planted V2</h1>", "planted", now_unix - 5);
+    let b_v2 = make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 5);
     let planted = foreign_store.publish(&SignedBundle::sign(b_v2, &key))?;
 
     let src = foreign_storage.join("releases").join(&planted.release_id);
@@ -3513,9 +3513,10 @@ fn r5_pub_4_deleting_legacy_v2_allowlist_on_v3_store_does_not_adopt_planted_v2_r
     assert!(
         matches!(
             restarted.rollback(Some(&planted.release_id)),
-            Err(PublishError::InvalidSignature(ref m)) if m.contains("legacy-v2 allowlist")
+            Err(PublishError::InvalidSignature(ref m))
+                if m.contains("requires an entry in the retained v2 release list.")
         ),
-        "R5-PUB-4: deleting legacy-v2-allowlist.json on a v3 store MUST NOT adopt planted v2 release"
+        "v3 store requires recorded legacy membership for v2 release"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -3525,9 +3526,8 @@ fn r5_pub_4_deleting_legacy_v2_allowlist_on_v3_store_does_not_adopt_planted_v2_r
 /// `allowed-subjects` supports `emailAddress`/`E`/`1.2.840.113549.1.9.1` and `#hex`
 /// case normalization while preserving strict full-DN ASN.1 RDN sequence comparison.
 #[test]
-fn r5_pub_2_mtls_allowed_subjects_supports_email_address_and_hex_case_normalization() -> TestResult
-{
-    let dir = std::env::temp_dir().join(format!("miraserve-r5-pub-2-dn-{}", std::process::id()));
+fn mtls_allowed_subjects_supports_email_address_and_hex_case_normalization() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-dn-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let key = Ed25519SigningKey::generate()?;
@@ -3580,7 +3580,7 @@ fn r5_pub_2_mtls_allowed_subjects_supports_email_address_and_hex_case_normalizat
         site_host: "mtls.example",
         is_https: true,
         verified_client_cert_dn: Some(
-            "O=Corp, CN=deploy-bot, emailAddress=attacker@corp.example, 1.2.3.4=#0C0474657374",
+            "O=Corp, CN=deploy-bot, emailAddress=other@corp.example, 1.2.3.4=#0C0474657374",
         ),
     };
     assert_eq!(
@@ -3600,7 +3600,7 @@ fn r5_pub_2_mtls_allowed_subjects_supports_email_address_and_hex_case_normalizat
 /// and `xml:base` with exact distinct violation reasons, while genuine scheme-less relative
 /// paths (including `./foo:bar.js`) pass.
 #[test]
-fn r7_scan_1_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
+fn preflight_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let cases: &[(&str, &str, &str)] = &[
         (
@@ -3672,11 +3672,11 @@ fn r7_scan_1_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
         assert!(
             v.iter()
                 .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains(exact_reason)),
-            "R7-SCAN-1 '{name}' must fail with '{exact_reason}', got: {v:?}"
+            "'{name}' must fail with '{exact_reason}', got: {v:?}"
         );
     }
 
-    // Legitimate scheme-less relative script/base URLs still pass cleanly.
+    // Scheme-less relative script/base URLs pass preflight.
     let ok = SiteBundle {
         files: BTreeMap::from([(
             "ok.html".to_owned(),
@@ -3697,7 +3697,7 @@ fn r7_scan_1_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
 /// `"/"` (not `"//"` or `"/\\"`), `"./"`, or `"../"` so `"https:evil.example/m.js"` and bare
 /// targets can never resolve cross-origin on HTTPS or HTTP pages.
 #[test]
-fn r7_scan_2_importmap_enforces_url_like_relative_specifier_rule() {
+fn preflight_importmap_enforces_url_like_relative_specifier_rule() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let bad_targets: &[(&str, &str)] = &[
         (
@@ -3743,7 +3743,7 @@ fn r7_scan_2_importmap_enforces_url_like_relative_specifier_rule() {
             v.iter().any(|x| {
                 x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains("URL-like relative specifier")
             }),
-            "R7-SCAN-2 '{name}' must fail with distinct URL-like relative specifier reason, got: {v:?}"
+            "'{name}' must fail with distinct URL-like relative specifier reason, got: {v:?}"
         );
     }
 
@@ -3763,7 +3763,7 @@ fn r7_scan_2_importmap_enforces_url_like_relative_specifier_rule() {
 /// `<svg><script><g a0 ...></script></svg>` with 250k attributes reject at the attribute cap
 /// within 250 ms.
 #[test]
-fn r7_scan_3_prescan_rcdata_rawtext_and_svg_script_cannot_be_desynchronized() {
+fn preflight_prescan_rcdata_rawtext_and_svg_script_match_parser() {
     use std::fmt::Write as _;
 
     let checks = vec![PreflightCheck::NoInlineScripts, PreflightCheck::CspValid];
@@ -3802,11 +3802,11 @@ fn r7_scan_3_prescan_rcdata_rawtext_and_svg_script_cannot_be_desynchronized() {
         assert!(
             v.iter()
                 .any(|x| x.detail.contains("maximum attribute count")),
-            "R7-SCAN-3 '{name}' must fail on maximum attribute count, got: {v:?}"
+            "'{name}' must fail on maximum attribute count, got: {v:?}"
         );
         assert!(
             elapsed < std::time::Duration::from_millis(250),
-            "R7-SCAN-3 '{name}' took {elapsed:?} (expected < 250ms)"
+            "'{name}' took {elapsed:?} (expected < 250ms)"
         );
     }
 
@@ -3833,7 +3833,7 @@ fn r7_scan_3_prescan_rcdata_rawtext_and_svg_script_cannot_be_desynchronized() {
 /// directives (`*.com`, `*.example`, `https://*.com`, `https://*.example.com`, `*:*`,
 /// `https://cdn.example.com:*`) while permitting exact pinned hosts and hashes.
 #[test]
-fn r7_scan_5_csp_meta_rejects_all_wildcard_host_and_port_sources() {
+fn preflight_csp_meta_rejects_all_wildcard_host_and_port_sources() {
     let checks = vec![PreflightCheck::CspValid];
     for policy in [
         "script-src *.com",
@@ -3860,7 +3860,7 @@ fn r7_scan_5_csp_meta_rejects_all_wildcard_host_and_port_sources() {
         assert!(
             v.iter()
                 .any(|x| x.rule == "CSP_VALID" && x.detail.contains("unsafe source")),
-            "R7-SCAN-5 policy '{policy}' must fail CSP_VALID with unsafe source, got: {v:?}"
+            "policy '{policy}' must fail CSP_VALID with unsafe source, got: {v:?}"
         );
     }
 
@@ -3880,7 +3880,7 @@ fn r7_scan_5_csp_meta_rejects_all_wildcard_host_and_port_sources() {
 /// while `<img src=a.png / onerror=alert(1)>` and `<img src=a.png /onerror=alert(1)>` remain
 /// strictly rejected.
 #[test]
-fn r7_scan_6_self_closing_whitespace_allowed_while_trailing_event_handler_rejected() {
+fn preflight_self_closing_whitespace_allowed_while_trailing_event_handler_rejected() {
     let checks = vec![PreflightCheck::NoInlineScripts, PreflightCheck::CspValid];
 
     let benign = SiteBundle {
@@ -3895,7 +3895,7 @@ fn r7_scan_6_self_closing_whitespace_allowed_while_trailing_event_handler_reject
     let v_ok = miraserve_publish::run_preflight_checks(&benign, &checks);
     assert!(
         v_ok.is_empty(),
-        "R7-SCAN-6 benign '<img src=a.png / >' must pass, got: {v_ok:?}"
+        "benign '<img src=a.png / >' must pass, got: {v_ok:?}"
     );
 
     let evil_space = SiteBundle {
@@ -3912,7 +3912,7 @@ fn r7_scan_6_self_closing_whitespace_allowed_while_trailing_event_handler_reject
         v_evil_space
             .iter()
             .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains("inline event handler")),
-        "R7-SCAN-6 '<img src=a.png / onerror=alert(1)>' must fail as inline event handler, got: {v_evil_space:?}"
+        "'<img src=a.png / onerror=alert(1)>' must fail as inline event handler, got: {v_evil_space:?}"
     );
 
     let evil_nospace = SiteBundle {
@@ -3927,7 +3927,7 @@ fn r7_scan_6_self_closing_whitespace_allowed_while_trailing_event_handler_reject
     let v_evil_nospace = miraserve_publish::run_preflight_checks(&evil_nospace, &checks);
     assert!(
         v_evil_nospace.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"),
-        "R7-SCAN-6 '<img src=a.png /onerror=alert(1)>' must fail, got: {v_evil_nospace:?}"
+        "'<img src=a.png /onerror=alert(1)>' must fail, got: {v_evil_nospace:?}"
     );
 }
 
@@ -3937,8 +3937,11 @@ fn r7_scan_6_self_closing_whitespace_allowed_while_trailing_event_handler_reject
 /// previous compliant release rather than serving inline script.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r7-pub-1-{}", std::process::id()));
+fn reload_and_restart_apply_preflight() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "miraserve-pub-reload-restart-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -4004,7 +4007,7 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
 
     // Rewrite active.json so active_release_id points at evil_rel (preserving history with good_rel).
-    let tampered_active = serde_json::json!({
+    let modified_active = serde_json::json!({
         "active_release_id": evil_rel.release_id,
         "history": [good_rel.release_id, evil_rel.release_id],
         "max_created_at_unix": now_unix - 5,
@@ -4017,7 +4020,7 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
     });
     fs::write(
         storage.join("active.json"),
-        serde_json::to_vec_pretty(&tampered_active)?,
+        serde_json::to_vec_pretty(&modified_active)?,
     )?;
 
     // 1. Live reload (`open_for_site_reload`) MUST refuse evil_rel and fall back to good_rel!
@@ -4026,7 +4029,7 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
     assert_eq!(
         reloaded.active_release().map(|r| r.release_id),
         Some(good_rel.release_id.clone()),
-        "R7-PUB-1: SIGHUP reload must never serve planted preflight-rejected release"
+        "reload must apply preflight and retain the previous compliant release"
     );
 
     // 2. Cold restart (`open_for_site`) MUST ALSO refuse evil_rel and fall back to good_rel!
@@ -4035,7 +4038,7 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
     assert_eq!(
         restarted.active_release().map(|r| r.release_id),
         Some(good_rel.release_id.clone()),
-        "R7-PUB-1: cold restart must refuse planted release whose verified_active does not match"
+        "cold restart must apply preflight when verified_active does not match"
     );
 
     // 3. Even when `verified_active` is stripped from active.json, both reload and
@@ -4054,7 +4057,7 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
     assert_eq!(
         restarted_stripped.active_release().map(|r| r.release_id),
         Some(good_rel.release_id),
-        "R7-PUB-1: stripped active.json without verified_active must not trigger lenient fallback"
+        "stripped active.json without verified_active must not trigger lenient fallback"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -4063,8 +4066,8 @@ fn r7_pub_1_rejects_planted_preflight_violation_on_reload_and_cold_restart() -> 
 
 /// Check legacy release selection against the recorded allowlist.
 #[test]
-fn r7_pub_2_resign_refuses_planted_unbound_v2_release_not_in_allowlist() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r7-pub-2-{}", std::process::id()));
+fn resign_requires_legacy_membership() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-unbound-v2-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -4100,7 +4103,7 @@ fn r7_pub_2_resign_refuses_planted_unbound_v2_release_not_in_allowlist() -> Test
     foreign_cfg.site_id = None;
     let foreign_store = ReleaseStore::open(foreign_cfg)?;
     let planted_v2 = foreign_store.publish(&SignedBundle::sign(
-        make_bundle("<h1>Planted Foreign V2</h1>", "planted", now_unix - 10),
+        make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 10),
         &shared_key,
     ))?;
 
@@ -4127,8 +4130,8 @@ fn r7_pub_2_resign_refuses_planted_unbound_v2_release_not_in_allowlist() -> Test
         },
     );
     assert!(
-        matches!(resign_one, Err(PublishError::InvalidSignature(ref m)) if m.contains("legacy-v2 allowlist")),
-        "R7-PUB-2: resign_release must refuse planted unbound v2 release, got: {resign_one:?}"
+        matches!(resign_one, Err(PublishError::InvalidSignature(ref m)) if m.contains("requires an entry in the retained v2 release list.")),
+        "resign_release requires recorded legacy membership, got: {resign_one:?}"
     );
     let resign_all = store_a.resign_all_with_options(
         &shared_key,
@@ -4139,8 +4142,8 @@ fn r7_pub_2_resign_refuses_planted_unbound_v2_release_not_in_allowlist() -> Test
         },
     );
     assert!(
-        matches!(resign_all, Err(PublishError::InvalidSignature(ref m)) if m.contains("legacy-v2 allowlist")),
-        "R7-PUB-2: resign_all must refuse planted unbound v2 release, got: {resign_all:?}"
+        matches!(resign_all, Err(PublishError::InvalidSignature(ref m)) if m.contains("requires an entry in the retained v2 release list.")),
+        "resign_all requires recorded legacy membership, got: {resign_all:?}"
     );
     // Rollback remains strictly refused!
     assert!(store_a.rollback(Some(&planted_v2.release_id)).is_err());
@@ -4152,9 +4155,8 @@ fn r7_pub_2_resign_refuses_planted_unbound_v2_release_not_in_allowlist() -> Test
 /// A missing persisted signature requires explicit single-release adoption. Bulk re-sign rejects
 /// `include_unsigned`.
 #[test]
-fn r8_pub_1_resign_never_adopts_planted_unsigned_release_via_flag_or_bulk_include_unsigned()
--> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r8-pub-1-{}", std::process::id()));
+fn unsigned_resign_requires_explicit_selection() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-unsigned-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -4199,31 +4201,37 @@ fn r8_pub_1_resign_never_adopts_planted_unsigned_release_via_flag_or_bulk_includ
     let dst = storage_a.join("releases").join(&planted.release_id);
     fs::create_dir_all(dst.join("public"))?;
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
-    let forged = fs::read_to_string(src.join("release.json"))?.replace(
+    let modified_meta = fs::read_to_string(src.join("release.json"))?.replace(
         "\"signature_verified\": false",
         "\"signature_verified\": true",
     );
     assert!(
-        forged.contains("\"signature_verified\": true"),
-        "test setup: flag must be forged"
+        modified_meta.contains("\"signature_verified\": true"),
+        "test setup: signature_verified flag must be set to true"
     );
-    fs::write(dst.join("release.json"), forged)?;
+    fs::write(dst.join("release.json"), modified_meta)?;
 
     let rotate = miraserve_publish::ResignOptions {
         include_unsigned: false,
         old_verifying_key: Some(&vk),
         rebind_from_site_id: None,
     };
+    let expected_unsigned_err = format!(
+        "refusing to re-sign release '{}': it has no persisted Ed25519 signature to verify; \
+         inspect its content, then name it explicitly with `--release-id {} --include-unsigned`, \
+         or re-publish the site from source",
+        planted.release_id, planted.release_id
+    );
     // Bulk re-sign returns an error when an unsigned release is present.
     let bulk = store_a.resign_all_with_options(&key, rotate);
     assert!(
-        matches!(bulk, Err(PublishError::InvalidSignature(ref m)) if m.contains("R8-PUB-1")),
-        "R8-PUB-1: bulk resign must refuse a planted unsigned release whose flag is forged, got: {bulk:?}"
+        matches!(bulk, Err(PublishError::InvalidSignature(ref m)) if *m == expected_unsigned_err),
+        "bulk resign must require explicit selection for an unsigned release, got: {bulk:?}"
     );
     let single = store_a.resign_release_with_options(&planted.release_id, &key, rotate);
     assert!(
-        matches!(single, Err(PublishError::InvalidSignature(ref m)) if m.contains("R8-PUB-1")),
-        "R8-PUB-1: single resign without --include-unsigned must refuse, got: {single:?}"
+        matches!(single, Err(PublishError::InvalidSignature(ref m)) if *m == expected_unsigned_err),
+        "single resign without --include-unsigned must require explicit selection, got: {single:?}"
     );
     // Bulk + include_unsigned is never allowed.
     let bulk_unsigned = store_a.resign_all_with_options(
@@ -4235,18 +4243,22 @@ fn r8_pub_1_resign_never_adopts_planted_unsigned_release_via_flag_or_bulk_includ
         },
     );
     assert!(
-        matches!(bulk_unsigned, Err(PublishError::InvalidSignature(ref m)) if m.contains("--release-id")),
-        "R8-PUB-1: bulk resign with include_unsigned must demand an explicit release id, got: {bulk_unsigned:?}"
+        matches!(
+            bulk_unsigned,
+            Err(PublishError::InvalidSignature(ref m))
+                if m == "--include-unsigned requires an explicit --release-id <ID>."
+        ),
+        "bulk resign with include_unsigned must require an explicit release id, got: {bulk_unsigned:?}"
     );
     // The unsigned release remains unsigned on disk and rollback rejects it.
     let on_disk = fs::read_to_string(dst.join("release.json"))?;
     assert!(
         !on_disk.contains("signature_b64"),
-        "R8-PUB-1: planted release must not have gained a signature: {on_disk}"
+        "unsigned release must not have gained a signature: {on_disk}"
     );
     assert!(store_a.rollback(Some(&planted.release_id)).is_err());
 
-    // The legitimate release is still re-signable on its own.
+    // The signed release is still re-signable on its own.
     store_a.resign_release_with_options(&good_rel.release_id, &key, rotate)?;
 
     let _ = fs::remove_dir_all(&dir);
@@ -4256,8 +4268,8 @@ fn r8_pub_1_resign_never_adopts_planted_unsigned_release_via_flag_or_bulk_includ
 /// Neither activation/rollback errors nor resign errors echo the foreign `site_id` or a
 /// copy-paste `--rebind-site-id --from-site-id <foreign>` command.
 #[test]
-fn r7_pub_3_errors_do_not_echo_foreign_site_id_or_rebind_command() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r7-pub-3-{}", std::process::id()));
+fn publish_errors_do_not_echo_foreign_site_id_or_rebind_command() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-pub-no-echo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -4306,7 +4318,7 @@ fn r7_pub_3_errors_do_not_echo_foreign_site_id_or_rebind_command() -> TestResult
             && !rollback_msg.contains("secret-b.local")
             && !rollback_msg.contains("--rebind-site-id")
             && rollback_msg.contains("docs/DEPLOYMENT.md"),
-        "R7-PUB-3: rollback error must not echo foreign site_id or copy-paste command: {rollback_msg}"
+        "rollback error must not echo foreign site_id or copy-paste command: {rollback_msg}"
     );
 
     let vk = key.verifying_key();
@@ -4325,7 +4337,7 @@ fn r7_pub_3_errors_do_not_echo_foreign_site_id_or_rebind_command() -> TestResult
             && !resign_msg.contains("secret-b.local")
             && !resign_msg.contains("--rebind-site-id")
             && resign_msg.contains("docs/DEPLOYMENT.md"),
-        "R7-PUB-3: resign error must not echo foreign site_id or copy-paste command: {resign_msg}"
+        "resign error must not echo foreign site_id or copy-paste command: {resign_msg}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -4337,8 +4349,11 @@ fn r7_pub_3_errors_do_not_echo_foreign_site_id_or_rebind_command() -> TestResult
 /// HTTP 503, and returns HTTP 503 (distinct from 401 replay) when saturated.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faults() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r7-pub-4-{}", std::process::id()));
+fn replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faults() -> TestResult {
+    let dir = std::env::temp_dir().join(format!(
+        "miraserve-pub-replay-bounds-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -4348,7 +4363,7 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
     let storage = dir.join("store");
     let cfg = AiPublishConfig {
         storage: storage.to_string_lossy().into_owned(),
-        site_id: Some("replay7.example".to_owned()),
+        site_id: Some("replay.example".to_owned()),
         keep_versions: 3,
         require_signature: Some(SignatureRequirement {
             algorithm: SignatureAlgorithm::Ed25519,
@@ -4369,7 +4384,7 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
         let ts = now_unix.to_string();
         let sig_b64 = key.sign_mcp_request(
-            "replay7.example",
+            "replay.example",
             "/_miraserve/publish",
             now_unix,
             Some(nonce),
@@ -4387,7 +4402,7 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
         }
         let ctx = McpPublishAuthContext {
             endpoint_path: "/_miraserve/publish",
-            site_host: "replay7.example",
+            site_host: "replay.example",
             is_https: true,
             verified_client_cert_dn: None,
         };
@@ -4408,8 +4423,8 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
         storage.join("replay-cache.json"),
         serde_json::to_vec(&planted_cache)?,
     )?;
-    let store = ReleaseStore::open_for_site(cfg.clone(), Some("replay7.example".to_owned()))?;
-    assert_eq!(send_req(&store, "r7-pub-4-fresh-1"), 200);
+    let store = ReleaseStore::open_for_site(cfg.clone(), Some("replay.example".to_owned()))?;
+    assert_eq!(send_req(&store, "replay-bounds-fresh-1"), 200);
     // Verify persisted file now holds the clamped timestamp (never u64::MAX!)
     let persisted_raw = fs::read_to_string(storage.join("replay-cache.json"))?;
     let persisted_val: serde_json::Value = serde_json::from_str(&persisted_raw)?;
@@ -4420,10 +4435,10 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
         .ok_or("expected entry in persisted replay-cache.json")?;
     assert!(
         clamped_exp <= now_unix.saturating_add(730),
-        "R7-PUB-4: u64::MAX expiry must be clamped to <= now + 720s, got {clamped_exp} (now={now_unix})"
+        "u64::MAX expiry must be clamped to <= now + 720s, got {clamped_exp} (now={now_unix})"
     );
     // Exact replay of the recorded signature returns 401 (distinct from 503 cache fault).
-    assert_eq!(send_req(&store, "r7-pub-4-fresh-1"), 401);
+    assert_eq!(send_req(&store, "replay-bounds-fresh-1"), 401);
 
     // 2. Saturated cache (8,192 unexpired entries) returns 503 Service Unavailable (NOT 401)!
     let mut full_entries = serde_json::Map::with_capacity(8_192);
@@ -4435,21 +4450,21 @@ fn r7_pub_4_replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faul
         serde_json::to_vec(&serde_json::json!({ "entries": full_entries }))?,
     )?;
     let saturated_store =
-        ReleaseStore::open_for_site(cfg.clone(), Some("replay7.example".to_owned()))?;
+        ReleaseStore::open_for_site(cfg.clone(), Some("replay.example".to_owned()))?;
     assert_eq!(
-        send_req(&saturated_store, "r7-pub-4-saturated"),
+        send_req(&saturated_store, "replay-bounds-saturated"),
         503,
-        "R7-PUB-4: saturated replay cache must return 503 (distinct from 401 replay)"
+        "saturated replay cache must return 503 (distinct from 401 replay)"
     );
 
     // 3. Oversized (> 2 MiB) replay-cache.json is rejected without unbounded read -> 503!
     let huge = vec![b' '; 2 * 1024 * 1024 + 64];
     fs::write(storage.join("replay-cache.json"), &huge)?;
-    let huge_store = ReleaseStore::open_for_site(cfg, Some("replay7.example".to_owned()))?;
+    let huge_store = ReleaseStore::open_for_site(cfg, Some("replay.example".to_owned()))?;
     assert_eq!(
-        send_req(&huge_store, "r7-pub-4-oversized"),
+        send_req(&huge_store, "replay-bounds-oversized"),
         503,
-        "R7-PUB-4: oversized >2 MiB replay-cache.json must fail closed with 503"
+        "oversized >2 MiB replay-cache.json must fail closed with 503"
     );
 
     let _ = fs::remove_dir_all(&dir);

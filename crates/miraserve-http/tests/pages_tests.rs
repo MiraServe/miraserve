@@ -57,7 +57,7 @@ fn snapshot_all_12_error_pages_and_welcome_match_design_previews() -> TestResult
         let live_html = render_error_html_deterministic(status, &opts);
 
         // Runtime HTML must carry the exact same markup, using RFC 3986 same-document reload `href=""`
-        // for empty action hrefs per design/README.md.
+        // for empty action hrefs.
         assert!(live_html.contains("<meta name=\"robots\" content=\"noindex\">"));
         assert!(live_html.contains("<style nonce=\"PREVIEW\">"));
         assert!(live_html.contains("Served by MiraServe"));
@@ -210,7 +210,7 @@ fn content_negotiation_honors_accept_qvalues_and_precedence() {
 }
 
 #[test]
-fn escaping_defeats_xss_json_breakout_markdown_injection_and_unsafe_login_url() -> TestResult {
+fn error_pages_escape_values_and_select_login_links() -> TestResult {
     let hostile = DeterministicRenderOptions {
         path: "/x\"><script>alert(1)</script>\r\n[click](https://evil.test)`code`",
         host: "evil\"><img src=x onerror=alert(1)>'&host",
@@ -268,7 +268,7 @@ fn escaping_defeats_xss_json_breakout_markdown_injection_and_unsafe_login_url() 
             .is_some_and(|s| !s.contains("<code>") && !s.contains("</code>"))
     );
 
-    // 4. Markdown escaping neutralizes link injection, raw HTML, and newline prompt injection
+    // 4. Markdown escaping escapes link delimiters, raw HTML, and line breaks.
     let md_404 = render_error_markdown(StatusCode::NOT_FOUND, &hostile);
     assert!(!md_404.contains("<script>"));
     assert!(!md_404.contains("[click](https://evil.test)"));
@@ -306,7 +306,7 @@ fn escaping_defeats_xss_json_breakout_markdown_injection_and_unsafe_login_url() 
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn built_in_responses_set_strict_headers_unique_nonces_retry_after_and_zero_leaks()
+async fn built_in_responses_set_strict_headers_unique_nonces_retry_after_and_clean_bodies()
 -> TestResult {
     // Check uniqueness of CSP nonces and Crockford Base32 ULID request IDs
     let mut nonces = HashSet::new();
@@ -442,7 +442,7 @@ async fn built_in_responses_set_strict_headers_unique_nonces_retry_after_and_zer
     assert!(body_429.contains(":root{--retry:17s}"));
     assert!(body_429.contains("You can try again in 17 seconds"));
     assert!(body_429.contains(&req_id));
-    // Zero leakage of version, OS, paths, or upstream internals.
+    // Checks the listed error-page body exclusions.
     for forbidden in [
         "0.1.0",
         "alpha",
@@ -454,7 +454,7 @@ async fn built_in_responses_set_strict_headers_unique_nonces_retry_after_and_zer
     ] {
         assert!(
             !body_429.to_ascii_lowercase().contains(forbidden),
-            "error page leaked forbidden string '{forbidden}'"
+            "error page contained disallowed string '{forbidden}'"
         );
     }
 

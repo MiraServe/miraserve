@@ -81,7 +81,7 @@ class Miraserve < Formula
 
       A unique per-host self-signed localhost starter certificate was generated at:
         #{etc}/miraserve/certs/starter.crt (and starter.key, mode 0600)
-      Replace with ACME or production certificates before exposing MiraServe publicly.
+      Replace with ACME or production certificates before public deployment.
 
       Validate your configuration and on-disk files before starting or reloading:
         miraserve check --fs --strict #{etc}/miraserve/miraserve.kdl

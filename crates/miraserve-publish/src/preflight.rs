@@ -1,8 +1,9 @@
 //! Pre-flight checks executed before atomic site bundle activation (Threat Model T6).
 //!
-//! Guards self-updating AI websites against secret leaks (including non-UTF-8 and UTF-16
-//! encodings), inline XSS across HTML/SVG/XHTML/XML, weakened CSP meta tags,
-//! pre-compressed sibling files, restricted cross-platform paths, and storage quota overuse.
+//! Validates bundle paths (path confinement, pre-compressed sibling files, cross-platform
+//! path restrictions, case-folding and file/directory collisions) and runs the site's
+//! configured preflight checks (secret scanning, inline-script checks, CSP validation,
+//! and bundle size/file quotas).
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -30,7 +31,7 @@ const MAX_DOM_DEPTH: u16 = 512;
 /// Maximum attributes accepted on a single HTML or XML element.
 const MAX_ATTRS_PER_ELEMENT: usize = 1_024;
 /// Maximum total attribute bytes stored across an entire parsed DOM arena,
-/// preventing HTML5 adoption-agency formatting-element cloning from amplifying memory.
+/// capping total attribute bytes across parsed elements in HTML5 adoption-agency formatting.
 const MAX_TOTAL_ATTR_BYTES: usize = 4 * 1024 * 1024;
 /// Per-file active markup size cap (2 MiB) to bound parser memory/CPU.
 const MAX_MARKUP_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -91,7 +92,7 @@ pub struct PreflightViolation {
     pub detail: String,
 }
 
-/// Runs mandatory path safety validation plus every configured [`PreflightCheck`] on `bundle`.
+/// Validates bundle paths and runs each configured [`PreflightCheck`] on `bundle`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn run_preflight_checks(
@@ -1497,13 +1498,8 @@ fn is_html_rawtext_or_rcdata_tag(tag_name: &str) -> bool {
         || tag_name.eq_ignore_ascii_case("noframes")
 }
 
-/// Zero-allocation O(N) pre-scanner run before `html5ever`/`roxmltree`
-/// to reject:
-/// - Any single start tag carrying more than [`MAX_ATTRS_PER_ELEMENT`] attributes (defeating
-///   quadratic duplicate-attribute checks in `html5ever::tokenizer` / `roxmltree`), while tracking
-///   HTML5 RCDATA/RAWTEXT elements and `<svg>`/`<math>` foreign-content depth so `<title><!--`,
-///   `<textarea><!--`, and `<svg><script><g ...>` cannot desynchronize the prescanner.
-/// - XML/SVG element nesting deeper than [`MAX_DOM_DEPTH`] (before `roxmltree` parses).
+/// Pre-scans HTML/XML markup before parsing to reject start tags with more than
+/// [`MAX_ATTRS_PER_ELEMENT`] attributes and XML/SVG nesting deeper than [`MAX_DOM_DEPTH`].
 #[allow(clippy::too_many_lines)]
 fn prescan_markup_tag_bounds(markup: &str, is_xml: bool) -> Result<(), (usize, &'static str)> {
     let bytes = markup.as_bytes();
@@ -2118,7 +2114,7 @@ fn strip_safe_subsetless_xml_doctype(markup: &str) -> Result<Cow<'_, str>, Strin
             }
             let doctype_end = p + 1;
             // Replace the verified subset-less DOCTYPE with equal newlines so roxmltree line
-            // numbers remain 100% accurate!
+            // line numbers remain aligned.
             let mut stripped = String::with_capacity(markup.len());
             stripped.push_str(markup.get(..doctype_start).unwrap_or(""));
             let newlines = markup
@@ -3034,7 +3030,7 @@ fn check_element_security(
     None
 }
 
-/// Returns `true` if `low` (lowercased CSP source token) dangerously widens an active
+/// Returns `true` if `low` (lowercased CSP source token) broadens an active
 /// script/object/frame/base directive, catching
 /// `'unsafe-inline'`, `'unsafe-eval'`, `'unsafe-hashes'`, `*`, wildcard hosts/ports (`https://*`,
 /// `http://*:80`, `*.com`, `*.example`, `https://*.com`, `https://*.example.com`, `*:*`), and
@@ -3130,13 +3126,13 @@ mod scan_clock_tests {
     /// The scan budget measures the scanner's own CPU work so time spent descheduled
     /// (simulated here with sleep) does not count toward the budget.
     #[test]
-    fn r8_scan_1_scan_clock_counts_cpu_time_not_waiting_time() {
+    fn scan_clock_counts_cpu_time_not_waiting_time() {
         let before_sleep = scan_clock_now();
         std::thread::sleep(Duration::from_millis(400));
         let slept = scan_clock_now().saturating_sub(before_sleep);
         assert!(
             slept < Duration::from_millis(100),
-            "R8-SCAN-1: 400 ms of waiting advanced the scan clock by {slept:?}; it must track CPU time"
+            "400 ms of waiting advanced the scan clock by {slept:?}; it must track CPU time"
         );
 
         // Real work does advance it.
@@ -3150,7 +3146,7 @@ mod scan_clock_tests {
             spins = spins.saturating_add(1);
             assert!(
                 spins < 5_000_000_000,
-                "scan clock never advanced under CPU work"
+                "scan clock did not advance under CPU work"
             );
         }
         std::hint::black_box(acc);
@@ -3158,7 +3154,7 @@ mod scan_clock_tests {
 
     /// The whole-bundle budget scales with the amount of active markup.
     #[test]
-    fn r8_scan_1_bundle_budget_scales_with_markup_size() {
+    fn bundle_budget_scales_with_markup_size() {
         // Exercises the production function, so restoring a fixed budget fails here.
         const MIB: u64 = 1024 * 1024;
         assert_eq!(

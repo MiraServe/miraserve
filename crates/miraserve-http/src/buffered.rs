@@ -1,10 +1,7 @@
 //! A budget for bodies held whole in memory.
 //!
-//! FastCGI and WASM routes buffer the request before the backend sees it and the answer before
-//! the client does. Each is capped on its own (`max-body-bytes`, the FastCGI answer limit), but
-//! nothing bounded all of them together: many uploads at once, or answers slow clients have not
-//! taken yet, could use up the memory of the worker every site shares. Every such byte is
-//! counted here, per visitor address and in total; a request that does not fit gets 503.
+//! Buffered FastCGI and WASM bodies draw on per-address and process-wide budgets. An unsuccessful
+//! reservation returns 503.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

@@ -2,5 +2,5 @@
 .github
 target
 fuzz
-docs/CLAUDE_AUDIT.md
+docs/*_AUDIT.md
 *.DS_Store

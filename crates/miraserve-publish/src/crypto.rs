@@ -288,8 +288,7 @@ pub struct SiteBundle {
     /// Unix epoch creation timestamp in seconds.
     pub created_at_unix: u64,
     /// Optional canonical target site identifier (e.g. `"blog.example.com"`, lowercased)
-    /// cryptographically bound into `miraserve-bundle-v3` manifests so a bundle signed for one
-    /// site cannot be replayed onto another site sharing the same key.
+    /// included in signed `miraserve-bundle-v3` manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
 }

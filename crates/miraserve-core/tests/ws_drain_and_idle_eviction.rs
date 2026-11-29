@@ -42,7 +42,7 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let path =
-            std::env::temp_dir().join(format!("miraserve-w4-{tag}-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("miraserve-ws-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }

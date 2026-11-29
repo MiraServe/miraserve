@@ -819,8 +819,8 @@ fn flag_off_bef6865_parity() -> TestResult {
 
 #[cfg(not(target_os = "linux"))]
 fn assert_non_linux_exact_literals(raw: &CaseFixture, cfg_s: &str) -> TestResult {
-    const NOTE_TEXT: &str = "--trusted-paths is Linux-only; no paths were verified";
-    const NOTE_LINE: &str = "note: --trusted-paths is Linux-only; no paths were verified\n";
+    const NOTE_TEXT: &str = "Run `--fs --trusted-paths` on Linux.";
+    const NOTE_LINE: &str = "note: Run `--fs --trusted-paths` on Linux.\n";
 
     let expected_keys = [
         "check_fs_strict_tp",
@@ -886,9 +886,9 @@ fn assert_non_linux_exact_literals(raw: &CaseFixture, cfg_s: &str) -> TestResult
 #[test]
 #[allow(clippy::too_many_lines)]
 fn non_linux_trusted_paths_with_storage_unchanged() -> TestResult {
-    const NOTE_LINE: &str = "note: --trusted-paths is Linux-only; no paths were verified\n";
+    const NOTE_LINE: &str = "note: Run `--fs --trusted-paths` on Linux.\n";
     const NOTE_JSON_BLOCK: &str =
-        ",\n  \"notes\": [\n    \"--trusted-paths is Linux-only; no paths were verified\"\n  ]";
+        ",\n  \"notes\": [\n    \"Run `--fs --trusted-paths` on Linux.\"\n  ]";
 
     let bin = miraserve_bin();
     let tmp = TempDir::new_fixed('n')?;
@@ -1047,19 +1047,13 @@ mod linux_storage_oracles {
 
     use super::*;
 
-    const OLD_NARROWED: &str = "trusted-paths (narrowed): does not yet inspect config file, \
-        read-tree, site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, \
-        acme-webroot, basic-auth, bot-auth, ai-publish storage and keys, error-pages, \
-        upstream-tls, mcp-gateway, wasm-plugin, or non-rotating log paths";
-    const NEW_NARROWED: &str = "trusted-paths (narrowed): does not yet inspect config file, \
-        read-tree, site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, \
-        acme-webroot, basic-auth, bot-auth, ai-publish keys, error-pages, \
-        upstream-tls, mcp-gateway, wasm-plugin, or non-rotating log paths";
+    const OLD_NARROWED: &str = "trusted-paths: selected socket, ACME and rotating-log paths";
+    const NEW_NARROWED: &str =
+        "trusted-paths: selected socket, ACME, rotating-log and publish-store paths";
     const HELP_GEN: &str = "keep every ancestor (and exclusive state directory) owned by root or \
         the service account, not group/other-writable, on an ordinary local POSIX filesystem; \
         use absolute paths";
-    const MISS_REASON: &str =
-        "not found; if it is created later the permissions it would inherit are not verified";
+    const MISS_REASON: &str = "not found; check the owner and mode after creation";
 
     fn fs_magic_of(path: &str) -> Result<u32, std::io::Error> {
         let fd = rustix::fs::openat(
@@ -1230,7 +1224,7 @@ mod linux_storage_oracles {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_storage_padded_and_stdin_rejections_never_reach_w034() -> TestResult {
+    fn linux_storage_padded_and_stdin_rejections_stop_before_w034() -> TestResult {
         let bin = miraserve_bin();
         let tmp = TempDir::new_fixed('r')?;
         let base = &tmp.path;
@@ -1303,9 +1297,7 @@ mod linux_storage_oracles {
             );
             assert_eq!(
                 notes_of(&p_val),
-                vec![
-                    "trusted-paths: configuration could not be loaded or is invalid; no paths were verified"
-                ]
+                vec!["Correct the configuration and rerun `--fs --trusted-paths`."]
             );
         }
 
@@ -1349,9 +1341,7 @@ mod linux_storage_oracles {
         );
         assert_eq!(
             notes_of(&st_val),
-            vec![
-                "trusted-paths: configuration could not be loaded or is invalid; no paths were verified"
-            ]
+            vec!["Correct the configuration and rerun `--fs --trusted-paths`."]
         );
         Ok(())
     }
@@ -2174,9 +2164,8 @@ mod linux_storage_oracles {
                 kdl_escape_path(&sticky_miss_leaf),
                 format!(
                     "site 'clean.example' ai-publish storage '{}': first untrusted component '{}' \
-                     (uid {euid}, mode 1777): missing component 'absent_store' under a parent where \
-                     another account could create it, and if it is created later the permissions \
-                     it would inherit are not verified",
+                     (uid {euid}, mode 1777): missing component 'absent_store' under a writable \
+                     parent, and check the owner and mode after creation",
                     sticky_miss_leaf.display(),
                     sticky_anc.display(),
                 ),
@@ -2186,9 +2175,8 @@ mod linux_storage_oracles {
                 kdl_escape_path(&sticky_miss_mid),
                 format!(
                     "site 'clean.example' ai-publish storage '{}': first untrusted component '{}' \
-                     (uid {euid}, mode 1777): missing component 'absent_mid' under a parent where \
-                     another account could create it, and if it is created later the permissions \
-                     it would inherit are not verified",
+                     (uid {euid}, mode 1777): missing component 'absent_mid' under a writable \
+                     parent, and check the owner and mode after creation",
                     sticky_miss_mid.display(),
                     sticky_anc.display(),
                 ),
@@ -2230,8 +2218,7 @@ mod linux_storage_oracles {
                 "windows_drive_spelling",
                 "C:/publish/store".to_owned(),
                 "site 'clean.example' ai-publish storage 'C:/publish/store': first untrusted \
-                 component 'C:/publish/store' (uid unknown, mode unknown): not verified: relative \
-                 path depends on the working directory of the server"
+                 component 'C:/publish/store' (uid unknown, mode unknown): use an absolute path"
                     .to_owned(),
             ),
         ];
@@ -2316,7 +2303,7 @@ mod linux_storage_oracles {
         assert_eq!(
             dc,
             Some(1),
-            "R5-PUB-5 must reject literal duplicate storage: {d_val}"
+            "must reject literal duplicate storage: {d_val}"
         );
         assert_eq!(
             d_val
@@ -2624,7 +2611,7 @@ mod linux_storage_oracles {
 
     #[test]
     #[ignore = "requires overlayfs (0x794c7630) at /; run with --ignored in an overlayfs container"]
-    fn linux_storage_overlayfs_root_reported_not_verified() -> TestResult {
+    fn linux_storage_overlayfs_root_reports_w034() -> TestResult {
         let magic = fs_magic_of("/")?;
         assert_eq!(
             magic, 0x794C_7630,
@@ -2677,7 +2664,8 @@ mod linux_storage_oracles {
             "site[0].ai-publish.storage",
             &format!(
                 "site 'ovl.example' ai-publish storage '{}': first untrusted component '/' \
-                 (uid 0, mode 0755): could not be verified on this filesystem (filesystem 0x794c7630)",
+                 (uid 0, mode 0755): inspect ownership and mode on the service filesystem \
+                 (filesystem 0x794c7630)",
                 store.display(),
             ),
             HELP_GEN,
@@ -2692,7 +2680,7 @@ mod linux_storage_oracles {
 
     #[test]
     #[ignore = "requires non-root (euid != 0) and an accepted local POSIX filesystem at / and /tmp; run with --ignored as uid 1000 in a tmpfs chroot or on a local-fs host"]
-    fn linux_storage_nonroot_observer_mismatch_adds_not_verified_w034() -> TestResult {
+    fn linux_storage_nonroot_observer_mismatch_reports_w034() -> TestResult {
         let euid = rustix::process::geteuid().as_raw();
         assert_ne!(
             euid, 0,
@@ -2764,7 +2752,7 @@ mod linux_storage_oracles {
             ws.get(1).copied().ok_or("missing mismatch W034")?,
             "site[0].ai-publish.storage",
             &format!(
-                "site 'mis.example' ai-publish storage '{}': not verified: checked as uid {euid} \
+                "site 'mis.example' ai-publish storage '{}': checked as uid {euid} \
                  but the configured service account is uid {other_uid}",
                 store.display(),
             ),

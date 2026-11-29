@@ -1,7 +1,7 @@
 //! MCP Security Gateway (`miraserve-ai`):
 //! - OAuth 2.1 Protected Resource Metadata (`RFC 9728`: `/.well-known/oauth-protected-resource`)
 //!   plus fail-closed Bearer authorization presence enforcement (`401` + `WWW-Authenticate`)
-//! - Strict JSON nesting depth & body size bounds (iterative scanner — zero recursion DoS)
+//! - JSON nesting depth and body size checks (iterative depth scan)
 //! - Fail-closed JSON-RPC parsing (rejects batch arrays, compressed bodies, HTTP upgrades, and malformed JSON)
 //! - JSON-RPC tool-level RBAC (`deny-tools` overrides `allow-tools`, default-deny when allowlisted)
 //! - Bounded, fail-closed `tools/list` response filtering (strips `Accept-Encoding` and filters JSON/SSE responses)
@@ -44,7 +44,7 @@ const MAX_TOOLS_LIST_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JWT_KEY_FILE_BYTES: u64 = 4096;
 /// Maximum size of an upstream RFC 7517 JWKS JSON document (256 KiB).
 const MAX_JWKS_RESPONSE_BYTES: usize = 256 * 1024;
-/// Minimum seconds between successful JWKS refresh fetches to prevent upstream amplification.
+/// Minimum seconds between successful JWKS refresh fetches.
 const JWKS_MIN_REFRESH_INTERVAL_SECS: u64 = 60;
 /// Retry backoff (seconds) after a failed JWKS fetch so a hanging `IdP` cannot stall requests
 /// every 5 seconds while still recovering quickly.
@@ -56,7 +56,7 @@ const DEFAULT_TOOLS_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum allowed clock skew for JWT `nbf`/`iat` validation (seconds).
 const MAX_JWT_SKEW_SECS: u64 = 60;
 
-/// Allowlisted HTTP Authorization schemes safe to record in redacted audit logs.
+/// Authorization scheme names retained in redacted audit records.
 const SAFE_AUTH_SCHEMES: &[&str] = &[
     "bearer",
     "basic",
@@ -105,7 +105,8 @@ pub struct McpAuditRecord {
     pub decision: &'static str,
     /// Matched rule or denial reason.
     pub reason: String,
-    /// Redacted principal / bearer token scheme (NEVER logs raw tokens or unknown schemes).
+    /// Verified JWT subject (`sub:...`) or redacted HTTP authorization scheme (`<scheme> [REDACTED]`
+    /// or `Auth [REDACTED]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Redacted copy of JSON-RPC tool arguments.
@@ -1145,7 +1146,7 @@ impl McpGateway {
                 return (
                     json_proxy_response(
                         StatusCode::BAD_GATEWAY,
-                        &json!({ "error": "upstream MCP tools/list response must be a JSON object (R7-MCP-1)" }),
+                        &json!({ "error": "upstream MCP tools/list response must be a JSON object" }),
                     ),
                     true,
                 );
@@ -1559,7 +1560,7 @@ fn check_tool_allowed_rules(
     if !is_valid_mcp_tool_name(tool_name) {
         return ToolRbacDecision::Deny {
             reason: format!(
-                "tool '{}' denied: tool names must match [A-Za-z0-9_./:-] (1..=128 bytes, R7-MCP-2)",
+                "tool '{}' denied: tool names must match [A-Za-z0-9_./:-] (1..=128 bytes)",
                 escape_controls(tool_name)
             ),
         };
@@ -2331,7 +2332,7 @@ fn value_looks_like_secret(s: &str) -> bool {
     false
 }
 
-/// Iterative O(n), O(1)-stack JSON nesting depth checker (defends against recursive parser DoS).
+/// Iterative JSON nesting depth check over `{` and `[` delimiters.
 ///
 /// # Errors
 /// Returns a static error description if `{`/`[` nesting exceeds `max_depth`.

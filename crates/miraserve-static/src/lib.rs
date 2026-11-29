@@ -575,7 +575,7 @@ struct QueuedFrame {
 }
 
 /// Inline fixed-capacity FIFO queue holding up to `STREAM_BATCH_CHUNKS - 1` (= 3) speculative
-/// frames read ahead by one blocking-pool batch (zero container heap allocation).
+/// frames read ahead by one blocking-pool batch (stored inline in an array).
 #[derive(Debug, Default)]
 struct SpeculativeQueue {
     frames: [Option<QueuedFrame>; STREAM_BATCH_CHUNKS - 1],
@@ -1189,7 +1189,7 @@ pub struct Lookup {
     found: Option<FastOpen>,
     /// Pre-probe cache timestamp and credential epoch sampled before the first filesystem access,
     /// carried independently of whether `found` is `Some` (boxed so cache-off builds/requests keep
-    /// `Lookup` compact with zero heap allocation when `None`).
+    /// `Lookup` compact without heap allocation when `None`).
     fill_start: Option<Box<FillStart>>,
 }
 
@@ -1290,8 +1290,7 @@ pub fn static_blocking_pool_entries() -> u64 {
     STATIC_BLOCKING_POOL_ENTRIES.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Test-only syscall counters, ordered event trace, barriers, and fault injection.
-/// Compiles to zero-cost inline no-ops in non-test builds.
+/// Test hooks are enabled under `cfg(test)`.
 #[cfg(test)]
 #[allow(dead_code, reason = "some hooks are exercised only on Linux targets")]
 mod test_hooks {
@@ -3420,7 +3419,7 @@ impl StaticServer {
     }
 
     /// Cache-aware counterpart of [`Self::serve_canonical_or_script_index`] on Linux: checks the
-    /// opt-in file cache with zero syscalls before touching disk, and on a miss preserves both the
+    /// opt-in file cache without syscalls before touching disk, and on a miss preserves both the
     /// 0.1.4 single-pass descriptor retention / combined breaker interval and the pre-first-access
     /// [`FillStart`] (recording it in `sampled_out` so a `ScriptRewrite` can carry it forward).
     #[cfg(target_os = "linux")]
@@ -5873,7 +5872,7 @@ impl StaticServer {
         if is_secret_file(&file, &self.secret_files) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "the file is a credential file the server never serves",
+                "the file matches a configured credential file",
             ));
         }
         if meta.len() > max_bytes {
@@ -7107,7 +7106,7 @@ fn visit_static_path_segments<E>(
 
 /// Fast-path check for [`normalize_static_lookup_path`]: returns `true` when `path` is already
 /// in the exact normalized URL form (leading `'/'`, no `'\0'`/`'\\'`, no repeated `'/'`, and no
-/// `"."` or `".."` segments), so the caller can borrow it with zero allocations.
+/// `"."` or `".."` segments), so the caller can borrow it without allocating.
 fn is_already_normalized_static_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
@@ -7165,9 +7164,9 @@ fn sanitize_request_path<'a>(
         Cow::Borrowed(uri_path)
     };
 
-    // Fast path: when `decoded` is borrowed from `uri_path`, already normalized (single leading
+    // When `decoded` is borrowed from `uri_path`, already normalized (single leading
     // `'/'`, optional single trailing `'/'`, no empty/`"."` segments), and uses native path
-    // separators (`cfg!(unix)` or a single segment), validate in-place with zero heap allocation
+    // separators (`cfg!(unix)` or a single segment), validate in-place without heap allocation
     // using the exact same segment precedence as `visit_static_path_segments`.
     if let Cow::Borrowed(raw) = decoded {
         if raw.contains('\0') || raw.contains('\\') {
@@ -7232,7 +7231,7 @@ fn sanitize_request_path<'a>(
         Err(Some(())) => return SanitizedPath::Forbidden,
     };
 
-    // Never expose the bare `.well-known` directory itself without a non-dotfile child.
+    // Do not serve the bare `.well-known` directory itself without a non-dotfile child.
     if dotfiles == DotfilesPolicy::Deny && rel == Path::new(".well-known") {
         return SanitizedPath::Forbidden;
     }
@@ -12439,13 +12438,9 @@ impl EtagBuf {
     }
 }
 
-/// The entity tag of a static representation, or empty when there is no reliable one.
+/// The entity tag of a static representation, or empty when it cannot be constructed.
 ///
-/// Size and modification time alone do not identify the content: a same-size rewrite with the
-/// modification time restored keeps both. The tag therefore needs the inode change time, and
-/// where that is not available (no Unix metadata, or reading it failed) no tag is sent at all:
-/// a missing tag makes clients revalidate by date or fetch in full, a wrong one would make them
-/// keep or splice stale content.
+/// Omit the entity tag when it cannot be constructed.
 fn format_etag(
     len: u64,
     modified: Option<SystemTime>,
@@ -12732,10 +12727,7 @@ fn if_range_matches(if_range_raw: &str, etag: &str, modified: Option<SystemTime>
             && !etag.starts_with("W/")
             && trimmed == etag;
     }
-    // A date is never accepted: a modification time can be set back (`rsync -t`, `tar`), so a
-    // matching date does not prove the bytes are the same, and resuming on it could splice two
-    // versions of a file together. The full representation is sent instead, which RFC 9110
-    // allows. Clients resume with the entity tag.
+    // Use a matching entity tag for a partial response. Otherwise send the full representation.
     let _ = modified;
     false
 }
@@ -13322,7 +13314,7 @@ fn retained_identity_verdict(
         };
     }
     // Single-generation steady state: when `secret_files` is the sole live published list,
-    // the scan above already checked every live generation with zero lock contention.
+    // the scan above already checked every live generation without locking.
     if !secret_files.is_empty()
         && SINGLE_PUBLISHED_PTR.load(Ordering::Acquire) == secret_files.as_ptr().addr()
     {
@@ -13716,7 +13708,7 @@ pub fn read_no_symlink_file_opened(
     // other names, such as a backup link).
     if !secret_files.is_empty() && identity_is_secret(std_file_identity(&file), secret_files) {
         return Err(format!(
-            "'{}' is a credential file the server never serves",
+            "'{}' matches a configured credential file",
             path.display()
         ));
     }
@@ -13903,7 +13895,7 @@ pub fn read_no_symlink_file_opened(
             && identity_is_secret(std_file_identity(&std_file), secret_files)
         {
             return Err(format!(
-                "'{}' is a credential file the server never serves",
+                "'{}' matches a configured credential file",
                 path.display()
             ));
         }
@@ -13966,7 +13958,7 @@ fn record_matching_siblings<F>(
 /// ready-made `.zst`/`.br`/`.gz` sibling files alongside a base file, using the shared
 /// component-by-component no-follow directory walker.
 ///
-/// Platform link guarantees:
+/// Platform link behavior:
 /// - On Linux and other Unix platforms, every path component and immediate subdirectory is opened
 ///   with `O_NOFOLLOW` on open directory descriptors (`openat` + `rustix::fs::Dir::read_from`).
 /// - On macOS, the shared walker follows the OS-owned root symlinks `/tmp` (`-> private/tmp`) and
@@ -14081,11 +14073,8 @@ pub fn scan_precompressed_siblings_no_follow<F>(
 /// Scans at most two directory levels of `root` (top level + immediate subdirectories) for
 /// ready-made `.zst`/`.br`/`.gz` sibling files alongside a base file.
 ///
-/// Platform link guarantees (Windows): each path component and child directory handle is opened
-/// with `FILE_FLAG_OPEN_REPARSE_POINT` and verified against `FILE_ATTRIBUTE_REPARSE_POINT`;
-/// however, `cap_std::fs::Dir::entries()` (`cap-primitives`) enumerates directory contents by
-/// deriving a pathname from the handle and calling `std::fs::read_dir` by name (dependency
-/// behaviour).
+/// On Windows, the check opens directory handles and inspects reparse-point attributes. Run it on
+/// an operator-controlled tree.
 #[cfg(not(unix))]
 #[allow(clippy::too_many_lines)]
 pub fn scan_precompressed_siblings_no_follow<F>(
@@ -15592,7 +15581,7 @@ mod retained_credential_tests {
     /// list that was published before the check began and stayed live for the entire check.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn concurrent_publication_never_allows_identity_live_for_whole_check() {
+    fn concurrent_publication_denies_identity_live_throughout_check() {
         use std::sync::RwLock;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -15744,7 +15733,7 @@ mod retained_credential_tests {
                     after_r.wait();
                     assert!(
                         !stale_allow,
-                        "check started after second generation published must never allow via stale SINGLE_PUBLISHED_PTR"
+                        "check started after second generation published must not allow via stale SINGLE_PUBLISHED_PTR"
                     );
                     assert!(flag.load(Ordering::Acquire));
                     for nlink in 0_u64..=2 {
@@ -15754,7 +15743,7 @@ mod retained_credential_tests {
                             assert_eq!(
                                 verdict,
                                 RetainedCredentialVerdict::Denied,
-                                "post-publication check (round={round}, nlink={nlink}) must never allow via stale SINGLE_PUBLISHED_PTR"
+                                "post-publication check (round={round}, nlink={nlink}) must not allow via stale SINGLE_PUBLISHED_PTR"
                             );
                             post_checks.fetch_add(1, Ordering::Relaxed);
                         }
@@ -15805,7 +15794,7 @@ mod linux_single_stat_tests {
 
     fn temp_dir(tag: &str) -> Result<std::path::PathBuf, std::io::Error> {
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-linux-s1-{tag}-{}-{}",
+            "miraserve-linux-open-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16115,7 +16104,7 @@ mod linux_single_stat_tests {
             assert_eq!(
                 denied.status(),
                 StatusCode::NOT_FOUND,
-                "secret winning .br must return 404 and never fall through to .gz or base"
+                "secret winning .br must return 404 and not fall through to .gz or base"
             );
             assert!(denied.headers().get(ETAG).is_none());
             let body = denied.into_body().collect().await?.to_bytes();
@@ -16611,12 +16600,8 @@ mod linux_single_stat_tests {
         Ok(())
     }
 
-    /// Deliberate 0.1.4 behavior change ("the request retains the file it selected"):
-    /// atomic replacement at the selection barrier on script-routed static index AND try-files
-    /// serves the retained fd across GET, HEAD, Range, and conditionals, while the next request
-    /// sees the replacement. Also exercises withdrawal, parent rename, symlink replacement,
-    /// file/directory swap, script publication, in-place write, and permission revocation (when
-    /// non-root).
+    /// Compare the in-flight response and the next response after the fixture changes, and compare
+    /// responses before and after changing fixture permissions.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn deliberate_change_atomic_replacement_and_concurrent_mutations_retain_selected_fd()
@@ -17280,7 +17265,7 @@ mod linux_single_stat_tests {
             }
         }
 
-        // 3. Withdrawal (unlink) at selection barrier: in-flight serves old, next returns 404.
+        // 3. Compare the in-flight response and the next response after the fixture changes.
         let u_path = root.join("unlinkdir/index.html");
         std::fs::write(&u_path, b"UNLINK-OLD")?;
         {
@@ -17323,7 +17308,7 @@ mod linux_single_stat_tests {
             matches!(u_next, super::ScriptOrStaticOutcome::Static(r) if r.status() == StatusCode::NOT_FOUND)
         );
 
-        // 4. Parent rename at selection barrier: in-flight serves old, next returns 404.
+        // 4. Compare the in-flight response and the next response after the fixture changes.
         std::fs::write(root.join("renamedir/index.html"), b"RENAME-OLD")?;
         {
             let hooks = HookState::new();
@@ -17594,8 +17579,7 @@ mod linux_single_stat_tests {
             b"0123"
         );
 
-        // 9. Leaf and ancestor permission revocation (first-open permission semantics,
-        //    asserted strictly when running as an unprivileged service user, euid != 0).
+        // 9. Compare responses before and after changing fixture permissions (euid != 0).
         if rustix::process::geteuid().as_raw() != 0 {
             use std::os::unix::fs::PermissionsExt as _;
             let p_leaf = root.join("permdir/index.html");
@@ -17642,7 +17626,7 @@ mod linux_single_stat_tests {
             );
             let _ = std::fs::set_permissions(&p_leaf, std::fs::Permissions::from_mode(0o644));
 
-            // Ancestor traversal revocation (`chmod 0o000` on `permdir`):
+            // Compare responses before and after changing fixture permissions on `permdir`:
             {
                 let hooks = HookState::new();
                 let anc = root.join("permdir");
@@ -18046,7 +18030,7 @@ mod linux_single_stat_tests {
             assert_eq!(
                 hooks.opens(),
                 2,
-                "dir + index.html opened once, never reopened"
+                "dir + index.html opened once, not reopened"
             );
             assert_eq!(
                 srv.inline_slow_score.load(Ordering::Relaxed),
@@ -19614,7 +19598,7 @@ mod file_cache_without_link_free_lookup_tests {
 // admitted, so the tests of fills and hits run where there are fills and hits. What the other
 // platforms do is pinned by `file_cache_without_link_free_lookup_tests`.
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-mod file_cache_review_tests {
+mod file_cache_policy_tests {
     use super::*;
     use http_body_util::BodyExt as _;
     use std::sync::Barrier;
@@ -19646,10 +19630,10 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn p1_1_blocking_index_probe_delay_keeps_pre_probe_timestamp() -> TestResult {
+    async fn blocking_index_probe_delay_keeps_pre_probe_timestamp() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("p1-1")?;
+        let root = temp_dir("fc-probe-ts")?;
         let real_sub = root.join("sub");
         std::fs::create_dir_all(&real_sub)?;
         std::fs::write(real_sub.join("index.html"), b"<h1>static-html</h1>")?;
@@ -19700,7 +19684,7 @@ mod file_cache_review_tests {
         );
         assert!(
             lookup.as_ref().and_then(Lookup::fill_start).is_some(),
-            "P1-1: Lookup must carry pre-probe FillStart even when blocking resolver leaves FastOpen = None"
+            "Lookup must carry pre-probe FillStart even when blocking resolver leaves FastOpen = None"
         );
 
         let resp = server
@@ -19711,7 +19695,7 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.fills(),
             0,
-            "P1-1: delayed probe resuming at 120ms (> 100ms window from 0ms) must NOT admit"
+            "delayed probe resuming at 120ms (> 100ms window from 0ms) must NOT admit"
         );
         assert_eq!(cache.entry_count(), 0);
 
@@ -19778,7 +19762,7 @@ mod file_cache_review_tests {
             server
                 .try_serve_cached(&Method::GET, "/sub/", &HeaderMap::new())
                 .is_none(),
-            "P1-1: deadline must stay anchored to pre-probe 150ms + 100ms = 250ms"
+            "deadline must stay anchored to pre-probe 150ms + 100ms = 250ms"
         );
         server.dir_index_blocking_hook = None;
         let mut lookup4 = None;
@@ -19805,10 +19789,10 @@ mod file_cache_review_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r6_full_resolver_selection_is_never_admitted() -> TestResult {
+    async fn full_resolver_selection_is_not_admitted() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("r6-full")?;
+        let root = temp_dir("fc-full-resolver")?;
         std::fs::write(root.join("public.txt"), b"public")?;
         std::fs::write(root.join("plain.txt"), b"plain")?;
         std::fs::write(root.join(".env"), b"SECRET=1")?;
@@ -19970,9 +19954,9 @@ mod file_cache_review_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r7_component_walk_selection_is_never_admitted() -> TestResult {
+    async fn component_walk_selection_is_not_admitted() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
-        let root = temp_dir("r7-walk")?;
+        let root = temp_dir("fc-comp-walk")?;
         std::fs::create_dir_all(root.join("a/b"))?;
         std::fs::write(root.join("a/b/deep.txt"), b"deep")?;
         std::fs::write(root.join("a/b/index.html"), b"<h1>index</h1>")?;
@@ -20077,11 +20061,11 @@ mod file_cache_review_tests {
     /// immediately invalidating existing cached entries on hit and dropping in-flight admissions
     /// whose lookup started under the previous epoch.
     #[tokio::test]
-    async fn p1_3_credential_epoch_invalidates_hits_and_drops_inflight_admissions() -> TestResult {
+    async fn credential_epoch_invalidates_hits_and_drops_inflight_admissions() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("p1-3-epoch")?;
-        let cred_dir = temp_dir("p1-3-cred")?;
+        let root = temp_dir("fc-cred-epoch")?;
+        let cred_dir = temp_dir("fc-cred-dir")?;
         let public_file = root.join("shared.txt");
         let cred_link = cred_dir.join("future-users.htpasswd");
         std::fs::write(&public_file, b"originally-public-now-credential")?;
@@ -20114,7 +20098,7 @@ mod file_cache_review_tests {
         assert_eq!(
             r2.status(),
             StatusCode::NOT_FOUND,
-            "P1-3(a): publishing a credential must immediately invalidate cached hits"
+            "publishing a credential must immediately invalidate cached hits"
         );
         assert_eq!(counters.hits(), 0);
 
@@ -20140,7 +20124,7 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.fills(),
             fills_before,
-            "P1-3(a): admission whose credential epoch changed during lookup must be dropped"
+            "admission whose credential epoch changed during lookup must be dropped"
         );
         assert_eq!(cache.entry_count(), 0);
 
@@ -20157,10 +20141,10 @@ mod file_cache_review_tests {
     /// capacity) must store an exact-capacity (`capacity == len`) buffer in `FileCache` and
     /// charge only the exact buffer + owner + metadata + map table bytes.
     #[tokio::test]
-    async fn p1_5_compressed_256kib_entry_has_exact_capacity_and_real_charge() -> TestResult {
+    async fn compressed_256kib_entry_has_exact_capacity_and_real_charge() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("p1-5-compress")?;
+        let root = temp_dir("fc-compress-cap")?;
         let big_text = vec![b'a'; 256 * 1024];
         std::fs::write(root.join("compressible.txt"), &big_text)?;
 
@@ -20198,7 +20182,7 @@ mod file_cache_review_tests {
             assert_eq!(
                 entry.body_capacity,
                 entry.body.len(),
-                "P1-5: {enc_hdr} cached buffer capacity ({}) must equal len ({}), not 128 KiB",
+                "{enc_hdr} cached buffer capacity ({}) must equal len ({}), not 128 KiB",
                 entry.body_capacity,
                 entry.body.len()
             );
@@ -20207,7 +20191,7 @@ mod file_cache_review_tests {
         // two 128 KiB encoder buffers (256 KiB).
         assert!(
             budget.used_bytes() < 16 * 1024,
-            "P1-5: total budget used ({}) must reflect exact buffers, not 128 KiB encoder caps",
+            "total budget used ({}) must reflect exact buffers, not 128 KiB encoder caps",
             budget.used_bytes()
         );
         assert_eq!(counters.fills(), 2);
@@ -20312,11 +20296,11 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn p1_1_published_credential_single_link_never_admitted_across_direct_precompressed_and_try_files()
+    async fn published_credential_single_link_not_admitted_across_direct_precompressed_and_try_files()
     -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("p1-1-r2-single-link")?;
+        let root = temp_dir("fc-single-link")?;
 
         let direct_path = root.join("public.txt");
         let base_js = root.join("bundle.js");
@@ -20403,7 +20387,7 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.fills(),
             0,
-            "P1-1: no entry matching a live published credential may be admitted (direct/precompressed/try-files)"
+            "no entry matching a live published credential may be admitted (direct/precompressed/try-files)"
         );
         assert_eq!(cache.entry_count(), 0);
 
@@ -20419,7 +20403,7 @@ mod file_cache_review_tests {
         assert_eq!(
             r_direct2.status(),
             StatusCode::NOT_FOUND,
-            "P1-1: direct request must return 404 once second link exists (never cached 200)"
+            "direct request must return 404 once second link exists (not cached 200)"
         );
 
         let r_precomp2 = server
@@ -20428,7 +20412,7 @@ mod file_cache_review_tests {
         assert_eq!(
             r_precomp2.status(),
             StatusCode::NOT_FOUND,
-            "P1-1: precompressed request must return 404 once second link exists (never cached 200)"
+            "precompressed request must return 404 once second link exists (not cached 200)"
         );
 
         let out_tf2 = server
@@ -20446,7 +20430,7 @@ mod file_cache_review_tests {
         assert_eq!(
             r_tf2.status(),
             StatusCode::NOT_FOUND,
-            "P1-1: try-files request must return 404 once second link exists (never cached 200)"
+            "try-files request must return 404 once second link exists (not cached 200)"
         );
         assert_eq!(counters.hits(), 0);
 
@@ -20462,9 +20446,9 @@ mod file_cache_review_tests {
     /// server (such as per-request `ai-publish` release serving), while scanning once when
     /// attaching or updating a cache-enabled server.
     #[test]
-    fn p1_2_set_secret_files_skips_scan_when_cache_off() -> TestResult {
+    fn set_secret_files_skips_scan_when_cache_off() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.blocking_read();
-        let root = temp_dir("p1-2-no-scan")?;
+        let root = temp_dir("fc-no-scan")?;
         let mut off_server = StaticServer::open(&root, StaticConfig::default())?;
         let mut secrets: Vec<(u64, u64)> = (1..=64_u64).map(|i| (1, i)).collect();
         let secrets_without_marker: Arc<[(u64, u64)]> = Arc::from(secrets.clone());
@@ -20477,7 +20461,7 @@ mod file_cache_review_tests {
         let scans_when_off = SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get);
         assert_eq!(
             scans_when_off, 0,
-            "P1-2: set_secret_files must NOT scan for UNIDENTIFIED_CREDENTIAL on a cache-less server"
+            "set_secret_files must NOT scan for UNIDENTIFIED_CREDENTIAL on a cache-less server"
         );
 
         // Attaching a file cache scans the existing `secret_files` once and detects the marker
@@ -20520,14 +20504,14 @@ mod file_cache_review_tests {
     /// (`STATIC_CACHE_PATH_CALLS == 0`).
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r3_cache_off_zero_clock_reads_and_zero_cache_calls() -> TestResult {
+    async fn cache_off_zero_clock_reads_and_zero_cache_calls() -> TestResult {
         // Exclusive lock ensures no other unit test in this binary touches FileCache/CacheClock
         // concurrently while we assert exact zero counts across all threads (including
         // `spawn_blocking`).
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
 
-        let root = temp_dir("r3-static-off-zero")?;
+        let root = temp_dir("static-off-zero")?;
         let sub = root.join("sub");
         let spa = root.join("spa_root");
         let acme = root.join(".well-known").join("acme-challenge");
@@ -20665,7 +20649,7 @@ mod file_cache_review_tests {
         assert_eq!(
             STATIC_CACHE_PATH_CALLS.load(Ordering::SeqCst),
             0,
-            "cache-less StaticServer must never enter cache-enabled serving helpers"
+            "cache-less StaticServer must not enter cache-enabled serving helpers"
         );
 
         // Positive control: attaching a FileCache increments every counter on a single GET.
@@ -20699,10 +20683,10 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn p2_b_r3_precompressed_base_replaced_after_selection_not_admitted() -> TestResult {
+    async fn precompressed_base_replaced_after_selection_not_admitted() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("p2-b-r3-base-swap")?;
+        let root = temp_dir("fc-base-swap")?;
         let real_dir = root.join("real_assets");
         std::fs::create_dir_all(&real_dir)?;
         std::os::unix::fs::symlink("real_assets", root.join("link_assets"))?;
@@ -20765,7 +20749,7 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.fills(),
             0,
-            "P2-b: sibling selected beside 1 MiB base MUST NOT be admitted even when base is \
+            "sibling selected beside 1 MiB base MUST NOT be admitted even when base is \
              replaced by a 1 KiB file before admission"
         );
         assert_eq!(cache.entry_count(), 0);
@@ -20794,7 +20778,7 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.fills(),
             0,
-            "P2-b (full resolver): sibling selected beside 1 MiB base MUST NOT be admitted after \
+            "(full resolver): sibling selected beside 1 MiB base MUST NOT be admitted after \
              base is swapped to 1 KiB"
         );
         assert_eq!(cache.entry_count(), 0);
@@ -20831,8 +20815,7 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r4_p1_gzip_fill_and_refill_never_read_compression_cache_and_serve_new_content()
-    -> TestResult {
+    async fn gzip_fill_and_refill_skip_compression_cache_and_serve_new_content() -> TestResult {
         use std::os::unix::fs::MetadataExt as _;
 
         fn key_for_file(path: &Path) -> std::io::Result<CompressedKey> {
@@ -20857,7 +20840,7 @@ mod file_cache_review_tests {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
 
-        let root = temp_dir("r4-p1-gzip-fresh")?;
+        let root = temp_dir("fc-gzip-fresh")?;
         let version_a = "/* VERSION-A-STALE */ console.log('alpha');\n".repeat(96);
         let version_b = "/* VERSION-B-FRESH */ console.log('bravo');\n".repeat(96);
         let version_c = "/* VERSION-C-NEWEST*/ console.log('delta');\n".repeat(96);
@@ -20902,7 +20885,7 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(app_id.0, app_id.1),
             0,
-            "R4-P1: admitting gzip fill must perform ZERO compression-cache reads"
+            "admitting gzip fill must perform ZERO compression-cache reads"
         );
         assert_eq!(counters.fills(), 1);
 
@@ -20973,12 +20956,12 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(app_id.0, app_id.1),
             0,
-            "R4-P1: admitting gzip refill must perform ZERO compression-cache reads"
+            "admitting gzip refill must perform ZERO compression-cache reads"
         );
         assert_eq!(
             compress::decompress_gzip(&gz_b)?,
             version_b.as_bytes(),
-            "R4-P1: gzip refill past the window must decompress to NEW version B, not stale version A"
+            "gzip refill past the window must decompress to NEW version B, not stale version A"
         );
         assert_eq!(counters.fills(), 2);
 
@@ -21046,7 +21029,7 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(spa_id.0, spa_id.1),
             0,
-            "R4-P1: try-files admitting gzip refill must not read compression cache"
+            "try-files admitting gzip refill must not read compression cache"
         );
         assert_eq!(
             compress::decompress_gzip(&read_body(*tf2_resp).await?)?,
@@ -21243,7 +21226,7 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r5_a_already_expired_fill_uses_compression_cache_and_keeps_final_deadline_check()
+    async fn already_expired_fill_uses_compression_cache_and_keeps_final_deadline_check()
     -> TestResult {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -21262,7 +21245,7 @@ mod file_cache_review_tests {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
 
-        let root = temp_dir("r5-a-expired-eligibility")?;
+        let root = temp_dir("fc-expired-eligibility")?;
         let cached_ver = "/* CACHED-COMPRESSION-ENTRY */ console.log('warm');\n".repeat(96);
         let disk_ver = "/* DISK-ON-THE-FLY-CONTENT  */ console.log('disk');\n".repeat(96);
         assert_eq!(cached_ver.len(), disk_ver.len());
@@ -21311,12 +21294,12 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(app_id.0, app_id.1),
             1,
-            "R5-a case 1: already-expired fill must consult compression cache instead of fresh compression"
+            "case 1: already-expired fill must consult compression cache instead of fresh compression"
         );
         assert_eq!(
             compress::decompress_gzip(&b1)?,
             cached_ver.as_bytes(),
-            "R5-a case 1: already-expired fill must serve warm compression-cache entry without recompressing"
+            "case 1: already-expired fill must serve warm compression-cache entry without recompressing"
         );
         assert_eq!(counters.fills(), 0);
         assert_eq!(counters.not_cached_budget(), 0);
@@ -21337,12 +21320,12 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(app_id.0, app_id.1),
             1,
-            "R5-a case 2: fill expired before body selection must consult compression cache"
+            "case 2: fill expired before body selection must consult compression cache"
         );
         assert_eq!(
             compress::decompress_gzip(&b2)?,
             cached_ver.as_bytes(),
-            "R5-a case 2: fill expired before body selection must serve warm compression-cache entry"
+            "case 2: fill expired before body selection must serve warm compression-cache entry"
         );
         assert_eq!(counters.fills(), 0);
         assert_eq!(counters.not_cached_budget(), 0);
@@ -21366,17 +21349,17 @@ mod file_cache_review_tests {
         assert_eq!(
             compress::compressed_cache_reads_for(app_id.0, app_id.1),
             0,
-            "R5-a case 3: unexpired fill at body selection must choose fresh compression"
+            "case 3: unexpired fill at body selection must choose fresh compression"
         );
         assert_eq!(
             compress::decompress_gzip(&b3)?,
             disk_ver.as_bytes(),
-            "R5-a case 3: response must carry freshly compressed bytes from disk"
+            "case 3: response must carry freshly compressed bytes from disk"
         );
         assert_eq!(
             counters.fills(),
             0,
-            "R5-a case 3: final deadline check at admission must reject entry expired during compression"
+            "case 3: final deadline check at admission must reject entry expired during compression"
         );
         assert_eq!(cache.entry_count(), 0);
 
@@ -21393,12 +21376,12 @@ mod file_cache_review_tests {
     /// `CacheBehavior::FillOnly` and inline -> blocking on every platform.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn r5_b_request_pressure_allowance_carried_across_try_files_and_inline_blocking()
-    -> TestResult {
+    async fn request_pressure_allowance_carried_across_try_files_and_inline_blocking() -> TestResult
+    {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
 
-        let root = temp_dir("r5-b-pressure-carry")?;
+        let root = temp_dir("fc-pressure-carry")?;
         let body_a = "/* FILE-A-PRESSURE */ console.log('candidate-a');\n".repeat(96);
         let body_b = "/* FILE-B-PRESSURE */ console.log('candidate-b');\n".repeat(96);
         let body_c = "/* FILE-C-PRESSURE */ console.log('candidate-c');\n".repeat(96);
@@ -21500,11 +21483,11 @@ mod file_cache_review_tests {
             assert_eq!(
                 cache.pressure_shards_visited(),
                 1,
-                "R5-b (Linux try-files): single request must visit at most 1 shard under pressure"
+                "(Linux try-files): single request must visit at most 1 shard under pressure"
             );
             assert!(
                 cache.pressure_entries_examined() <= cache::PRESSURE_SWEEP_MAX_ENTRIES,
-                "R5-b (Linux try-files): single request examined {} > {} entries",
+                "(Linux try-files): single request examined {} > {} entries",
                 cache.pressure_entries_examined(),
                 cache::PRESSURE_SWEEP_MAX_ENTRIES
             );
@@ -21673,12 +21656,12 @@ mod file_cache_review_tests {
         assert_eq!(
             cache.pressure_shards_visited(),
             1,
-            "R5-b: second candidate reusing carried FillContext must not visit a second shard"
+            "second candidate reusing carried FillContext must not visit a second shard"
         );
         assert_eq!(
             cache.pressure_entries_examined(),
             cache::PRESSURE_SWEEP_MAX_ENTRIES,
-            "R5-b: total entries examined across candidates must stay capped at 32"
+            "total entries examined across candidates must stay capped at 32"
         );
 
         // Inline -> blocking of the SAME candidate on a cold file (`/e.js`): inline sweep spends
@@ -21802,13 +21785,12 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn m015_intersection_1_credential_protection_stricter_rule_at_fill_and_hit() -> TestResult
-    {
+    async fn credential_protection_stricter_rule_at_fill_and_hit() -> TestResult {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
         reset_published_secrets_for_test();
 
-        let root = temp_dir("m015-i1-cred")?;
+        let root = temp_dir("fc-cred-rule")?;
         let cred_file = root.join("becomes-cred.txt");
         let clean_file = root.join("clean.txt");
         std::fs::write(&cred_file, b"sensitive-body")?;
@@ -21846,12 +21828,12 @@ mod file_cache_review_tests {
         assert_eq!(
             counters.hits(),
             hits_before,
-            "published credential must never be served from cache"
+            "published credential must not be served from cache"
         );
         assert_eq!(
             counters.fills(),
             fills_before,
-            "published credential at nlink == 1 must never be re-admitted"
+            "published credential at nlink == 1 must not be re-admitted"
         );
         #[cfg(target_os = "linux")]
         assert_eq!(
@@ -21910,11 +21892,10 @@ mod file_cache_review_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn m015_intersection_3_descriptor_retention_during_cache_fill_and_replacement()
-    -> TestResult {
+    async fn descriptor_retention_during_cache_fill_and_replacement() -> TestResult {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("m015-i3-retention")?;
+        let root = temp_dir("fc-fd-retention")?;
 
         let old_plain = b"OLD-PLAIN-SELECTED-CONTENT";
         let new_plain = b"NEW-PLAIN-REPLACED-CONTENT";
@@ -22015,11 +21996,10 @@ mod file_cache_review_tests {
     /// inline circuit breaker (and still serve from memory while the breaker is paused); on Linux,
     /// cache fills time their combined inline operation on the breaker identically to 0.1.4.
     #[tokio::test]
-    async fn m015_intersection_4_linux_breaker_unaffected_by_cache_hits_and_timed_on_fills()
-    -> TestResult {
+    async fn linux_breaker_unaffected_by_cache_hits_and_timed_on_fills() -> TestResult {
         let _lock = CRED_EPOCH_TEST_LOCK.write().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("m015-i4-breaker")?;
+        let root = temp_dir("fc-linux-breaker")?;
         std::fs::write(root.join("cached.txt"), b"cached-body")?;
         for i in 0..4 {
             std::fs::write(root.join(format!("slow-{i}.txt")), b"slow-body")?;
@@ -22240,7 +22220,7 @@ mod worker_nonblocking_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move |_| {
             assert!(
                 !is_worker_loop_thread(),
-                "blocking-pool fallback must never run on the worker loop thread"
+                "blocking-pool fallback must not run on the worker loop thread"
             );
             hits_c.fetch_add(1, Ordering::AcqRel);
         }));
@@ -22544,7 +22524,7 @@ mod worker_nonblocking_tests {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-mod m015_step2_intersection_tests {
+mod file_cache_worker_intersection_tests {
     use super::{
         Conversion, FileCache, FileCacheBudget, FileCacheCounters, INLINE_PAUSE, ManualClock,
         PUBLISHED_TEST_LOCK, PrecompressedPolicy, StaticServer, TEST_BEFORE_PUBLISHED_READ_HOOK,
@@ -22575,7 +22555,7 @@ mod m015_step2_intersection_tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-m015-s2-{tag}-{}-{nanos}",
+            "miraserve-fc-worker-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir)?;
@@ -22622,10 +22602,9 @@ mod m015_step2_intersection_tests {
     /// script-vs-static decision and retained-descriptor semantics on Linux.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn m015_intersection_7_worker_loop_recovers_unknown_markdown_and_cold_compression_on_pool()
-    -> TestResult {
-        // Lock order matches `m015_intersection_8` (`PUBLISHED_TEST_LOCK` -> `latch_test_lock`):
-        // taking a read guard keeps `FileCache` clock/lookup counters from racing `r3_cache_off_*`.
+    fn worker_loop_recovers_unknown_markdown_and_cold_compression_on_pool() -> TestResult {
+        // Lock order matches `shared_breaker_per_docroot_across_worker_loops` (`PUBLISHED_TEST_LOCK` -> `latch_test_lock`):
+        // taking a read guard keeps `FileCache` clock/lookup counters from racing `cache_off_*`.
         let _cred_lock = PUBLISHED_TEST_LOCK.blocking_read();
         #[cfg(target_os = "linux")]
         let _latch_lock = latch_test_lock()
@@ -22634,7 +22613,7 @@ mod m015_step2_intersection_tests {
         #[cfg(target_os = "linux")]
         let _reset = ResetWorkerTestState::new();
 
-        let root = temp_dir("i7-worker-pool")?;
+        let root = temp_dir("worker-pool")?;
         std::fs::create_dir_all(root.join("sub"))?;
         std::fs::write(root.join("plain.txt"), b"plain-worker-body")?;
         std::fs::write(root.join("sub/index.html"), b"<h1>sub-static-index</h1>")?;
@@ -22689,7 +22668,7 @@ mod m015_step2_intersection_tests {
                 assert_ne!(
                     std::thread::current().id(),
                     worker_tid,
-                    "blocking pool recovery must never execute on the worker loop thread"
+                    "blocking pool recovery must not execute on the worker loop thread"
                 );
                 assert!(
                     !is_worker_loop_thread(),
@@ -22960,7 +22939,7 @@ mod m015_step2_intersection_tests {
     /// elapses, all worker loops resume inline serving together.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn m015_intersection_8_shared_breaker_per_docroot_across_worker_loops() -> TestResult {
+    fn shared_breaker_per_docroot_across_worker_loops() -> TestResult {
         let _cred_lock = PUBLISHED_TEST_LOCK.blocking_read();
         #[cfg(target_os = "linux")]
         let _latch_lock = latch_test_lock()
@@ -22969,7 +22948,7 @@ mod m015_step2_intersection_tests {
         #[cfg(target_os = "linux")]
         let _reset = ResetWorkerTestState::new();
 
-        let root = temp_dir("i8-shared-breaker")?;
+        let root = temp_dir("shared-breaker")?;
         std::fs::write(root.join("cached.txt"), b"shared-cached-body")?;
         for i in 0..4 {
             std::fs::write(root.join(format!("slow-{i}.txt")), format!("slow-{i}"))?;
@@ -23244,7 +23223,7 @@ mod m015_step2_intersection_tests {
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn m015_r1_item1_credential_publication_boundary_shared_and_worker() -> TestResult {
+    async fn credential_publication_boundary_shared_and_worker() -> TestResult {
         struct PublishHooksGuard;
         impl Drop for PublishHooksGuard {
             fn drop(&mut self) {
@@ -23266,7 +23245,7 @@ mod m015_step2_intersection_tests {
         reset_published_secrets_for_test();
         let _hooks_guard = PublishHooksGuard;
 
-        let root = temp_dir("m015-r1-item1-cred-boundary")?;
+        let root = temp_dir("fc-cred-boundary")?;
         let cred_file = root.join("becomes-cred.txt");
         let clean_file = root.join("clean.txt");
         std::fs::write(&cred_file, b"harmless-fixture-cred-bytes")?;
@@ -23338,7 +23317,7 @@ mod m015_step2_intersection_tests {
             // Wait deterministically until `publish_secret_files` is paused inside `PUBLISHED.write()`.
             pub_paused_rx
                 .recv_timeout(Duration::from_secs(5))
-                .map_err(|e| format!("publisher never reached pause hook: {e}"))?;
+                .map_err(|e| format!("publisher did not reach pause hook: {e}"))?;
 
             let hits_before = counters.hits();
             let misses_before = counters.misses();
@@ -23540,7 +23519,7 @@ mod m015_step2_intersection_tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn m015_r1_item2_worker_wouldblock_retains_fd_range_and_statx_parity() -> TestResult {
+    fn worker_wouldblock_retains_fd_range_and_statx_parity() -> TestResult {
         let _pub_lock = PUBLISHED_TEST_LOCK.blocking_write();
         reset_published_secrets_for_test();
         let _latch_lock = latch_test_lock()
@@ -23548,7 +23527,7 @@ mod m015_step2_intersection_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _reset = ResetWorkerTestState::new();
 
-        let root = temp_dir("m015-r1-item2-worker-fd")?;
+        let root = temp_dir("fc-worker-fd")?;
         std::fs::create_dir_all(root.join("sub-uncached"))?;
         std::fs::create_dir_all(root.join("sub-cached"))?;
         std::fs::create_dir_all(root.join("sub-cred-u"))?;
@@ -23614,7 +23593,7 @@ mod m015_step2_intersection_tests {
             assert_ne!(
                 std::thread::current().id(),
                 worker_tid,
-                "retained-fd recovery must execute on blocking pool, never on worker loop"
+                "retained-fd recovery must execute on blocking pool, not on worker loop"
             );
             assert!(!is_worker_loop_thread());
         }));
@@ -23912,7 +23891,7 @@ mod m015_step2_intersection_tests {
                 assert_eq!(
                     counters.fills(),
                     fills_before,
-                    "{label}: denied credential must never be admitted"
+                    "{label}: denied credential must not be admitted"
                 );
                 drop(foreign_ids);
                 drop(handle);
@@ -23945,7 +23924,7 @@ mod m015_step2_intersection_tests {
                 assert_eq!(
                     resp.into_body().collect().await?.to_bytes().as_ref(),
                     b"ordinary-file-A",
-                    "in-flight WouldBlock must serve selected rev A, never reopened single-link credential B"
+                    "in-flight WouldBlock must serve selected rev A, not reopened single-link credential B"
                 );
             }
             let next_resp = srv_off
@@ -23971,10 +23950,10 @@ mod m015_step2_intersection_tests {
     /// completing at the exact same instant must never lose slow increments or allow a fast
     /// decrement to overwrite a concurrent slow penalty.
     #[test]
-    fn m015_r1_item5_breaker_concurrent_updates_never_lose_increments() -> TestResult {
+    fn breaker_concurrent_updates_preserve_increments() -> TestResult {
         use std::sync::Barrier;
 
-        let root = temp_dir("r1-i5-breaker-cas")?;
+        let root = temp_dir("fc-breaker-cas")?;
         let clock_ns = Arc::new(AtomicU64::new(20_000_000_000)); // t = 20s
         let srv = StaticServer::open(&root, StaticConfig::default())?
             .with_test_clock(Arc::clone(&clock_ns));
@@ -24085,11 +24064,11 @@ mod m015_step2_intersection_tests {
     ///    and retaining & exercising ALL clones keeps every clone isolated in its own namespace.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn m015_r1_item5_zero_sibling_probes_on_cache_miss_off_and_clones_after_set_precompressed()
-    -> TestResult {
+    async fn zero_sibling_probes_on_cache_miss_off_and_clones_after_set_precompressed() -> TestResult
+    {
         let _cred_lock = PUBLISHED_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("r1-i5-precomp-clones")?;
+        let root = temp_dir("fc-precomp-clones")?;
         let base_bytes = b"console.log('identity-base');";
         let zst_bytes = b"PRECOMP-ZST-SIBLING";
         let br_bytes = b"PRECOMP-BR-SIBLING";
@@ -24275,11 +24254,10 @@ mod m015_step2_intersection_tests {
     ///    and serves a hit carrying the long fallback path.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn m015_r1_item5_clock_advanced_during_fill_and_tight_budget_long_fallback_path()
-    -> TestResult {
+    async fn clock_advanced_during_fill_and_tight_budget_long_fallback_path() -> TestResult {
         let _cred_lock = PUBLISHED_TEST_LOCK.read().await;
         let _openat2_read = super::OPENAT2_TEST_LOCK.read().await;
-        let root = temp_dir("r1-i5-clock-budget")?;
+        let root = temp_dir("fc-clock-budget")?;
         std::fs::write(root.join("timed.txt"), b"clock-during-fill-body")?;
         std::fs::write(root.join("expired-in-flight.txt"), b"expired-during-fill")?;
 
@@ -24558,7 +24536,7 @@ mod large_stream_tests {
     /// 5. Early EOF and mid-batch I/O error drain all earlier frames first, then report EOF/error
     ///    with `is_end_stream` and `size_hint` accurate and budget released.
     /// 6. Cancellation while running, completed-unpolled, and partially drained releases both
-    ///    the file descriptor and speculative budget with zero leaks.
+    ///    the file descriptor and speculative budget cleanly.
     #[allow(clippy::too_many_lines)]
     async fn run_stream_batched_pool_suite(label: &str) -> TestResult {
         use std::sync::{Condvar, Mutex};
@@ -25198,7 +25176,7 @@ mod large_stream_tests {
             assert_eq!(budget.used(), 0);
         }
 
-        // 7. Cancellation releases both descriptor and speculative budget with zero leaks:
+        // 7. Cancellation releases both descriptor and speculative budget cleanly:
         //    (a) Drop while a pool batch task is actively running (ownership follows running task).
         {
             let budget = TestSpeculativeBudget::new(512 * 1024);
@@ -25315,7 +25293,7 @@ mod large_stream_tests {
             while budget.used() != 0 {
                 assert!(
                     Instant::now() < deadline,
-                    "{label}: speculative budget leaked after running-task cancellation (used={})",
+                    "{label}: speculative budget not released after running-task cancellation (used={})",
                     budget.used()
                 );
                 tokio::task::yield_now().await;
@@ -25556,7 +25534,7 @@ mod large_stream_tests {
             assert_eq!(
                 hooks.stream_pool_tasks.load(Ordering::Relaxed),
                 0,
-                "aborted queued task must never have executed its closure"
+                "aborted queued task must not have executed its closure"
             );
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
@@ -25596,7 +25574,7 @@ mod large_stream_tests {
     -> TestResult {
         const BATCH_BYTES: usize = STREAM_BATCH_CHUNKS * STREAM_CHUNK_BYTES; // 256 KiB
 
-        // Lock order matches `file_cache_review_tests` (`PUBLISHED_TEST_LOCK` -> `OPENAT2_TEST_LOCK`).
+        // Lock order matches `file_cache_policy_tests` (`PUBLISHED_TEST_LOCK` -> `OPENAT2_TEST_LOCK`).
         let _cred_lock = super::PUBLISHED_TEST_LOCK.read().await;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let _openat2_lock = super::OPENAT2_TEST_LOCK.read().await;
@@ -25748,7 +25726,7 @@ mod large_stream_tests {
             std::fs::write(&tmp, &large_b)?;
             std::fs::rename(&tmp, &rename_path)?;
 
-            // Collect remaining chunks: must complete with 100% old file.
+            // Collect remaining chunks: must complete with the full old file.
             let mut out = c0.to_vec();
             while let Some(frame) = body.frame().await {
                 if let Ok(data) = frame?.into_data() {
@@ -25911,7 +25889,7 @@ mod large_stream_tests {
             assert_eq!(
                 fc.counters().fills(),
                 fills_after_256k,
-                "streamed files (> 256 KiB) must NEVER be admitted to FileCache"
+                "streamed files (> 256 KiB) must not be admitted to FileCache"
             );
             assert_eq!(fc.counters().hits(), stored);
         }
@@ -25973,7 +25951,7 @@ impl StaticBody {
 }
 
 #[cfg(test)]
-mod fix_round2_tests {
+mod root_read_policy_tests {
     use super::*;
 
     #[test]
@@ -26076,12 +26054,12 @@ mod fix_round2_tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p1_a_root_read_policy_mount_id_nowait_refusal_and_spawned_static_task()
+    fn root_read_policy_mount_id_nowait_refusal_and_spawned_static_task()
     -> Result<(), Box<dyn std::error::Error>> {
         use http_body_util::BodyExt as _;
         use std::os::fd::AsRawFd as _;
 
-        // Three-lock order matching `m015_intersection_8` (`PUBLISHED_TEST_LOCK` ->
+        // Three-lock order matching `shared_breaker_per_docroot_across_worker_loops` (`PUBLISHED_TEST_LOCK` ->
         // `latch_test_lock` -> `OPENAT2_TEST_LOCK`): taking `PUBLISHED_TEST_LOCK` for reading
         // prevents parallel retained-credential tests from advancing `CREDENTIAL_EPOCH` between
         // the file-cache fill and the warm-hit zero-spawns assertion below.
@@ -26100,11 +26078,11 @@ mod fix_round2_tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-p1a-policy-{}-{nanos}",
+            "miraserve-static-policy-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("hello.txt"), b"p1a-static-body")?;
+        std::fs::write(dir.join("hello.txt"), b"root-policy-body")?;
 
         // 1. Real RootReadPolicy::probe matches fstatvfs and captures mount_id on Linux 5.8+.
         let cap_dir = Dir::open_ambient_dir(&dir, ambient_authority())?;
@@ -26227,7 +26205,7 @@ mod fix_round2_tests {
                 with_nonblocking_inline_context(|| {
                     assert!(
                         !srv.should_spawn_static_task(),
-                        "dedicated worker loop must never spawn SharedInline static task"
+                        "dedicated worker loop must not spawn SharedInline static task"
                     );
                 });
             }
@@ -26265,7 +26243,7 @@ mod fix_round2_tests {
                 assert_eq!(resp.status(), StatusCode::OK);
                 assert_eq!(
                     resp.into_body().collect().await?.to_bytes().as_ref(),
-                    b"p1a-static-body"
+                    b"root-policy-body"
                 );
                 assert_eq!(
                     test_static_spawned_count(),
@@ -26314,7 +26292,7 @@ mod fix_round2_tests {
                     assert_eq!(hit_resp.status(), StatusCode::OK);
                     assert_eq!(
                         hit_resp.into_body().collect().await?.to_bytes().as_ref(),
-                        b"p1a-static-body"
+                        b"root-policy-body"
                     );
                     assert_eq!(
                         test_static_spawned_count(),
@@ -26332,7 +26310,7 @@ mod fix_round2_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn p1_c_kernel_outside_5_12_to_6_11_skips_openat2_probe() {
+    fn kernel_outside_5_12_to_6_11_skips_openat2_probe() {
         let _lock = fast_lookup_tests::latch_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -26359,7 +26337,7 @@ mod fix_round2_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn p1_3_root_policy_probe_skipped_outside_nowait_kernel_range_and_when_disabled()
+    fn root_policy_probe_skipped_outside_nowait_kernel_range_and_when_disabled()
     -> Result<(), Box<dyn std::error::Error>> {
         let _lock = fast_lookup_tests::latch_test_lock()
             .lock()
@@ -26372,7 +26350,7 @@ mod fix_round2_tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-p13-rootprobe-{}-{nanos}",
+            "miraserve-rootprobe-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir)?;
@@ -26437,7 +26415,7 @@ mod fix_round2_tests {
         Ok(())
     }
 
-    /// Exhaustive oracle comparing the zero-alloc borrowed fast path in `sanitize_request_path`
+    /// Exhaustive oracle comparing the borrowed path in `sanitize_request_path`
     /// against a verbatim copy of `416f01f`'s `PathBuf`-allocating implementation across normal,
     /// dotfile, `.well-known`, traversal, empty/dot-segment, percent-encoded, NUL, and backslash
     /// inputs.
@@ -26576,7 +26554,7 @@ mod fix_round2_tests {
     /// hint such as `usize::MAX` to `with_extra_response_headers` must never panic on any response
     /// path (uncached/cached 200 and 304).
     #[tokio::test]
-    async fn oversized_extra_response_headers_hint_never_panics()
+    async fn oversized_extra_response_headers_hint_succeeds()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir =
             std::env::temp_dir().join(format!("miraserve-static-max-hint-{}", std::process::id()));
@@ -26622,7 +26600,7 @@ mod fix_round2_tests {
     /// `If-Modified-Since`, and must still honour Unix `ETag` / `If-None-Match` and `Range`.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn pre_epoch_and_far_future_mtime_never_panic_fresh_or_cached()
+    async fn pre_epoch_and_far_future_mtime_succeed_fresh_or_cached()
     -> Result<(), Box<dyn std::error::Error>> {
         use http_body_util::BodyExt as _;
         use std::time::{Duration, UNIX_EPOCH};
@@ -26666,7 +26644,7 @@ mod fix_round2_tests {
         {
             // Hold the shared test locks in canonical order (`PUBLISHED_TEST_LOCK` before
             // `OPENAT2_TEST_LOCK`) so `FileCache` calls never race against
-            // `r3_cache_off_zero_clock_reads_and_zero_cache_calls` or `openat2` latch toggles.
+            // `cache_off_zero_clock_reads_and_zero_cache_calls` or `openat2` latch toggles.
             let _cred_lock = super::PUBLISHED_TEST_LOCK.read().await;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let _openat2_lock = super::OPENAT2_TEST_LOCK.read().await;
@@ -26683,7 +26661,7 @@ mod fix_round2_tests {
             std::fs::write(&pre_file, payload)?;
             let pre_mtime = UNIX_EPOCH
                 .checked_sub(Duration::from_secs(86_400 * 30))
-                .ok_or("platform cannot represent pre-1970 SystemTime")?;
+                .ok_or("platform does not represent pre-1970 SystemTime")?;
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&pre_file)?

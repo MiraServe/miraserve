@@ -198,13 +198,13 @@ fn expand_caddy_snippet_lines(
             }
             if *total_expansions >= MAX_CADDY_SNIPPET_EXPANSIONS {
                 *overflow_error = Some(format!(
-                    "Caddyfile line {line_no}: snippet expansion count exceeded safety limit of {MAX_CADDY_SNIPPET_EXPANSIONS} expansions (R7-MIG-8)"
+                    "Caddyfile line {line_no}: snippet expansion count exceeded safety limit of {MAX_CADDY_SNIPPET_EXPANSIONS} expansions"
                 ));
                 return;
             }
             if out.len().saturating_add(body.len()) > MAX_CADDY_EXPANDED_LINES {
                 *overflow_error = Some(format!(
-                    "Caddyfile line {line_no}: expanded Caddyfile exceeded safety limit of {MAX_CADDY_EXPANDED_LINES} lines (R7-MIG-17)"
+                    "Caddyfile line {line_no}: expanded Caddyfile exceeded safety limit of {MAX_CADDY_EXPANDED_LINES} lines"
                 ));
                 return;
             }
@@ -236,7 +236,7 @@ fn expand_caddy_snippet_lines(
         }
         if out.len() >= MAX_CADDY_EXPANDED_LINES {
             *overflow_error = Some(format!(
-                "Caddyfile line {line_no}: expanded Caddyfile exceeded safety limit of {MAX_CADDY_EXPANDED_LINES} lines (R7-MIG-17)"
+                "Caddyfile line {line_no}: expanded Caddyfile exceeded safety limit of {MAX_CADDY_EXPANDED_LINES} lines"
             ));
             return;
         }
@@ -676,7 +676,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     Some(line_no),
                     label.clone(),
                     format!(
-                        "Caddy `file_server {{ {safe_sub} ... }}` changes which files are served (for example `hide` withholds listed files) and cannot be auto-translated; affected routes withheld"
+                        "Caddy `file_server {{ {safe_sub} ... }}`: Port this directive's access policy before deployment."
                     ),
                 );
                 match fs_pattern {
@@ -712,9 +712,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     doc.push_security_downgrade(
                         Some(line_no),
                         "header",
-                        format!(
-                            "Caddy `header` setting `{directive}` cannot be auto-translated ({reason}); affected routes withheld"
-                        ),
+                        format!("Caddy `header` `{directive}`: {reason}"),
                     );
                     if let Some(handle) = current_handle.as_mut() {
                         handle.blocked_by_security = true;
@@ -810,7 +808,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                                     Some(line_no),
                                     "reverse_proxy.header_down",
                                     format!(
-                                        "Caddy `reverse_proxy {{ header_down {hdr_name} }}` cannot be auto-translated ({reason}); affected route withheld"
+                                        "Caddy `reverse_proxy {{ header_down {hdr_name} }}`: {reason}"
                                     ),
                                 );
                                 if let Some(handle) = current_handle.as_mut() {
@@ -840,7 +838,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                                 Some(line_no),
                                 "reverse_proxy.transport",
                                 format!(
-                                    "Caddy `reverse_proxy {{ transport {proto} }}` cannot be auto-translated safely; affected route withheld"
+                                    "Caddy `reverse_proxy {{ transport {proto} }}`: configure upstream transport settings before deployment."
                                 ),
                             );
                             if let Some(handle) = current_handle.as_mut() {
@@ -912,7 +910,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                             Some(line_no),
                             format!("reverse_proxy.{safe_sub}"),
                             format!(
-                                "Caddy `reverse_proxy` sub-directive `{safe_sub}` cannot be auto-translated safely; affected route withheld"
+                                "Caddy `reverse_proxy` sub-directive `{safe_sub}`: port this reverse-proxy option before deployment."
                             ),
                         );
                         if let Some(handle) = current_handle.as_mut() {
@@ -977,7 +975,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                                 Some(line_no),
                                 "php_fastcgi.split",
                                 format!(
-                                    "Caddy `php_fastcgi {{ split {} }}` uses an unsupported split pattern; affected routes withheld to prevent serving PHP source",
+                                    "Caddy `php_fastcgi {{ split {} }}`: Configure the FastCGI route for this source scope before deployment.",
                                     args.join(" ")
                                 ),
                             );
@@ -1020,7 +1018,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                             Some(line_no),
                             format!("php_fastcgi.{safe_sub}"),
                             format!(
-                                "Caddy `php_fastcgi` sub-directive `{safe_sub}` cannot be auto-translated safely; affected routes withheld"
+                                "Caddy `php_fastcgi` sub-directive `{safe_sub}`: port this FastCGI option before deployment."
                             ),
                         );
                         if let Some(handle) = current_handle.as_mut() {
@@ -1051,7 +1049,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 doc.push_security_downgrade(
                     Some(line_no),
                     "tls.client_auth",
-                    "Caddy `tls { client_auth ... }` enforces mTLS; configure MiraServe `client-ca` manually before exposing this site",
+                    "Caddy `tls { client_auth ... }`: Configure MiraServe `client-ca` before deployment.",
                 );
             }
             brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
@@ -1064,7 +1062,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 Some(line_no),
                 directive,
                 format!(
-                    "Caddy named matcher '{directive}' cannot be auto-translated; routes referencing it will be withheld"
+                    "Caddy named matcher '{directive}': Configure this matcher on the affected routes before deployment."
                 ),
             );
             if opens > closes {
@@ -1089,7 +1087,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 Some(line_no),
                 directive,
                 format!(
-                    "Caddy `{directive} {first_arg}` relies on named matcher '{first_arg}'; route/block withheld to avoid widening access"
+                    "Caddy `{directive} {first_arg}` (matcher '{first_arg}'): Port this directive's access policy before deployment."
                 ),
             );
             if let Some(handle) = current_handle.as_mut() {
@@ -1126,7 +1124,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 doc.push_security_downgrade(
                     Some(line_no),
                     directive,
-                    "Caddy path matcher is neither an exact path nor a `/prefix/*` pattern and cannot be translated without widening it; block withheld",
+                    "Caddy path matcher: Configure the request matcher for this route before deployment.",
                 );
                 current_site.add_blocked_location(
                     normalize_route_pattern(pat_raw),
@@ -1176,7 +1174,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 Some(line_no),
                 directive,
                 format!(
-                    "Caddy directive `{directive} {matcher_arg}` may enforce authentication/WAF/access control and cannot be auto-translated; affected routes withheld"
+                    "Caddy `{directive} {matcher_arg}`: Port this directive's access policy before deployment."
                 ),
             );
             if let Some(handle) = current_handle.as_mut() {
@@ -1204,9 +1202,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
             doc.push_security_downgrade(
                 Some(line_no),
                 directive,
-                format!(
-                    "Caddy blocking directive `{line}` cannot be auto-translated; affected routes withheld"
-                ),
+                format!("Caddy `{line}`: Port this directive's access policy before deployment."),
             );
             if let Some(handle) = current_handle.as_mut() {
                 handle.blocked_by_security = true;
@@ -1283,9 +1279,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     && (first.starts_with('/') || first == "*")
                 {
                     if let Some(p) = caddy_path_pattern(first) {
-                        // Inside a `handle`, the request already had to match the handle's
-                        // matcher. The route must satisfy BOTH: an inner matcher broader than
-                        // the handle must not widen it.
+                        // Inside a handle, the route uses the intersection of the handle and request matchers.
                         let scope = current_handle.as_ref().map(|h| h.pattern.as_str());
                         if let Some(both) =
                             scope.map_or_else(|| Some(p.clone()), |h| caddy_intersect(h, &p))
@@ -1311,7 +1305,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     doc.push_security_downgrade(
                         Some(line_no),
                         "reverse_proxy",
-                        "Caddy `reverse_proxy` path matcher is neither an exact path nor a `/prefix/*` pattern and cannot be translated without widening it; affected routes withheld",
+                        "Caddy `reverse_proxy` path matcher: Configure the request matcher for this route before deployment.",
                     );
                     current_site.add_blocked_location(
                         pattern.clone(),
@@ -1376,7 +1370,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     .get_or_insert(line_no);
                 // Parse Caddy's optional leading matcher
                 // (`php_fastcgi [<matcher>] <upstreams...>`) AND refuse any non-root matcher or
-                // non-root enclosing `handle`/`handle_path`/`route` so `php_fastcgi` never widens
+                // non-root enclosing `handle`/`handle_path`/`route` so scoped `php_fastcgi` is not mapped
                 // to site-wide `*.php` or parses `/blog/*` as `tcp:///blog/*`!
                 let (matcher_opt, target_raw) = match args.first().copied() {
                     Some(first)
@@ -1403,7 +1397,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                         Some(line_no),
                         "php_fastcgi",
                         format!(
-                            "Caddy `php_fastcgi` scoped to '{scope_desc}' cannot be faithfully translated to site-wide `*.php` without widening PHP execution; affected routes withheld"
+                            "Caddy `php_fastcgi` scoped to '{scope_desc}': Configure the FastCGI route for this source scope before deployment."
                         ),
                     );
                     if let Some(handle) = current_handle.as_mut() {
@@ -1488,7 +1482,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 doc.push_security_downgrade(
                     Some(line_no),
                     "file_server",
-                    "Caddy `file_server` with a request matcher serves only the matched paths; MiraServe's document-root fallback would serve everything, so the site is withheld",
+                    "Configure the file_server request matcher explicitly before deployment.",
                 );
                 current_site.block_site(Some(line_no), "file_server (matcher)");
                 if opens > closes {
@@ -1632,9 +1626,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                                 doc.push_security_downgrade(
                                     Some(line_no),
                                     "header",
-                                    format!(
-                                        "Caddy `header {hdr_name}` cannot be auto-translated ({reason}); affected routes withheld"
-                                    ),
+                                    format!("Caddy `header {hdr_name}`: {reason}"),
                                 );
                                 if let Some(handle) = current_handle.as_mut() {
                                     handle.blocked_by_security = true;
@@ -1702,7 +1694,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                         Some(line_no),
                         directive,
                         format!(
-                            "Caddy `{directive}` inside a `handle` block changes what that block serves and cannot be auto-translated; block withheld"
+                            "Caddy `{directive}` inside a `handle` block: Port this directive's access policy before deployment."
                         ),
                     );
                 } else if first.starts_with('/') && has_target {
@@ -1723,7 +1715,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                         Some(line_no),
                         directive,
                         format!(
-                            "Caddy `{directive}` with a named or catch-all matcher changes what the site serves and cannot be auto-translated; site withheld"
+                            "Caddy `{directive}` with a named or catch-all matcher: Port this directive's access policy before deployment."
                         ),
                     );
                 } else if directive == "rewrite" {
@@ -1731,7 +1723,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                     doc.push_security_downgrade(
                         Some(line_no),
                         directive,
-                        "Caddy `rewrite` without a path matcher rewrites every request and cannot be auto-translated; site withheld",
+                        "Caddy `rewrite` without a path matcher: Configure the request matcher for this route before deployment.",
                     );
                 } else {
                     current_site.whole_site_redirect = Some((Some(line_no), directive.to_owned()));
@@ -1746,7 +1738,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                         Some(line_no),
                         other,
                         format!(
-                            "Unknown Caddy block directive '{other} {{ ... }}' may guard access/routing and cannot be auto-translated; block withheld"
+                            "Caddy block '{other} {{ ... }}': Port this directive's access policy before deployment."
                         ),
                     );
                     if let Some(handle) = current_handle.as_mut() {
@@ -1769,7 +1761,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                         Some(line_no),
                         safe_dir.clone(),
                         format!(
-                            "Caddy directive '{safe_dir}' is not translated and is not known to be inert; affected routes withheld because it may change what is served or who may reach it"
+                            "Caddy directive '{safe_dir}': Port this directive's access policy before deployment."
                         ),
                     );
                     if let Some(handle) = current_handle.as_mut() {
@@ -1798,7 +1790,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
     doc
 }
 
-/// Translates a Caddy path matcher into a MiraServe route pattern without widening it.
+/// Translates an exact or `/prefix/*` Caddy path matcher into a MiraServe route pattern.
 ///
 /// Caddy matches a path without `*` EXACTLY, so `/` is the homepage only and `/admin` is that
 /// one path. `/prefix/*` is a prefix. Other glob shapes (`/foo*`, `*.php`, `/a/*/b`) have no
@@ -2015,8 +2007,7 @@ fn is_literal_dotfile_hide_entry(entry: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case(".well-known"))
 }
 
-/// Caddy site directives that only affect logging, compression, tracing or request metadata.
-/// Dropping one never changes WHO may reach a path or WHAT a path serves.
+/// Directives the importer skips in this scope.
 fn is_caddy_inert_directive(lower: &str) -> bool {
     matches!(
         lower,

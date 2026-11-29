@@ -77,9 +77,6 @@ pub(crate) fn keyd_socket_whitespace_reason(raw: &str) -> Option<String> {
 }
 
 /// Maximum permitted KDL block (`{ ... }`) or block-comment (`/* ... */`) nesting depth.
-///
-/// Defends against recursive-descent parser stack-overflow DoS on hostile inputs
-/// (Threat Model T1). Legitimate MiraServe configs have nesting depth <= 5.
 const MAX_KDL_NESTING_DEPTH: usize = 32;
 
 /// Parses a KDL configuration string into a [`ParsedDocument`].
@@ -4451,14 +4448,9 @@ fn is_valid_http_header_name(name: &str) -> bool {
 /// Maximum consecutive or unmatched stray `/-` tokens permitted before rejecting as hostile input.
 const MAX_SLASH_DASH_CHAIN: usize = 32;
 
-/// Linear-time, constant-stack pre-flight guard against oversized inputs and recursive
-/// parser stack overflows from deeply nested `{ ... }` blocks, `/* ... */` comments,
-/// KDL v1/v2 raw or multiline strings, non-LF line terminators, or hostile token chains.
-///
-/// Neutralizes valid outer `/* ... */` block-comment spans to byte-length-preserving ASCII
-/// spaces (keeping `\n`/`\r` intact so all `SourceSpan` offsets match `source` 1:1), eliminating
-/// `kdl::commented_block` recursion without rejecting legitimate comments containing >512 `*`/`/`
-/// characters.
+/// Pre-scans KDL input against `MAX_CONFIG_FILE_BYTES`, `MAX_KDL_NESTING_DEPTH`, and
+/// `MAX_SLASH_DASH_CHAIN`, replacing outer `/* ... */` comment spans with ASCII spaces while
+/// preserving `\n` and `\r` bytes.
 #[allow(clippy::too_many_lines)]
 fn preflight_input_safety(source: &str) -> Result<std::borrow::Cow<'_, str>, Box<ConfigIssue>> {
     if (source.len() as u64) > MAX_CONFIG_FILE_BYTES {

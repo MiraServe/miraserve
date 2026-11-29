@@ -218,7 +218,7 @@ pub async fn serve_h3_connection_with_control(
             }
             changed = flood_close_rx.changed() => {
                 if changed.is_ok() && *flood_close_rx.borrow() {
-                    warn!(peer = %peer_addr, "closing HTTP/3 connection after stream reset flood (R2-H3-2)");
+                    warn!(peer = %peer_addr, "closing HTTP/3 connection after a connection limit was reached");
                     send_goaway(&mut conn).await;
                     break;
                 }

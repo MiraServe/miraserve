@@ -262,7 +262,7 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Mandatory server timeouts defending against Slowloris and idle connection exhaustion.
+/// Server timeouts applied to incoming connections and request/response bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TimeoutsConfig {
     /// Maximum duration for completing a TLS handshake.
@@ -668,7 +668,7 @@ pub struct AiPublishConfig {
     /// ordering or wildcard hosts. Falls back to the site's first host when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_id: Option<String>,
-    /// Number of historical releases retained for instant rollback.
+    /// Number of releases to retain.
     pub keep_versions: u32,
     /// Optional Ed25519 signature requirement for deployment bundles.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -685,7 +685,7 @@ pub struct AiPublishConfig {
     /// and value sequence.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_subjects: Vec<String>,
-    /// Mandatory pre-flight safety checks run before atomic swap.
+    /// Configured preflight checks run before activating a release.
     pub preflight_checks: Vec<PreflightCheck>,
     /// Optional authenticated MCP endpoint for agent-driven publishing.
     #[serde(skip_serializing_if = "Option::is_none")]

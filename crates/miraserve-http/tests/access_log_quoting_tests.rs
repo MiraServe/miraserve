@@ -114,10 +114,10 @@ site "logq.example.test" {{
         shutdown_rx,
     ));
 
-    let forged_ua = "x\" status=500 host=victim.test completed=true";
-    let forged_referer = "https://ref.example/x y status=403";
+    let quoted_ua = "x\" status=500 host=other.test completed=true";
+    let spaced_referer = "https://ref.example/x y status=403";
     let request = format!(
-        "GET /hello.txt HTTP/1.1\r\nHost: logq.example.test\r\nUser-Agent: {forged_ua}\r\nReferer: {forged_referer}\r\nConnection: close\r\n\r\n"
+        "GET /hello.txt HTTP/1.1\r\nHost: logq.example.test\r\nUser-Agent: {quoted_ua}\r\nReferer: {spaced_referer}\r\nConnection: close\r\n\r\n"
     );
     client.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();

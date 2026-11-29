@@ -368,8 +368,7 @@ async fn proxies_bidirectional_http_upgrade_tunnel() -> TestResult {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn proxy_blocks_dotdot_traversal_h2c_upgrade_xff_spoofing_and_connection_strip() -> TestResult
-{
+async fn proxy_path_upgrade_and_forwarding_header_policy() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let up_task = tokio::spawn(async move {
@@ -426,7 +425,7 @@ async fn proxy_blocks_dotdot_traversal_h2c_upgrade_xff_spoofing_and_connection_s
     })?;
 
     // 1. Raw `..`, encoded `..%2f`, `%5c`, and `%00` traversal rejected with 400 before upstream,
-    //    while legitimate encoded `%2F` within a segment (GitLab/npm APIs) passes!
+    //    while encoded `%2F` within a segment (GitLab/npm APIs) passes!
     for evil in [
         "/../admin",
         "/api/%2e%2e/secret",
@@ -474,7 +473,7 @@ async fn proxy_blocks_dotdot_traversal_h2c_upgrade_xff_spoofing_and_connection_s
     let text = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
     assert_eq!(
         text, "xff=198.51.100.7|xreal=198.51.100.7|auth=Bearer valid|upg=false|h2s=false",
-        "the spoofed X-Real-IP (127.0.0.1) must be replaced by the real client address"
+        "the client-supplied X-Real-IP (127.0.0.1) must be replaced by the real client address"
     );
 
     up_task.abort();
@@ -491,9 +490,7 @@ impl Body for FailingClientBody {
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(Some(Err(ProxyError::Body(
-            "client slowloris abort".to_owned(),
-        ))))
+        Poll::Ready(Some(Err(ProxyError::Body("client body abort".to_owned()))))
     }
 }
 
@@ -520,8 +517,8 @@ impl Body for SlowUploadBody {
 /// - Slow client upload exceeding `upstream_timeout` succeeds cleanly because the response-header
 ///   deadline begins ONLY after the request body upload finishes.
 #[tokio::test]
-async fn proxy_wave3_client_errors_preserve_health_and_slow_uploads_survive_header_timeout()
--> TestResult {
+async fn proxy_client_errors_preserve_health_and_slow_uploads_survive_header_timeout() -> TestResult
+{
     let up_listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = up_listener.local_addr()?;
     let up_task = tokio::spawn(async move {
@@ -582,7 +579,7 @@ async fn proxy_wave3_client_errors_preserve_health_and_slow_uploads_survive_head
     }
     assert!(
         proxy.pool().select().is_some(),
-        "client upload errors must NEVER eject a healthy backend"
+        "client upload errors must not eject a healthy backend"
     );
 
     // 2. A multi-chunk upload taking 320ms (> 200ms response-header timeout!) MUST
@@ -624,9 +621,9 @@ impl Body for OversizedClientBody {
     }
 }
 
-struct FloodUploadBody(usize);
+struct BurstUploadBody(usize);
 
-impl Body for FloodUploadBody {
+impl Body for BurstUploadBody {
     type Data = Bytes;
     type Error = ProxyError;
 
@@ -646,7 +643,7 @@ impl Body for FloodUploadBody {
 /// upload, and separation of active and passive failure counters (5xx never resets counters).
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round3_proxy_413_stalled_upload_timeout_and_separate_health_counters() -> TestResult {
+async fn proxy_413_stalled_upload_timeout_and_separate_health_counters() -> TestResult {
     // 1. Upstream whose `/health` returns 503 while `/ok` returns 200 and
     //    `/boom` returns 500 — active health probes MUST eject it even under steady 200/500 traffic!
     let app_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -830,7 +827,7 @@ async fn round3_proxy_413_stalled_upload_timeout_and_separate_health_counters() 
     let stalled_req = Request::builder()
         .method(http::Method::POST)
         .uri("/big-upload")
-        .body(FloodUploadBody(64).boxed())?;
+        .body(BurstUploadBody(64).boxed())?;
     let stalled_resp = tokio::time::timeout(
         Duration::from_secs(3),
         stall_proxy.forward(stalled_req, None, "https"),
@@ -851,7 +848,7 @@ async fn round3_proxy_413_stalled_upload_timeout_and_separate_health_counters() 
 /// bounded by `connect_timeout`, and `%uXXXX` / overlong UTF-8 rejection before upstream.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round4_proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> TestResult {
+async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> TestResult {
     // 1. Upstream sends 200 headers + first chunk then stalls forever -> `body_idle_timeout`
     //    must terminate the body stream cleanly and release `backend.in_flight()` back to 0!
     let sse_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -995,7 +992,7 @@ async fn round4_proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_reject
 ///   with the raw percent-encoding intact while UTF-16 surrogates (`%ED%A0%80`) still get 400.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round5_wave4_dead_backend_ejected_under_load_and_legacy_latin1_uri() -> TestResult {
+async fn proxy_dead_backend_ejected_under_load_and_legacy_latin1_uri() -> TestResult {
     // 1. Backend accepts TCP and hangs TLS handshake forever while another request
     //    already holds an `InFlightGuard` (`in_flight() == 2 > 1` during the POST!).
     let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1061,7 +1058,7 @@ async fn round5_wave4_dead_backend_ejected_under_load_and_legacy_latin1_uri() ->
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         proxy.pool().select().is_none(),
-        "R5-PRX-1: dead backend stalling TLS handshake MUST be ejected even when in_flight() > 1"
+        "dead backend stalling TLS handshake MUST be ejected even when in_flight() > 1"
     );
     dead_task.abort();
 
@@ -1118,7 +1115,7 @@ async fn round5_wave4_dead_backend_ejected_under_load_and_legacy_latin1_uri() ->
     assert_eq!(
         std::str::from_utf8(&echoed)?,
         "/files/fichier%E9.pdf",
-        "R5-HTTP-3: legacy Latin-1 percent-escape must reach upstream unmodified"
+        "legacy Latin-1 percent-escape must reach upstream unmodified"
     );
 
     let surrogate_resp = echo_proxy
@@ -1133,7 +1130,7 @@ async fn round5_wave4_dead_backend_ejected_under_load_and_legacy_latin1_uri() ->
     assert_eq!(
         surrogate_resp.status(),
         StatusCode::BAD_REQUEST,
-        "R5-HTTP-3: UTF-16 surrogate must still be rejected with 400"
+        "UTF-16 surrogate must still be rejected with 400"
     );
 
     echo_task.abort();
@@ -1144,8 +1141,7 @@ async fn round5_wave4_dead_backend_ejected_under_load_and_legacy_latin1_uri() ->
 /// prefixes (`\xff, 203.0.113.55`), parses `ip:port` / `[v6]:port` / quoted tokens, and stops peeling
 /// strictly at `unknown` or malformed tokens at their own position.
 #[test]
-fn r6_xff_1_bytewise_xff_parser_preserves_rightmost_ip_past_bad_bytes_and_supports_ports()
--> TestResult {
+fn bytewise_xff_parser_preserves_rightmost_ip_past_bad_bytes_and_supports_ports() -> TestResult {
     let trusted = vec![
         miraserve_config::IpCidr::parse("127.0.0.1/32")?,
         miraserve_config::IpCidr::parse("10.0.0.0/8")?,
@@ -1162,7 +1158,7 @@ fn r6_xff_1_bytewise_xff_parser_preserves_rightmost_ip_past_bad_bytes_and_suppor
     assert_eq!(
         miraserve_proxy::resolve_effective_client_ip(peer, &h_bad, &trusted),
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))),
-        "R6-XFF-1: bad bytes on the left must NOT discard the real client IP on the right"
+        "bad bytes on the left must NOT discard the real client IP on the right"
     );
 
     // 2. `ip:port`, `[v6]:port`, and quoted bracketed IPv6 parse cleanly.
@@ -1176,12 +1172,12 @@ fn r6_xff_1_bytewise_xff_parser_preserves_rightmost_ip_past_bad_bytes_and_suppor
         assert_eq!(
             miraserve_proxy::resolve_effective_client_ip(peer, &h, &trusted),
             Some(expected.parse()?),
-            "R6-XFF-1: failed to parse XFF token {raw}"
+            "failed to parse XFF token {raw}"
         );
     }
 
-    // 3. `unknown` or `\xff` at a hop position stops peeling at THAT position (never trusts forged
-    //    client IPs to its left!).
+    // 3. `unknown` or `\xff` at a hop position stops peeling at that position; entries to its
+    //    left in client-supplied forwarding headers are not used.
     let mut h_unk = http::HeaderMap::new();
     h_unk.insert(
         "x-forwarded-for",
@@ -1208,8 +1204,8 @@ fn r6_xff_1_bytewise_xff_parser_preserves_rightmost_ip_past_bad_bytes_and_suppor
 /// order before appending the peer IP, strips client-supplied `Forwarded`, and overwrites
 /// `X-Real-IP` with the resolved effective client IP.
 #[tokio::test]
-async fn r6_xff_2_trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrites_x_real_ip()
--> TestResult {
+async fn trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrites_x_real_ip() -> TestResult
+{
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -1262,7 +1258,8 @@ async fn r6_xff_2_trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrit
     })?
     .with_trusted_proxy_cidrs(vec![miraserve_config::IpCidr::parse("127.0.0.1/32")?]);
 
-    // Case 1: Two separate XFF lines (HAProxy `option forwardfor` pattern) + spoofed X-Real-IP + Forwarded.
+    // Case 1: Two separate XFF lines from a trusted proxy plus client-supplied forwarding headers
+    // (X-Real-IP and Forwarded).
     let mut req1 = Request::builder().uri("/multi").body(empty_body())?;
     req1.headers_mut()
         .append("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
@@ -1279,15 +1276,15 @@ async fn r6_xff_2_trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrit
     let body1 = String::from_utf8(resp1.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         body1.contains("xff=6.6.6.6, 5.5.5.5, 127.0.0.1"),
-        "R6-XFF-2: expected all XFF lines joined, got:\n{body1}"
+        "expected all XFF lines joined, got:\n{body1}"
     );
     assert!(
         body1.contains("x_real=5.5.5.5"),
-        "R6-XFF-2: expected X-Real-IP overwritten with effective client IP, got:\n{body1}"
+        "expected X-Real-IP overwritten with effective client IP, got:\n{body1}"
     );
     assert!(
         body1.contains("has_fwd=false"),
-        "R6-XFF-2: expected spoofable Forwarded header stripped, got:\n{body1}"
+        "expected untrusted Forwarded header stripped, got:\n{body1}"
     );
 
     // Case 2: Non-UTF-8 prefix in XFF line preserves real IP on the right as `unknown, 5.5.5.5, 127.0.0.1`.
@@ -1303,11 +1300,11 @@ async fn r6_xff_2_trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrit
     let body2 = String::from_utf8(resp2.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         body2.contains("xff=unknown, 5.5.5.5, 127.0.0.1"),
-        "R6-XFF-2: corrupt XFF prefix must preserve valid rightmost hop, got:\n{body2}"
+        "corrupt XFF prefix must preserve valid rightmost hop, got:\n{body2}"
     );
     assert!(
         body2.contains("x_real=5.5.5.5"),
-        "R6-XFF-2: X-Real-IP must resolve to 5.5.5.5 past corrupt prefix, got:\n{body2}"
+        "X-Real-IP must resolve to 5.5.5.5 past corrupt prefix, got:\n{body2}"
     );
 
     task.abort();
@@ -1318,8 +1315,8 @@ async fn r6_xff_2_trusted_peer_joins_all_xff_lines_strips_forwarded_and_overwrit
 /// (`upstream_timeout < connect_timeout`) during a stalled TLS handshake while `in_flight() > 1`,
 /// `was_connecting == true` MUST still record a passive health failure and eject the dead backend!
 #[tokio::test]
-async fn r5_prx_1_connect_stall_under_load_when_response_deadline_fires_first_ejects_backend()
--> TestResult {
+async fn connect_stall_under_load_when_response_deadline_fires_first_ejects_backend() -> TestResult
+{
     let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
     let dead_addr = dead_listener.local_addr()?;
     let dead_task = tokio::spawn(async move {
@@ -1381,7 +1378,7 @@ async fn r5_prx_1_connect_stall_under_load_when_response_deadline_fires_first_ej
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         proxy.pool().select().is_none(),
-        "R5-PRX-1: stalled TLS connect firing response_deadline while in_flight > 1 MUST eject backend"
+        "stalled TLS connect firing response_deadline while in_flight > 1 MUST eject backend"
     );
 
     dead_task.abort();
@@ -1392,7 +1389,7 @@ async fn r5_prx_1_connect_stall_under_load_when_response_deadline_fires_first_ej
 /// `upstream-response-timeout` on an established connection return `504` and MUST NOT eject the
 /// healthy backend (`/up/ok` continues returning `200`, never `503`).
 #[tokio::test]
-async fn r7_prx_1_slow_url_response_timeout_does_not_eject_healthy_backend() -> TestResult {
+async fn slow_url_response_timeout_does_not_eject_healthy_backend() -> TestResult {
     let up_listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = up_listener.local_addr()?;
     let up_task = tokio::spawn(async move {
@@ -1468,7 +1465,7 @@ async fn r7_prx_1_slow_url_response_timeout_does_not_eject_healthy_backend() -> 
     assert_eq!(
         ok_resp.status(),
         StatusCode::OK,
-        "R7-PRX-1: slow URL response-header timeouts must NOT eject a healthy backend"
+        "slow URL response-header timeouts must NOT eject a healthy backend"
     );
 
     up_task.abort();
@@ -1479,7 +1476,7 @@ async fn r7_prx_1_slow_url_response_timeout_does_not_eject_healthy_backend() -> 
 /// double-encoded traversal (`%252e%252e`, `%255c`, `%2500`), and RFC 3629 forbidden bytes
 /// (`%FC`, `%F5..%FF`) with 400 Bad Request before ever forwarding upstream.
 #[tokio::test]
-async fn r7_http_2_proxy_blocks_matrix_param_dotdot_and_double_encoded_traversal() -> TestResult {
+async fn proxy_path_segment_validation() -> TestResult {
     let up_listener = TcpListener::bind("127.0.0.1:0").await?;
     let up_addr = up_listener.local_addr()?;
     let up_task = tokio::spawn(async move {
@@ -1538,7 +1535,7 @@ async fn r7_http_2_proxy_blocks_matrix_param_dotdot_and_double_encoded_traversal
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
-            "R7-HTTP-2/R6-HTTP-2: proxy must reject '{bad}' with 400"
+            "proxy must reject '{bad}' with 400"
         );
     }
 
@@ -1550,7 +1547,7 @@ async fn r7_http_2_proxy_blocks_matrix_param_dotdot_and_double_encoded_traversal
 /// own authority. `X-Real-IP` is set to the client address for ordinary (untrusted) peers and a
 /// client-supplied value never passes through.
 #[tokio::test]
-async fn review2_preserve_host_and_x_real_ip_for_untrusted_peers() -> TestResult {
+async fn preserve_host_and_x_real_ip_for_untrusted_peers() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = listener.local_addr()?;
     let upstream_task = tokio::spawn(async move {
@@ -1633,7 +1630,7 @@ async fn review2_preserve_host_and_x_real_ip_for_untrusted_peers() -> TestResult
     for body in [default_body, preserved_body] {
         assert!(
             body.contains("x-real-ip=203.0.113.9 "),
-            "X-Real-IP must be the client address for an untrusted peer, never absent or client-supplied, got: {body}"
+            "X-Real-IP must be the client address for an untrusted peer, not absent or client-supplied, got: {body}"
         );
         assert!(
             body.ends_with("x-forwarded-for=203.0.113.9"),
@@ -1650,12 +1647,13 @@ async fn review2_preserve_host_and_x_real_ip_for_untrusted_peers() -> TestResult
 /// `preserve-host` requests are sent over HTTP/1.1, where `Host` carries the client's host.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn review3_preserve_host_on_http2_capable_tls_upstream_sends_client_host() -> TestResult {
+async fn preserve_host_on_http2_capable_tls_upstream_sends_client_host() -> TestResult {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     let pem = miraserve_tls::generate_dev_cert_pem(&["localhost".to_owned()])?;
-    let dir = std::env::temp_dir().join(format!("miraserve-review3-h2-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("miraserve-preserve-host-h2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let ca_path = dir.join("ca.pem");
@@ -1785,7 +1783,7 @@ async fn review3_preserve_host_on_http2_capable_tls_upstream_sends_client_host()
 /// `allow-upgrades #false` never opens a WebSocket tunnel. The upgrade request is
 /// forwarded as an ordinary request without `Upgrade`/`Connection: upgrade`.
 #[tokio::test]
-async fn review3_allow_upgrades_false_never_forwards_a_websocket_upgrade() -> TestResult {
+async fn allow_upgrades_false_does_not_forward_a_websocket_upgrade() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = listener.local_addr()?;
     let upstream_task = tokio::spawn(async move {
@@ -1865,7 +1863,7 @@ async fn review3_allow_upgrades_false_never_forwards_a_websocket_upgrade() -> Te
 /// with 200 only for the tenant's host and 503 for its own address, so a probe sent with the
 /// backend authority would eject a healthy application.
 #[tokio::test]
-async fn review4_health_probe_uses_configured_host_on_preserve_host_route() -> TestResult {
+async fn health_probe_uses_configured_host_on_preserve_host_route() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = listener.local_addr()?;
     let upstream_task = tokio::spawn(async move {
@@ -1943,7 +1941,7 @@ async fn review4_health_probe_uses_configured_host_on_preserve_host_route() -> T
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn upstream_failover_retries_on_connect_error_ejects_passively_and_never_duplicates_sent_post()
+async fn upstream_failover_retries_on_connect_error_ejects_passively_and_does_not_duplicate_sent_post()
 -> TestResult {
     use http::Method;
     use std::sync::atomic::AtomicUsize;
@@ -2111,7 +2109,7 @@ async fn upstream_failover_retries_on_connect_error_ejects_passively_and_never_d
     assert_eq!(
         live_hits.load(Ordering::Acquire),
         live_hits_before_drop,
-        "POST already sent over an established connection must NEVER be duplicated to backend #2"
+        "POST already sent over an established connection must not be duplicated to backend #2"
     );
 
     drop_task.abort();
@@ -2124,14 +2122,14 @@ async fn upstream_failover_retries_on_connect_error_ejects_passively_and_never_d
 /// request is actively handshaking (`connecting_in_flight() > 0`) on the same backend.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g1_bodyless_post_timeout_with_concurrent_connect_never_replays() -> TestResult {
+async fn bodyless_post_timeout_with_concurrent_connect_does_not_replay() -> TestResult {
     use http::Method;
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::sync::atomic::AtomicUsize;
 
     let pem = miraserve_tls::generate_dev_cert_pem(&["localhost".to_owned()])?;
-    let dir = std::env::temp_dir().join(format!("miraserve-g1-post-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("miraserve-bodyless-post-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let ca_path = dir.join("ca.pem");
@@ -2639,7 +2637,7 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
     });
     tokio::time::timeout(Duration::from_secs(5), cancel_started.notified())
         .await
-        .map_err(|_| "upstream never received first chunk of cancelled H2 upload")?;
+        .map_err(|_| "upstream did not receive first chunk of cancelled H2 upload")?;
     forward_handle.abort();
     drop(cancel_tx);
     tokio::time::timeout(Duration::from_secs(5), cancel_cleaned.notified())

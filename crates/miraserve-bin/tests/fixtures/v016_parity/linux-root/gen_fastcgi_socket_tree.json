@@ -12,12 +12,12 @@
     },
     "check_fs": {
       "exit_code": 0,
-      "stdout": "OK: '<TMPDIR>/conf/gen_fastcgi_socket_tree.kdl' is valid (1 listener(s), 1 site(s), 2 route(s), TLS >= 1.3, PQC: X25519MLKEM768 enabled, 0 warning(s))\nnote: FastCGI Unix socket access for the service account was not tested because the check runs as root (euid 0)\n",
+      "stdout": "OK: '<TMPDIR>/conf/gen_fastcgi_socket_tree.kdl' is valid (1 listener(s), 1 site(s), 2 route(s), TLS >= 1.3, PQC: X25519MLKEM768 enabled, 0 warning(s))\nnote: FastCGI Unix socket access: run the check as the service account (current euid 0)\n",
       "stderr": ""
     },
     "check_fs_strict_json": {
       "exit_code": 0,
-      "stdout": "{\n  \"valid\": true,\n  \"strict\": true,\n  \"source\": \"<TMPDIR>/conf/gen_fastcgi_socket_tree.kdl\",\n  \"summary\": {\n    \"listeners\": 1,\n    \"sites\": 1,\n    \"routes\": 2,\n    \"tls_min_version\": \"1.3\",\n    \"pqc_hybrid\": true,\n    \"warnings\": 0,\n    \"errors\": 0\n  },\n  \"errors\": [],\n  \"warnings\": [],\n  \"notes\": [\n    \"FastCGI Unix socket access for the service account was not tested because the check runs as root (euid 0)\"\n  ]\n}\n",
+      "stdout": "{\n  \"valid\": true,\n  \"strict\": true,\n  \"source\": \"<TMPDIR>/conf/gen_fastcgi_socket_tree.kdl\",\n  \"summary\": {\n    \"listeners\": 1,\n    \"sites\": 1,\n    \"routes\": 2,\n    \"tls_min_version\": \"1.3\",\n    \"pqc_hybrid\": true,\n    \"warnings\": 0,\n    \"errors\": 0\n  },\n  \"errors\": [],\n  \"warnings\": [],\n  \"notes\": [\n    \"FastCGI Unix socket access: run the check as the service account (current euid 0)\"\n  ]\n}\n",
       "stderr": ""
     },
     "check_fs_writable_set": {

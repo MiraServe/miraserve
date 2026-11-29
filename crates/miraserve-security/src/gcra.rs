@@ -47,7 +47,7 @@ struct Prefix48State {
     last_seen_ns: u64,
 }
 
-/// Minimum interval between full expired-key sweeps per shard to prevent O(4096) CPU DoS.
+/// Minimum interval between full expired-key sweeps per shard.
 const SWEEP_COOLDOWN_NS: u64 = 1_000_000_000;
 
 /// Maximum entries sampled during bounded eviction lookup.
@@ -144,8 +144,7 @@ pub struct GcraRateLimiter {
     shards: [Mutex<ShardState>; NUM_SHARDS],
     /// Per-`/48` record of recently seen `/64` networks deciding IPv6 aggregation.
     prefix48_shards: [Mutex<HashMap<u64, Prefix48State>>; NUM_SHARDS],
-    /// Dedicated isolated table for cryptographically verified `AgentId` principals so
-    /// unauthenticated IP floods cannot evict verified agent buckets.
+    /// Separate sharded table for verified `AgentId` buckets.
     agent_shards: [Mutex<ShardState>; NUM_SHARDS],
     /// Dedicated table for `RateLimitKey::Header(_)` buckets with idle retention.
     header_shards: Option<Box<[Mutex<HeaderShardState>; NUM_SHARDS]>>,
@@ -428,8 +427,8 @@ impl GcraRateLimiter {
         now_ns: u64,
         idle_expires_ns: u64,
     ) -> RateLimitDecision {
-        // 1. Enforce isolated per-IP new-key admission FIRST so rejected rotation floods never
-        //    charge the shared IP ceiling or evict active victims from `ip_active_keys`.
+        // 1. Check per-IP new-key admission before charging the shared IP ceiling or updating
+        //    `ip_active_keys`.
         let (admission_decision, _) =
             self.check_digest_in_table_with_params(admission_table, ip_digest, now, self.params);
         if !admission_decision.allowed {
@@ -787,7 +786,7 @@ impl GcraRateLimiter {
             if shard.entries.len() >= MAX_KEYS_PER_SHARD {
                 let throttle_cutoff = now_ns.saturating_add(self.params.delay_tolerance_ns);
                 // Prefer evicting an unthrottled entry first; if all sampled entries are
-                // throttled under a shard-fill flood, evict the entry with the earliest `tat_ns`
+                // throttled when the shard is full, evict the entry with the earliest `tat_ns`
                 // instead of locking out every brand-new client for the entire period!
                 let victim = shard
                     .entries
@@ -896,7 +895,7 @@ impl GcraRateLimiter {
             if shard.entries.len() >= MAX_KEYS_PER_SHARD {
                 let throttle_cutoff = now_ns.saturating_add(params.delay_tolerance_ns);
                 // Prefer evicting an unthrottled entry first to avoid resetting active
-                // throttles; if all sampled entries are throttled (table-fill flood), evict the
+                // throttles; if all sampled entries are throttled (when the table is full), evict the
                 // earliest-expiring sampled entry instead of globally denying all fresh clients!
                 let victim = shard
                     .entries
@@ -1038,7 +1037,7 @@ impl GcraRateLimiter {
                         shard.remove(&key);
                     }
                     // Every tracked /48 is an active rotator. A further unknown /48 arriving
-                    // during such a flood is treated as one client rather than left untracked.
+                    // when the table is full is treated as one client rather than left untracked.
                     None => return true,
                 }
             }

@@ -31,7 +31,7 @@ pub(crate) enum RangeParseResult {
 /// Parses a single `Range: bytes=...` header value against `total_len`.
 ///
 /// Multi-range requests (containing `,`) fall back to serving the full representation,
-/// which is RFC 9110 §14.2 compliant and avoids multipart range amplification DoS.
+/// which is RFC 9110 §14.2 compliant and avoids multipart range expansion.
 #[must_use]
 pub(crate) fn parse_single_byte_range(header_val: &str, total_len: u64) -> RangeParseResult {
     let trimmed = header_val.trim();

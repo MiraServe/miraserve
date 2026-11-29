@@ -929,7 +929,7 @@ site "empty-pub.example" {
             (
                 "E202",
                 Some("sites.0.root"),
-                "site root '' overlaps ai-publish.storage '' and would expose publish metadata/releases",
+                "site root '' overlaps ai-publish.storage ''",
                 None,
             ),
         ],
@@ -2540,7 +2540,7 @@ site "route-multi.example" {
         let errs = expect_validation_errors(load_file_detailed(&cfg))?;
         let canon_cfg_dir = fs::canonicalize(&tmp.path)?;
         let expected_cfg_msg = format!(
-            "site.root '{}' contains the configuration directory '{}' and would expose the config file over HTTP (R7-CFG-1)",
+            "site.root '{}' contains the configuration directory '{}'",
             canon_cfg_dir.display(),
             canon_cfg_dir.display()
         );
@@ -2597,13 +2597,13 @@ site "route-multi.example" {
                 (
                     "E202",
                     Some("sites.1.root"),
-                    "site root '/srv/publish/shared' overlaps ai-publish.storage '/srv/publish/shared' and would expose publish metadata/releases",
+                    "site root '/srv/publish/shared' overlaps ai-publish.storage '/srv/publish/shared'",
                     None,
                 ),
                 (
                     "E202",
                     Some("sites.2.root"),
-                    "site root '/srv/publish/only-padded' overlaps ai-publish.storage '/srv/publish/only-padded ' and would expose publish metadata/releases",
+                    "site root '/srv/publish/only-padded' overlaps ai-publish.storage '/srv/publish/only-padded '",
                     None,
                 ),
             ],

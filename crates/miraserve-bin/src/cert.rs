@@ -49,17 +49,17 @@ pub(crate) enum CertCommand {
         force: bool,
     },
 
-    /// Generate an RFC 9849 Encrypted Client Hello (ECH) X25519 HPKE config and DNS HTTPS record.
+    /// Report the status of ECH configuration generation.
     EchGenerate {
-        /// Public outer SNI DNS hostname advertised in the RFC 9849 `ECHConfig` (e.g. `edge.example.com`).
+        /// Reserved public name.
         #[arg(long, default_value = "edge.example.com")]
         public_name: String,
 
-        /// Automatic key rotation cadence in seconds (defaults to 3600s / 1h).
+        /// Reserved rotation interval in seconds.
         #[arg(long, default_value_t = 3600)]
         rotate_secs: u64,
 
-        /// Output format (`text` or `json`).
+        /// Reserved output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -204,11 +204,6 @@ fn run_ech_generate(public_name: &str, rotate_secs: u64, format: OutputFormat) -
     let _ = (public_name, rotate_secs, format);
     // Return failure without emitting an ECH DNS record.
     let mut stderr = io::stderr().lock();
-    let _ = writeln!(
-        stderr,
-        "error: `miraserve cert ech-generate` is disabled because server-side ECH decryption is \
-         not yet supported by rustls 0.23; refusing to print a DNS HTTPS ECH record that the \
-         server cannot decrypt"
-    );
+    let _ = writeln!(stderr, "error: refusing to print a DNS HTTPS ECH record");
     ExitCode::FAILURE
 }

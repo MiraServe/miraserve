@@ -16,7 +16,7 @@
 //! stream that waits its turn there is not stalled. Blocked time is subtracted exactly
 //! ([`TransportWriteState`]); writable time always adds up, however the two alternate.
 //!
-//! Bodies are cut into pieces ([`in_pieces`], sized by [`piece_bytes`]) before the accounting
+//! Bodies are cut into pieces ([`in_pieces_pipe`], sized by [`piece_bytes`]) before the accounting
 //! wrappers see them, so that a slow but acceptable client completes a piece well inside the
 //! deadline and a buffered body is not counted as delivered while most of it is still here.
 
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_that_keeps_moving_never_expires() {
+    async fn stream_that_keeps_moving_does_not_expire() {
         let registry = H2StallRegistry::new();
         let payload = Bytes::from(vec![1_u8; PIECE * 3]);
         let mut body = registry.guard(in_pieces(full_http_body(payload), PIECE));

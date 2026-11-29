@@ -168,7 +168,7 @@ async fn enforces_cap_std_symlink_confinement_traversal_and_dotfile_denial() -> 
     fs::write(&outside_secret, b"TOP_SECRET_HOST_FILE")?;
 
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_secret, docroot.join("escape.txt"))?;
+    std::os::unix::fs::symlink(&outside_secret, docroot.join("outside-link.txt"))?;
 
     let server = StaticServer::open(
         &docroot,
@@ -178,7 +178,7 @@ async fn enforces_cap_std_symlink_confinement_traversal_and_dotfile_denial() -> 
         },
     )?;
 
-    // Legitimate file works
+    // Normal file works
     let ok = server
         .serve(&Method::GET, "/ok.txt", &HeaderMap::new())
         .await;
@@ -207,7 +207,7 @@ async fn enforces_cap_std_symlink_confinement_traversal_and_dotfile_denial() -> 
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "dotfile '{dot}' leaked"
+            "dotfile '{dot}' returned non-404"
         );
     }
 
@@ -215,12 +215,12 @@ async fn enforces_cap_std_symlink_confinement_traversal_and_dotfile_denial() -> 
     #[cfg(unix)]
     {
         let escape = server
-            .serve(&Method::GET, "/escape.txt", &HeaderMap::new())
+            .serve(&Method::GET, "/outside-link.txt", &HeaderMap::new())
             .await;
         assert_eq!(
             escape.status(),
             StatusCode::NOT_FOUND,
-            "cap-std MUST block symlink escape outside docroot"
+            "cap-std must reject symlink outside docroot"
         );
     }
 
@@ -431,7 +431,7 @@ async fn blocks_trailing_slash_on_regular_file_double_decode_and_dotfile_symlink
         tmp.path.join(".well-known").join("security.txt"),
         b"Contact: mailto:sec@example.com\n",
     )?;
-    fs::write(tmp.path.join(".well-known").join(".env"), b"LEAK=1")?;
+    fs::write(tmp.path.join(".well-known").join(".env"), b"DOTENV=1")?;
     let wk_ok = server
         .serve_canonical(&Method::GET, "/.well-known/security.txt", &HeaderMap::new())
         .await;
@@ -498,11 +498,11 @@ async fn blocks_trailing_slash_on_regular_file_double_decode_and_dotfile_symlink
         "{path}.php".to_owned(),
         "/index.php?{query}".to_owned(),
     ];
-    for attack in ["/secret.php?foo=1", "/secret.php", "/secret"] {
+    for probe in ["/secret.php?foo=1", "/secret.php", "/secret"] {
         match server
             .serve_try_files_canonical_filtered(
                 &Method::GET,
-                attack,
+                probe,
                 Some("k=v"),
                 &HeaderMap::new(),
                 &candidates_with_ext,
@@ -519,7 +519,7 @@ async fn blocks_trailing_slash_on_regular_file_double_decode_and_dotfile_symlink
                 let body = (*resp).into_body().collect().await?.to_bytes();
                 assert!(
                     !body.windows(10).any(|w| w == b"SECRET_SRC"),
-                    "try-files leaked PHP source for {attack} (status {status})"
+                    "try-files returned PHP source for {probe} (status {status})"
                 );
             }
         }
@@ -556,7 +556,7 @@ async fn blocks_trailing_slash_on_regular_file_double_decode_and_dotfile_symlink
     }
 
     // When both `index.php` and `index.html` are configured, skip forbidden `index.php`
-    // and safely serve `index.html`!
+    // and serve `index.html`.
     fs::write(tmp.path.join("index.html"), b"<h1>Safe HTML Index</h1>")?;
     let php_then_html = StaticServer::open(
         &tmp.path,
@@ -593,7 +593,7 @@ async fn blocks_trailing_slash_on_regular_file_double_decode_and_dotfile_symlink
 
 /// POST directory script index and 301 redirect for `/wp-admin` without trailing slash.
 #[tokio::test]
-async fn round3_try_files_post_directory_script_index_and_301_slash_redirect() -> TestResult {
+async fn try_files_post_directory_script_index_and_301_slash_redirect() -> TestResult {
     let tmp = TempDir::new("wp-dir-idx")?;
     fs::create_dir_all(tmp.path.join("wp-admin"))?;
     fs::write(
@@ -707,9 +707,8 @@ async fn round3_try_files_post_directory_script_index_and_301_slash_redirect() -
 /// - Non-ASCII and special-character (`%`, `?`, `#`) directory names emit valid RFC 3986
 ///   percent-encoded `Location` headers on trailing-slash 301 redirects.
 #[tokio::test]
-async fn round4_try_files_redirect_fallback_open_redirect_and_non_ascii_percent_encoding()
--> TestResult {
-    let tmp = TempDir::new("r4-http4-redirect")?;
+async fn try_files_redirect_targets_and_encoding() -> TestResult {
+    let tmp = TempDir::new("try-files-redirect")?;
     fs::create_dir_all(tmp.path.join("app"))?;
     fs::write(tmp.path.join("app").join("index.php"), b"<?php echo 'app';")?;
     fs::create_dir_all(tmp.path.join("caf\u{00e9}"))?;
@@ -823,8 +822,8 @@ async fn round4_try_files_redirect_fallback_open_redirect_and_non_ascii_percent_
 /// `.php`, `.phtml`, `.phar`, and `.phps` (direct files, directory index `index.php`, and
 /// symlinks), while `exists_regular_file` still returns `true` for FastCGI verification.
 #[tokio::test]
-async fn round5_default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> TestResult {
-    let dir = TempDir::new("r5-default-php")?;
+async fn default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> TestResult {
+    let dir = TempDir::new("default-php")?;
     let root = &dir.path;
     fs::write(root.join("index.html"), b"<h1>Safe HTML</h1>")?;
     fs::write(root.join("index.php"), b"<?php echo 'SECRET_INDEX'; ?>")?;
@@ -852,12 +851,12 @@ async fn round5_default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> T
         assert_ne!(
             resp.status(),
             StatusCode::OK,
-            "default StaticServer must NEVER serve {path} as static text (R5-MIG-1)"
+            "default StaticServer must not serve {path} as static text"
         );
         let body = resp.into_body().collect().await?.to_bytes();
         assert!(
             !body.windows(5).any(|w| w == b"<?php"),
-            "PHP source leaked on {path}!"
+            "PHP source returned on {path}"
         );
     }
 
@@ -877,19 +876,18 @@ async fn round5_default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> T
 /// symlinks (`d1.txt -> d2.txt -> .env`), while continuing to serve benign compressed files
 /// (`app.js.gz`) and multi-hop symlinks to regular static content.
 #[tokio::test]
-async fn r6_sta_1_blocks_extended_php_extensions_compressed_copies_and_multihop_symlinks()
--> TestResult {
-    let dir = TempDir::new("r6-sta-1")?;
+async fn blocks_extended_php_extensions_compressed_copies_and_multihop_symlinks() -> TestResult {
+    let dir = TempDir::new("ext-php-symlinks")?;
     let root = &dir.path;
     fs::write(root.join("public.txt"), b"hello-static")?;
     fs::write(root.join("app.js.gz"), b"fake-gzip-js")?;
     fs::write(root.join(".env"), b"DB_PASS=secret")?;
     fs::write(root.join("secret.php"), b"<?php echo 'SECRET'; ?>")?;
     for ext in ["php5", "php7", "php8", "pht", "phpt", "inc"] {
-        fs::write(root.join(format!("x.{ext}")), b"<?php echo 'LEAK'; ?>")?;
+        fs::write(root.join(format!("x.{ext}")), b"<?php echo 'SCRIPT'; ?>")?;
     }
     for compressed in ["x.php.gz", "x.php.br", "x.php.zst", "x.php5.gz"] {
-        fs::write(root.join(compressed), b"<?php echo 'COMPRESSED_LEAK'; ?>")?;
+        fs::write(root.join(compressed), b"<?php echo 'COMPRESSED_SCRIPT'; ?>")?;
     }
 
     #[cfg(unix)]
@@ -926,7 +924,7 @@ async fn r6_sta_1_blocks_extended_php_extensions_compressed_copies_and_multihop_
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "default static server must refuse {blocked} with 404 (R6-STA-1)"
+            "default static server must refuse {blocked} with 404"
         );
     }
 
@@ -945,7 +943,7 @@ async fn r6_sta_1_blocks_extended_php_extensions_compressed_copies_and_multihop_
             assert_eq!(
                 resp.status(),
                 StatusCode::NOT_FOUND,
-                "multi-hop symlink {blocked_link} must be refused (R6-STA-1)"
+                "multi-hop symlink {blocked_link} must be refused"
             );
         }
 
@@ -967,8 +965,8 @@ async fn r6_sta_1_blocks_extended_php_extensions_compressed_copies_and_multihop_
 /// (`x.php::$DATA`) spellings, symlinks targeting them, and default-denied private keys, backups,
 /// and `composer.json`/`composer.lock` while preserving normal static files.
 #[tokio::test]
-async fn r7_sta_1_blocks_script_backups_secrets_and_windows_ads_trailing_space() -> TestResult {
-    let dir = TempDir::new("r7-sta-1")?;
+async fn blocks_script_backups_secrets_and_windows_ads_trailing_space() -> TestResult {
+    let dir = TempDir::new("script-backups-ads")?;
     let root = &dir.path;
     fs::write(root.join("php-guide.html"), b"<h1>PHP Guide</h1>")?;
     fs::write(root.join("app.min.js"), b"console.log(1);")?;
@@ -1023,7 +1021,7 @@ async fn r7_sta_1_blocks_script_backups_secrets_and_windows_ads_trailing_space()
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "R7-STA-1: static server must refuse {req_path} with 404"
+            "static server must refuse {req_path} with 404"
         );
     }
 
@@ -1039,7 +1037,7 @@ async fn r7_sta_1_blocks_script_backups_secrets_and_windows_ads_trailing_space()
             assert_eq!(
                 resp.status(),
                 StatusCode::NOT_FOUND,
-                "R7-STA-1/R7-STA-2: static server must refuse {special} with 404"
+                "static server must refuse {special} with 404"
             );
         }
     }
@@ -1058,9 +1056,9 @@ async fn r7_sta_1_blocks_script_backups_secrets_and_windows_ads_trailing_space()
 /// a `:` in a Unix filename does not hide the rest of the name from the rules.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn r8_sta_1_script_extension_token_rule_blocks_every_separator_and_keeps_rendered_assets()
--> TestResult {
-    let dir = TempDir::new("r8-sta-1")?;
+async fn script_extension_token_rule_blocks_every_separator_and_keeps_rendered_assets() -> TestResult
+{
+    let dir = TempDir::new("script-ext-tokens")?;
     let root = &dir.path;
 
     let blocked_files = [
@@ -1148,7 +1146,7 @@ async fn r8_sta_1_script_extension_token_rule_blocks_every_separator_and_keeps_r
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "R8-STA-1/4: static server must refuse {name:?} ({req_path}) with 404"
+            "static server must refuse {name:?} ({req_path}) with 404"
         );
     }
     #[cfg(unix)]
@@ -1184,7 +1182,7 @@ async fn r8_sta_1_script_extension_token_rule_blocks_every_separator_and_keeps_r
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "R8-STA-2: static server must refuse {special} with 404"
+            "static server must refuse {special} with 404"
         );
     }
     for name in allowed_files {
@@ -1195,7 +1193,7 @@ async fn r8_sta_1_script_extension_token_rule_blocks_every_separator_and_keeps_r
         assert_eq!(
             resp.status(),
             StatusCode::OK,
-            "R8-STA-3: {req_path} is a legitimate static file and must stay 200"
+            "{req_path} is a normal static file and must stay 200"
         );
     }
     Ok(())
@@ -1243,16 +1241,14 @@ async fn try_files_resolves_script_index_for_the_site_root_like_a_subdirectory()
     Ok(())
 }
 
-/// `read_no_symlink_file` resolves component-by-component from the root directory
-/// descriptor with `O_DIRECTORY | O_NOFOLLOW` so neither static symlinked ancestors nor concurrent
-/// ancestor directory renames/symlink swaps can ever read another tenant's file.
+/// Checks the returned file while an ancestor directory is exchanged.
 #[cfg(unix)]
 #[test]
-fn g2_read_no_symlink_file_resists_ancestor_symlink_and_concurrent_swap() -> TestResult {
+fn read_no_symlink_file_resists_ancestor_symlink_and_concurrent_swap() -> TestResult {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let tmp = TempDir::new("g2-ancestor-race")?;
+    let tmp = TempDir::new("ancestor-swap")?;
     let tenant_a_real = tmp.path.join("tenant-a-real");
     let tenant_b = tmp.path.join("tenant-b");
     fs::create_dir_all(tenant_a_real.join("errors"))?;
@@ -1308,7 +1304,7 @@ fn g2_read_no_symlink_file_resists_ancestor_symlink_and_concurrent_swap() -> Tes
                 assert_eq!(
                     bytes.as_slice(),
                     b"TENANT-A-404",
-                    "ancestor swap race MUST NEVER leak another tenant's file"
+                    "ancestor swap must not return another tenant's file"
                 );
                 ok_reads = ok_reads.saturating_add(1);
             }
@@ -1332,9 +1328,9 @@ fn g2_read_no_symlink_file_resists_ancestor_symlink_and_concurrent_swap() -> Tes
 /// symlinked ancestors and leaf symlinks.
 #[cfg(windows)]
 #[test]
-fn g2_windows_read_no_symlink_file_loads_regular_and_rejects_ancestor_or_leaf_symlinks()
--> TestResult {
-    let tmp = TempDir::new("g2-win-reparse")?;
+fn windows_read_no_symlink_file_loads_regular_and_rejects_ancestor_or_leaf_symlinks() -> TestResult
+{
+    let tmp = TempDir::new("win-reparse")?;
     let tenant_a = tmp.path.join("tenant-a");
     let tenant_b = tmp.path.join("tenant-b");
     fs::create_dir_all(tenant_a.join("errors"))?;
@@ -1537,7 +1533,7 @@ async fn compressed_response_cache_follows_file_changes() -> TestResult {
 /// entity tag issued by another server) are conditions that fail, not absent ones: no range is
 /// served on them and the date is not consulted instead.
 #[tokio::test]
-async fn opaque_conditional_headers_never_grant_a_range_or_a_304() -> TestResult {
+async fn opaque_conditional_headers_return_full_200_without_range_or_304() -> TestResult {
     let tmp = TempDir::new("opaque-tags")?;
     fs::write(tmp.path.join("file.bin"), vec![7_u8; 4096])?;
     let server = StaticServer::open(&tmp.path, StaticConfig::default())?;

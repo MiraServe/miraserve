@@ -265,7 +265,7 @@ where
             return Ok(());
         }
         // 3. Sliding-window throughput check against `min_body_rate_bps` (evaluated on arriving
-        //    frames once active streaming wait reaches `grace_period`, excluding legitimate
+        //    frames once active streaming wait reaches `grace_period`, excluding
         //    single pauses `< body_idle_timeout`).
         if total_win_wait < self.grace_period {
             return Ok(());
@@ -434,9 +434,9 @@ where
                             && can_pause_again
                             && next_free_pause <= self.max_total_free_pause
                         {
-                            // Do NOT bill a legitimate discrete
+                            // Do not bill a discrete
                             // pause shorter than `body_idle_timeout` into the active rate window.
-                            // Legitimate uploads whose long-run throughput stays >= `min_body_rate_bps`
+                            // Uploads whose long-run throughput stays >= `min_body_rate_bps`
                             // replenish pause credit via surplus bytes and survive indefinitely;
                             // pause-and-trickle Slowloris peers earn insufficient surplus and still
                             // exhaust `max_total_free_pause` (`2 * body_idle_timeout`).

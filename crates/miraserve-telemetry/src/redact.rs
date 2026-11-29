@@ -103,7 +103,7 @@ pub fn escape_log_controls_cow(input: &str) -> Cow<'_, str> {
 }
 
 /// Escapes ASCII control characters (`< 0x20`, `0x7F`), Unicode Cc controls, and
-/// Unicode line/paragraph separators (`U+2028`, `U+2029`) to prevent log injection.
+/// Unicode line/paragraph separators (`U+2028`, `U+2029`) in log fields.
 #[must_use]
 pub fn escape_log_controls(input: &str) -> String {
     escape_log_controls_cow(input).into_owned()
@@ -119,7 +119,7 @@ pub fn redact_uri_query_cow(path_and_query: &str) -> Cow<'_, str> {
 /// Redacts sensitive values from a URL path + query string (e.g. `"/api?token=abc&q=rust"` -> `"/api?token=[REDACTED]&q=rust"`).
 ///
 /// Handles both `&` and `;` parameter delimiters, percent-encoded keys/values, keyless
-/// secret segments, and escapes control characters to prevent log injection.
+/// secret segments, and escapes control characters in log fields.
 #[must_use]
 pub fn redact_uri_query(path_and_query: &str) -> String {
     redact_url_cow(path_and_query, true).into_owned()
@@ -161,8 +161,7 @@ fn split_authority(path: &str, may_have_authority: bool) -> Option<(Option<&str>
 }
 
 fn redact_url_cow(path_and_query: &str, may_have_authority: bool) -> Cow<'_, str> {
-    // Fast zero-allocation path for queryless/fragmentless URLs with no userinfo, no secret-like
-    // segments, and only printable ASCII bytes.
+    // Return the borrowed URL when it requires no redaction.
     if !path_and_query.contains(['?', '#']) {
         let rest = match split_authority(path_and_query, may_have_authority) {
             Some((scheme, authority, tail)) => {
@@ -788,7 +787,7 @@ mod tests {
         );
         assert!(
             old_large.0 > old_small.0.saturating_mul(80),
-            "expected quadratic ~100x growth on old algorithm: small={}, large={}",
+            "Reference scanner byte-read counts: small={}, large={}",
             old_small.0,
             old_large.0
         );

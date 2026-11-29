@@ -8,7 +8,7 @@ use http::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderName, TE, TRANSFER_EN
 use http::{HeaderMap, Request, StatusCode, Version};
 use miraserve_config::LimitsConfig;
 
-/// Maximum permitted HTTP header count per request to mitigate header-table floods.
+/// Maximum permitted HTTP header count per request.
 const MAX_HEADER_COUNT: usize = 100;
 
 /// Additional RFC 9113 §8.2.2 / RFC 9114 §4.2 forbidden connection-specific header names.
@@ -22,7 +22,7 @@ pub struct SmugglingRejection {
     pub status: StatusCode,
     /// Stable rule identifier (e.g. `"SMUGGLE_CL_TE"`).
     pub rule: &'static str,
-    /// Human-readable rejection reason (safe to log/return).
+    /// Human-readable rejection reason.
     pub reason: &'static str,
 }
 

@@ -1,6 +1,6 @@
 //! Opt-in, time-bounded, memory-bounded in-memory cache for qualifying static file responses.
 //!
-//! # Guarantees
+//! # Behavior
 //! - **Off by default:** sites without `file-cache` never attach a [`FileCache`], so
 //!   their static path takes a single branch (`None`) and runs the unchanged uncached path.
 //! - **Fixed deadline from lookup:** every entry records `expires_at = lookup_started + window`
@@ -18,7 +18,7 @@
 //!   [`Bytes::from_owner`] so body bytes stay charged until the very last clone (including
 //!   in-flight slow-reader frames) is dropped, even after eviction or reload.
 //! - **Read-mostly sharded concurrency & bounded pressure work:** 64 cache-line-aligned shards
-//!   (`std::sync::RwLock`) with DoS-resistant keyed hashing, zero-allocation lookups on hits,
+//!   (`std::sync::RwLock`) with keyed hashing, borrowed-key lookups on hits,
 //!   per-thread cache-line-separated counters summed on scrape, and bounded pressure sweeps
 //!   examining at most one shard and a fixed number of entries. No lock is ever held across an
 //!   `.await` or filesystem I/O.
@@ -565,7 +565,7 @@ pub(crate) enum LookupKind {
     TryFiles,
 }
 
-/// Borrowed view of [`CacheKey`] enabling zero-allocation `HashMap` lookups with `std` only.
+/// Borrowed view of [`CacheKey`] enabling borrowed `HashMap` lookups with `std` only.
 trait KeyParts {
     fn key_parts(&self) -> (u64, LookupKind, u8, &str);
 }
@@ -1858,7 +1858,7 @@ mod unit_tests {
     /// and the expired-entry/replacement write-lock path.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p1_2_clock_sampled_under_shard_lock_for_read_and_replacement() {
+    fn clock_sampled_under_shard_lock_for_read_and_replacement() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         let clock = ManualClock::new();
         let budget = Arc::new(FileCacheBudget::new(1024 * 1024));
@@ -1918,7 +1918,7 @@ mod unit_tests {
         let res = reader.join().ok().flatten();
         assert!(
             res.is_none(),
-            "P1-2: reader waiting past deadline behind shard lock must NOT receive expired entry"
+            "reader waiting past deadline behind shard lock must NOT receive expired entry"
         );
         assert_eq!(cache.entry_count(), 0);
 
@@ -1982,7 +1982,7 @@ mod unit_tests {
         let res2 = reader2.join().ok().flatten();
         assert!(
             res2.is_none(),
-            "P1-2: expired-entry write-lock path must re-sample clock and reject expired replacement"
+            "expired-entry write-lock path must re-sample clock and reject expired replacement"
         );
         assert_eq!(
             cache.entry_count(),
@@ -1995,7 +1995,7 @@ mod unit_tests {
     /// and budget charges real sizes for body, owner, entry, key, headers, and map growth,
     /// returning to exact 0 once swept.
     #[test]
-    fn p1_5_exact_capacity_copy_and_p2_b_real_accounting_with_map_growth() {
+    fn exact_capacity_copy_and_real_accounting_with_map_growth() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         let clock = ManualClock::new();
         let budget = Arc::new(FileCacheBudget::new(1024 * 1024));
@@ -2035,7 +2035,7 @@ mod unit_tests {
         assert_eq!(
             entry.body_capacity,
             entry.body.len(),
-            "P1-5: cached buffer capacity must equal its length (not 128 KiB)"
+            "cached buffer capacity must equal its length (not 128 KiB)"
         );
 
         let idx = cache.shard_index(server_id, LookupKind::Direct, 0, path);
@@ -2051,7 +2051,7 @@ mod unit_tests {
         assert_eq!(
             budget.used_bytes(),
             expected_body + expected_meta + expected_table,
-            "P1-5/P2-b: budget must equal exact body + owner + entry/key/headers + map table"
+            "budget must equal exact body + owner + entry/key/headers + map table"
         );
         drop(entry);
 
@@ -2096,7 +2096,7 @@ mod unit_tests {
     /// Lowering the budget ceiling between load and CAS (deterministic hook) rejects
     /// the reservation and leave `used_bytes == 0`; lowering to 0 disables admissions at once.
     #[test]
-    fn p1_6_limit_lowered_between_load_and_cas_rejects_reservation_and_zero_disables_at_once() {
+    fn limit_lowered_between_load_and_cas_rejects_reservation_and_zero_disables_at_once() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         // Case 1: Limit lowered from 64 KiB to 1 KiB between load and CAS.
         let lowered_budget = Arc::new(FileCacheBudget::new(64 * 1024));
@@ -2107,7 +2107,7 @@ mod unit_tests {
         let res = lowered_budget.try_reserve(4096);
         assert!(
             res.is_none(),
-            "P1-6: reservation must be rolled back when limit lowered between load and CAS"
+            "reservation must be rolled back when limit lowered between load and CAS"
         );
         assert_eq!(lowered_budget.used_bytes(), 0);
 
@@ -2120,7 +2120,7 @@ mod unit_tests {
         let res2 = zeroed_budget.try_reserve(512);
         assert!(
             res2.is_none(),
-            "P1-6: lowering limit to 0 between load and CAS must reject reservation"
+            "lowering limit to 0 between load and CAS must reject reservation"
         );
         assert_eq!(zeroed_budget.used_bytes(), 0);
 
@@ -2153,7 +2153,7 @@ mod unit_tests {
         assert_eq!(
             admit_cache.entry_count(),
             0,
-            "P1-6: lowering limit to 0 must disable in-flight admission publication at once"
+            "lowering limit to 0 must disable in-flight admission publication at once"
         );
         assert_eq!(admit_counters.fills(), 0);
         assert_eq!(admit_budget.used_bytes(), 0);
@@ -2161,7 +2161,7 @@ mod unit_tests {
 
     /// Linux system clock reads `CLOCK_BOOTTIME` directly (counting suspended time).
     #[test]
-    fn p1_7_system_clock_source_and_monotonic_boottime() {
+    fn system_clock_source_and_monotonic_boottime() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         #[cfg(target_os = "linux")]
         {
@@ -2178,7 +2178,7 @@ mod unit_tests {
             let after = read_bt();
             assert!(
                 got >= before && got <= after,
-                "P1-7: Linux CacheClock::System must report CLOCK_BOOTTIME nanos (before={before}, got={got}, after={after})"
+                "Linux CacheClock::System must report CLOCK_BOOTTIME nanos (before={before}, got={got}, after={after})"
             );
         }
         #[cfg(not(target_os = "linux"))]
@@ -2194,7 +2194,7 @@ mod unit_tests {
     /// `PRESSURE_SWEEP_MAX_ENTRIES` entries (never all 64 shards), and striped counters sum
     /// accurately across threads.
     #[test]
-    fn p2_a_bounded_pressure_work_and_striped_counters() {
+    fn bounded_pressure_work_and_striped_counters() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         let clock = ManualClock::new();
         let budget = Arc::new(FileCacheBudget::new(4 * 1024 * 1024));
@@ -2241,11 +2241,11 @@ mod unit_tests {
             .load(Ordering::Relaxed);
         assert_eq!(
             shards_visited, 1,
-            "P2-a: pressure sweep must visit at most 1 shard (never all 64)"
+            "pressure sweep must visit at most 1 shard (not all 64)"
         );
         assert!(
             entries_examined <= PRESSURE_SWEEP_MAX_ENTRIES,
-            "P2-a: pressure sweep examined {entries_examined} > {PRESSURE_SWEEP_MAX_ENTRIES}"
+            "pressure sweep examined {entries_examined} > {PRESSURE_SWEEP_MAX_ENTRIES}"
         );
         assert_eq!(counters.not_cached_budget(), 1);
 
@@ -2292,7 +2292,7 @@ mod unit_tests {
     /// (shard A) AND the full destination shard (shard B).
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p2_a_total_entries_examined_across_retry_and_destination_shard_at_most_32() {
+    fn total_entries_examined_across_retry_and_destination_shard_at_most_32() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         let clock = ManualClock::new();
         let budget = Arc::new(FileCacheBudget::new(8 * 1024 * 1024));
@@ -2372,7 +2372,7 @@ mod unit_tests {
             .load(Ordering::Relaxed);
         assert!(
             examined_case1 <= PRESSURE_SWEEP_MAX_ENTRIES,
-            "P2-a case 1: total entries examined across retry + full dest shard was {examined_case1} > {PRESSURE_SWEEP_MAX_ENTRIES}"
+            "case 1: total entries examined across retry + full dest shard was {examined_case1} > {PRESSURE_SWEEP_MAX_ENTRIES}"
         );
 
         // Case 2: Partial budget used in shard A (20 entries in shard A), remainder (12) in
@@ -2428,7 +2428,7 @@ mod unit_tests {
             .load(Ordering::Relaxed);
         assert_eq!(
             examined_case2, PRESSURE_SWEEP_MAX_ENTRIES,
-            "P2-a case 2: 20 entries in shard A + 12 remaining in shard B must cap at exactly 32"
+            "case 2: 20 entries in shard A + 12 remaining in shard B must cap at exactly 32"
         );
     }
 
@@ -2440,7 +2440,7 @@ mod unit_tests {
     ///    becomes empty and drops its backing table.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p2_b_conservative_table_growth_peak_no_tombstone_refund_and_fail_closed_insert() {
+    fn conservative_table_growth_peak_no_tombstone_refund_and_fail_closed_insert() {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         // Part 3 needs deletions that leave tombstones behind and lower `HashMap::capacity()`
         // far enough to compute fewer buckets. Whether a removal leaves a tombstone depends on
@@ -2483,7 +2483,7 @@ mod unit_tests {
             assert_eq!(
                 cache.entry_count(),
                 0,
-                "P2-b: failed initial table reservation must NOT insert entry"
+                "failed initial table reservation must NOT insert entry"
             );
             assert_eq!(budget.used_bytes(), 0);
             assert_eq!(counters.not_cached_budget(), 1);
@@ -2551,7 +2551,7 @@ mod unit_tests {
             assert_eq!(
                 cache.entry_count(),
                 inserted,
-                "P2-b: growth must reserve FULL new table before insert (delta-only must be refused)"
+                "growth must reserve FULL new table before insert (delta-only must be refused)"
             );
             assert_eq!(budget.used_bytes(), used_before_grow);
             assert!(counters.not_cached_budget() >= 2);
@@ -2570,7 +2570,7 @@ mod unit_tests {
             assert_eq!(
                 budget.used_bytes(),
                 used_before_grow + grow_entry_bytes + delta_only,
-                "P2-b: old table reservation must be released after growth completes"
+                "old table reservation must be released after growth completes"
             );
 
             // 3. Tombstone deletion non-refund: populate shard2 to 128 buckets (112 entries:
@@ -2653,10 +2653,10 @@ mod unit_tests {
             });
             assert!(
                 table_after_deletes >= table_before_deletes,
-                "P2-b: deletions creating tombstones must NOT refund table bytes ({table_after_deletes} < {table_before_deletes})"
+                "deletions creating tombstones must NOT refund table bytes ({table_after_deletes} < {table_before_deletes})"
             );
 
-            // Once all entries expire and are swept, shards become empty and release 100% of bytes.
+            // Once all entries expire and are swept, shards become empty and release all bytes.
             clock.advance(Duration::from_secs(60));
             let _ = cache.sweep_expired();
             assert_eq!(cache.entry_count(), 0);
@@ -2666,18 +2666,18 @@ mod unit_tests {
         }
         assert!(
             exercised,
-            "P2-b: 64 fresh caches never produced tombstones that lower the computed bucket count"
+            "64 fresh caches did not produce tombstones that lower the computed bucket count"
         );
     }
 
-    /// Replacing an existing expired key at a 100% full shard table (`len == capacity`) updates
+    /// Replacing an existing expired key at a completely full shard table (`len == capacity`) updates
     /// the slot in place (`get_mut`) without growing `capacity()` or `allocated_buckets`:
     /// - GET A starts at 0 ms (deadline 100 ms), GET B starts at 50 ms (deadline 150 ms).
     /// - GET A inserts at 60 ms and takes the last available slot (`len == capacity`).
     /// - GET B reaches admission at 110 ms (past A's deadline, before B's deadline).
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn p2_a_r3_replacing_expired_key_at_full_table_never_grows_table() -> Result<(), String> {
+    fn replacing_expired_key_at_full_table_keeps_table_size() -> Result<(), String> {
         let _epoch_guard = crate::CRED_EPOCH_TEST_LOCK.blocking_read();
         let clock = ManualClock::new();
         let budget = Arc::new(FileCacheBudget::new(4 * 1024 * 1024));
@@ -2757,7 +2757,7 @@ mod unit_tests {
         assert_eq!(len_full, inserted);
         assert_eq!(
             len_full, cap_full,
-            "precondition: shard table must be 100% full before expired-key replacement"
+            "precondition: shard table must be completely full before expired-key replacement"
         );
         let used_before = budget.used_bytes();
         let fills_before = counters.fills();
@@ -2790,7 +2790,7 @@ mod unit_tests {
         assert_eq!(len_after1, len_full);
         assert_eq!(
             cap_after1, cap_full,
-            "P2-a: replacing an expired key at a full table MUST NOT grow HashMap::capacity() \
+            "replacing an expired key at a full table MUST NOT grow HashMap::capacity() \
              (before={cap_full}, after={cap_after1})"
         );
         assert_eq!(buckets_after1, buckets_full);
@@ -2850,7 +2850,7 @@ mod unit_tests {
         );
         drop(got_c);
 
-        // Clean expiry releases 100% of bytes.
+        // Clean expiry releases all bytes.
         clock.advance(Duration::from_secs(120));
         let _ = cache.sweep_expired();
         assert_eq!(cache.entry_count(), 0);
@@ -2863,8 +2863,8 @@ mod unit_tests {
     /// refuse to spawn onto a worker loop if no shared runtime handle was captured.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn r1_item5_sweeper_placement_off_worker_loop_and_bounded_tick()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn sweeper_placement_off_worker_loop_and_bounded_tick() -> Result<(), Box<dyn std::error::Error>>
+    {
         use std::sync::atomic::AtomicBool;
         use std::thread::ThreadId;
 
@@ -2930,7 +2930,7 @@ mod unit_tests {
             .map_err(|_| "sweeper did not start on shared runtime within 2s")?;
         assert!(
             !sweeper_on_worker,
-            "file-cache sweeper must never run on a worker loop thread"
+            "file-cache sweeper must not run on a worker loop thread"
         );
         assert_ne!(
             sweeper_tid, worker_tid,
@@ -3019,7 +3019,7 @@ mod unit_tests {
         );
         assert_eq!(removed_first, examined_first);
 
-        // Subsequent ticks advance the cursor and eventually reclaim 100% of expired entries.
+        // Subsequent ticks advance the cursor and eventually reclaim all expired entries.
         let mut total_removed = removed_first;
         for _ in 0..64 {
             let (r, _) = cache_b.sweep_background_tick();

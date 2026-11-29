@@ -2680,7 +2680,7 @@ mod tests {
     /// Ensures `send_reload_signal` keeps one cross-platform 3-parameter signature
     /// across Unix and non-Unix (Windows) targets so platform stubs cannot drift out of sync.
     #[test]
-    fn r6_bld_1_send_reload_signal_has_unified_cross_platform_signature() {
+    fn send_reload_signal_has_unified_cross_platform_signature() {
         let sig_pin: fn(u32, &Path, Option<&str>) -> Result<ReloadAck, ReloadFailure> =
             send_reload_signal;
         let _ = sig_pin;
@@ -2691,13 +2691,13 @@ mod tests {
     /// than falling through and printing another reload's `"OK"`.
     #[cfg(unix)]
     #[test]
-    fn r6_run_1_wait_for_reload_status_fails_when_superseded_by_different_digest()
+    fn wait_for_reload_status_fails_when_superseded_by_different_digest()
     -> Result<(), Box<dyn std::error::Error>> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let status_path = std::env::temp_dir().join(format!(
-            "miraserve-r6-run-1-{}-{nanos}.reload-status",
+            "miraserve-reload-digest-{}-{nanos}.reload-status",
             std::process::id()
         ));
 
@@ -2715,7 +2715,7 @@ mod tests {
         );
         let err = res
             .err()
-            .ok_or("R6-RUN-1: mismatched digest MUST NOT succeed after deadline")?;
+            .ok_or("mismatched digest MUST NOT succeed after deadline")?;
         // Committed, but from the server's own file: reported as such, never as this reload.
         assert!(
             matches!(
@@ -3156,13 +3156,13 @@ mod tests {
     /// target.
     #[cfg(unix)]
     #[test]
-    fn g7_r4_p1_pinned_log_writer_ignores_alias_swap_between_validation_and_open()
+    fn pinned_log_writer_ignores_alias_swap_between_validation_and_open()
     -> Result<(), Box<dyn std::error::Error>> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let base = std::env::temp_dir().join(format!(
-            "miraserve-g7-r4-pinned-writer-{}-{nanos}",
+            "miraserve-pinned-writer-{}-{nanos}",
             std::process::id()
         ));
         let orig_logs = base.join("orig-logs");
@@ -3206,7 +3206,7 @@ mod tests {
         Ok(())
     }
 
-    struct R5Fixture {
+    struct CliLogFixture {
         base: PathBuf,
         #[cfg_attr(not(unix), allow(dead_code))]
         www: PathBuf,
@@ -3224,12 +3224,12 @@ mod tests {
 
     use kdl_test_util::kdl_escape_path;
 
-    fn r5_cli_fixture(tag: &str) -> Result<R5Fixture, Box<dyn std::error::Error>> {
+    fn cli_log_fixture(tag: &str) -> Result<CliLogFixture, Box<dyn std::error::Error>> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let base = fs::canonicalize(std::env::temp_dir())?.join(format!(
-            "miraserve-r5-cli-{tag}-{}-{nanos}",
+            "miraserve-cli-log-{tag}-{}-{nanos}",
             std::process::id()
         ));
         let www = base.join("www");
@@ -3249,8 +3249,8 @@ site "app.example.test" {{
 "#,
             kdl_escape_path(&www)
         );
-        let (cfg, _) = miraserve_config::parse_kdl("r5-cli.kdl", &kdl)?;
-        Ok(R5Fixture {
+        let (cfg, _) = miraserve_config::parse_kdl("cli-log.kdl", &kdl)?;
+        Ok(CliLogFixture {
             base,
             www,
             orig_logs,
@@ -3266,22 +3266,22 @@ site "app.example.test" {{
     /// logs.
     #[cfg(unix)]
     #[test]
-    fn g7_r5_p1_cli_binding_fails_when_alias_moves_after_validation()
+    fn cli_binding_fails_when_alias_moves_after_validation()
     -> Result<(), Box<dyn std::error::Error>> {
         for rotating in [true, false] {
-            let R5Fixture {
+            let CliLogFixture {
                 base,
                 www,
                 orig_logs,
                 cfg_dir,
                 cfg,
-            } = r5_cli_fixture(if rotating { "rot" } else { "plain" })?;
+            } = cli_log_fixture(if rotating { "rot" } else { "plain" })?;
             if rotating
                 && let Some(reason) =
                     miraserve_config::sandbox_tree_rejection(&base.to_string_lossy())
             {
                 eprintln!(
-                    "skipping g7_r5_p1_cli_binding_fails_when_alias_moves_after_validation (rotating=true): temp path '{}' rejected by rotating-log dir validator ({reason})",
+                    "skipping cli_binding_fails_when_alias_moves_after_validation (rotating=true): temp path '{}' rejected by rotating-log dir validator ({reason})",
                     base.display()
                 );
                 let _ = fs::remove_dir_all(&base);
@@ -3335,18 +3335,18 @@ site "app.example.test" {{
     /// re-validate to the SAME canonical directory; an alias redirected in that window fails.
     #[cfg(unix)]
     #[test]
-    fn g7_r5_p1_cli_binding_fails_when_new_directory_alias_is_redirected()
+    fn cli_binding_fails_when_new_directory_alias_is_redirected()
     -> Result<(), Box<dyn std::error::Error>> {
-        let R5Fixture {
+        let CliLogFixture {
             base,
             orig_logs,
             cfg_dir,
             cfg,
             ..
-        } = r5_cli_fixture("created")?;
+        } = cli_log_fixture("created")?;
         if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy()) {
             eprintln!(
-                "skipping g7_r5_p1_cli_binding_fails_when_new_directory_alias_is_redirected: temp path '{}' rejected by rotating-log dir validator ({reason})",
+                "skipping cli_binding_fails_when_new_directory_alias_is_redirected: temp path '{}' rejected by rotating-log dir validator ({reason})",
                 base.display()
             );
             let _ = fs::remove_dir_all(&base);
@@ -3392,11 +3392,11 @@ site "app.example.test" {{
     /// A NON-rotating log beside (not inside) the site root is accepted by the
     /// CLI binding, while the same layout with rotation (directory-wide write grant) is refused.
     #[test]
-    fn g7_r5_p2_non_rotating_log_beside_docroot_binds_but_rotating_is_refused()
+    fn non_rotating_log_beside_docroot_binds_but_rotating_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
-        let R5Fixture {
+        let CliLogFixture {
             base, cfg_dir, cfg, ..
-        } = r5_cli_fixture("beside")?;
+        } = cli_log_fixture("beside")?;
         let cfg_path = cfg_dir.join("miraserve.kdl");
         let ctx = LogBindContext {
             config: &cfg,
@@ -3439,15 +3439,15 @@ site "app.example.test" {{
     /// 3. unchanged reload verification (`find_docroot_pinned_log_overlaps`) succeeds.
     #[cfg(windows)]
     #[test]
-    fn g7_r6_p1_windows_pinned_writer_rotates_locks_ancestors_and_verifies_reload()
+    fn windows_pinned_writer_rotates_locks_ancestors_and_verifies_reload()
     -> Result<(), Box<dyn std::error::Error>> {
-        let R5Fixture {
+        let CliLogFixture {
             base,
             orig_logs,
             cfg_dir,
             cfg,
             ..
-        } = r5_cli_fixture("win-rot")?;
+        } = cli_log_fixture("win-rot")?;
         let nested = orig_logs.join("sub");
         fs::create_dir_all(&nested)?;
         let log_path = nested.join("access.log");
@@ -3682,7 +3682,7 @@ mod nonblocking_runtime_writer_tests {
     /// `inline_work_must_not_block()` is true (both in-task HTTP/2 context AND dedicated worker
     /// loops) so a blocked sink never blocks the emitter, while writing synchronously when false.
     #[test]
-    fn p1_1_nonblocking_runtime_make_writer_offloads_in_context_and_syncs_outside()
+    fn nonblocking_runtime_make_writer_offloads_in_context_and_syncs_outside()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -3720,7 +3720,7 @@ mod nonblocking_runtime_writer_tests {
                 );
                 entered_rx
                     .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| "offloaded diagnostic drainer never entered blocked sink")?;
+                    .map_err(|_| "offloaded diagnostic drainer did not enter blocked sink")?;
 
                 // 2. Inside a dedicated worker-loop thread: also offloads without blocking.
                 {

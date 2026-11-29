@@ -1,8 +1,15 @@
 //! CLI tests for host-filesystem path edge-whitespace rejection.
 //!
-//! Set `MIRASERVE_BASELINE_BIN` to compare exit status, stdout, and stderr with a reference binary.
-//! The two Linux trusted-path cases account for the expected note change and the storage-field W034
-//! diagnostic.
+//! The current-binary tests exercise `check` and `service generate` with clean inputs,
+//! `reload --dry-run` with invalid inputs, and edge-whitespace rejection in `check`,
+//! `reload --dry-run`, and `run`. The tests construct the expected W002 diagnostic and
+//! trusted-paths notes. On Linux they derive expected W034 diagnostics from filesystem
+//! observations. They compare any W035 text and complete JSON warning object between flag-off and
+//! flag-on runs on the same host.
+//!
+//! Reference-binary mode (`MIRASERVE_BASELINE_BIN=/path/to/miraserve`): compares exit status,
+//! stdout, and stderr byte-for-byte between the current binary and the supplied binary for every
+//! clean CLI invocation and the `reload --dry-run` load-error check.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -21,6 +28,890 @@ type CliCase<'a> = (&'a str, Vec<&'a str>, Option<&'a [u8]>);
 
 const EXPECTED_HELP: &str = "verify which directory or file currently holds live data before editing the path; remove leading or trailing whitespace from the configured path";
 const EXPECTED_RESOLVED_HELP: &str = "verify which directory or file currently holds live data before editing the path; remove trailing whitespace from the final directory component before any trailing slash or '.'";
+
+const EXPECTED_W002_MESSAGE: &str = "global TLS min-version is downgraded to 1.2";
+const EXPECTED_W002_HELP: &str =
+    "keep global min-version \"1.3\" and opt in per legacy site via 'tls { compat-tls-1-2 true }'";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const EXPECTED_SCOPE_NOTE: &str =
+    "trusted-paths: selected socket, ACME, rotating-log and publish-store paths";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const EXPECTED_W034_HELP: &str = "keep every ancestor (and exclusive state directory) owned by root or the service account, not group/other-writable, on an ordinary local POSIX filesystem; use absolute paths";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const EXPECTED_W034_HELP_PROD: &str = "set the socket-tree directory owner to root or the service account, or pass --allow-warning W034 if you trust that socket producer (--allow-warning W034 applies to all W034 warnings under --strict)";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const EXPECTED_SYM_BAD: &str = "symbolic link whose own parent or target chain is untrusted";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedW034 {
+    config_path: &'static str,
+    message: String,
+    help: &'static str,
+    location: Option<serde_json::Value>,
+}
+
+fn expected_w002_json_object(location: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "code": "W002",
+        "severity": "warning",
+        "message": EXPECTED_W002_MESSAGE,
+        "path": "server.tls.min-version",
+        "help": EXPECTED_W002_HELP,
+        "location": location,
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn expected_w034_json_object(exp: &ExpectedW034) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("code".to_owned(), serde_json::json!("W034"));
+    obj.insert("severity".to_owned(), serde_json::json!("warning"));
+    obj.insert("message".to_owned(), serde_json::json!(exp.message));
+    obj.insert("path".to_owned(), serde_json::json!(exp.config_path));
+    obj.insert("help".to_owned(), serde_json::json!(exp.help));
+    if let Some(loc) = &exp.location {
+        obj.insert("location".to_owned(), loc.clone());
+    }
+    serde_json::Value::Object(obj)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_local_posix_fs_magic(m: u32) -> bool {
+    const A: [u32; 4] = [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994];
+    const B: [u32; 4] = [0x2FC1_2FC1, 0xF2F5_2010, 0xCA45_1A4E, 0x8584_58F6];
+    const C: [u32; 4] = [0x7371_7368, 0xE0F5_E1E2, 0x3153_464A, 0x5265_4973];
+    A.contains(&m) || B.contains(&m) || C.contains(&m) || m == 0x0001_1954
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_identity_uid_map_text(s: &str) -> bool {
+    s.split_whitespace().eq(["0", "0", "4294967295"])
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_c0_del_c1_char(c: char) -> bool {
+    ('\x00'..='\x1f').contains(&c) || c == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&c)
+}
+
+#[cfg(target_os = "linux")]
+fn fmt_os_for_oracle(s: impl AsRef<std::ffi::OsStr>) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut out = String::with_capacity(s.as_ref().len());
+    for chunk in s.as_ref().as_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                c if is_c0_del_c1_char(c) => out.extend(c.escape_default()),
+                _ => out.push(c),
+            }
+        }
+        for &b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn split_path_segs_for_oracle(raw: &std::ffi::OsStr) -> (bool, Vec<std::ffi::OsString>) {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let bytes = raw.as_bytes();
+    let mut segs = Vec::new();
+    for seg in bytes.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
+        segs.push(std::ffi::OsString::from_vec(seg.to_vec()));
+    }
+    if bytes.ends_with(b"/") && bytes.iter().any(|&b| b != b'/') {
+        segs.push(std::ffi::OsString::from("."));
+    }
+    segs.reverse();
+    (bytes.starts_with(b"/"), segs)
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProbeEnv {
+    suid: Option<u32>,
+    id_ok: bool,
+    overflow_uid: Option<u32>,
+    protected_symlinks: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProbeEnv {
+    fn detect(euid: u32) -> Self {
+        let suid = if euid == 0 { None } else { Some(euid) };
+        let read_u32 = |p: &str| -> Option<u32> { fs::read_to_string(p).ok()?.trim().parse().ok() };
+        let overflow_uid = read_u32("/proc/sys/kernel/overflowuid");
+        let id_ok = overflow_uid.is_some()
+            && fs::read_to_string("/proc/self/uid_map").is_ok_and(|s| is_identity_uid_map_text(&s));
+        let protected_symlinks = read_u32("/proc/sys/fs/protected_symlinks").is_none_or(|v| v != 0);
+        Self {
+            suid,
+            id_ok,
+            overflow_uid,
+            protected_symlinks,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ProbeFail {
+    comp: PathBuf,
+    meta: Option<(u32, u32)>,
+    reason: String,
+    flags: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_fail_stat(path: &Path, st: &rustix::fs::Stat, reason: String, flags: u8) -> ProbeFail {
+    ProbeFail {
+        comp: path.to_path_buf(),
+        meta: Some((st.st_uid, st.st_mode & 0o7777)),
+        reason,
+        flags,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_inspect_fd(
+    env: &LinuxProbeEnv,
+    fd: &rustix::fd::OwnedFd,
+    path: &Path,
+) -> Result<(rustix::fs::Stat, bool), ProbeFail> {
+    let st = rustix::fs::fstat(fd).map_err(|e| ProbeFail {
+        comp: path.to_path_buf(),
+        meta: None,
+        reason: format!("could not be inspected ({e})"),
+        flags: 1,
+    })?;
+    let fs_err = |detail: &str| {
+        Err(probe_fail_stat(
+            path,
+            &st,
+            format!("inspect ownership and mode on the service filesystem ({detail})"),
+            1,
+        ))
+    };
+    if !env.id_ok {
+        return fs_err("identity mapping could not be established");
+    }
+    if env.overflow_uid == Some(st.st_uid) {
+        return fs_err("unmapped overflow uid");
+    }
+    let sf = rustix::fs::fstatfs(fd)
+        .map_err(|e| probe_fail_stat(path, &st, format!("could not be inspected ({e})"), 1))?;
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let magic = sf.f_type as u32;
+    if !is_local_posix_fs_magic(magic) {
+        return fs_err(&format!("filesystem 0x{magic:x}"));
+    }
+    Ok((st, (sf.f_flags & 0x2000) != 0))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_check_node(
+    env: &LinuxProbeEnv,
+    leaf_role: Option<u8>,
+    path: &Path,
+    st: &rustix::fs::Stat,
+) -> Result<bool, ProbeFail> {
+    let ft = rustix::fs::FileType::from_raw_mode(st.st_mode);
+    match (leaf_role, ft) {
+        (Some(1), rustix::fs::FileType::Socket) => return Ok(false),
+        (Some(1), _) => {
+            return Err(probe_fail_stat(
+                path,
+                st,
+                "exists but is not a socket".to_owned(),
+                0,
+            ));
+        }
+        (Some(_), rustix::fs::FileType::Directory) | (None, _) => {}
+        (Some(_), _) => {
+            return Err(probe_fail_stat(
+                path,
+                st,
+                "exists but is not a directory".to_owned(),
+                0,
+            ));
+        }
+    }
+    let uid = st.st_uid;
+    let writable = st.st_mode & 0o022 != 0;
+    let sticky = st.st_mode & 0o1000 != 0;
+    let untrusted = uid != 0 && env.suid != Some(uid);
+    match (leaf_role, env.suid, untrusted, writable) {
+        (Some(2), None, _, _) => Err(probe_fail_stat(
+            path,
+            st,
+            "service uid is unknown. Run as the configured service account".to_owned(),
+            0,
+        )),
+        (Some(2), Some(s), _, _) if uid != s => Err(probe_fail_stat(
+            path,
+            st,
+            format!("ACME directory must be owned by service uid {s} (owned by uid {uid})"),
+            0,
+        )),
+        (Some(0), _, true, false) => Err(probe_fail_stat(
+            path,
+            st,
+            format!("directory is controlled by uid {uid} (the socket producer)"),
+            2,
+        )),
+        (Some(0), _, true, true) => Err(probe_fail_stat(
+            path,
+            st,
+            format!(
+                "group or other writable; directory is controlled by uid {uid} (the socket producer)"
+            ),
+            0,
+        )),
+        (Some(0), _, false, true) => Err(probe_fail_stat(
+            path,
+            st,
+            "group or other writable".to_owned(),
+            0,
+        )),
+        (Some(0 | 2), _, _, false) => Ok(false),
+        (_, _, true, _) => Err(probe_fail_stat(path, st, "owner not trusted".to_owned(), 0)),
+        (_, _, _, true) if leaf_role.is_some() || !sticky => Err(probe_fail_stat(
+            path,
+            st,
+            "group or other writable".to_owned(),
+            0,
+        )),
+        _ => Ok(writable && sticky),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_openat(
+    dir: impl rustix::fd::AsFd,
+    p: impl rustix::path::Arg,
+    extra: rustix::fs::OFlags,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    rustix::fs::openat(
+        dir,
+        p,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC | extra,
+        rustix::fs::Mode::empty(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn wrap_probe_via(via: Option<&Path>, mut fail: ProbeFail) -> ProbeFail {
+    if let Some(link) = via
+        && fail.flags & 1 == 0
+    {
+        fail.reason = format!(
+            "{EXPECTED_SYM_BAD} (via '{}': {})",
+            fmt_os_for_oracle(link),
+            fail.reason
+        );
+    }
+    fail
+}
+
+#[cfg(target_os = "linux")]
+fn build_expected_w034(
+    config_path: &'static str,
+    label: &str,
+    target: &Path,
+    location: Option<serde_json::Value>,
+    fail: ProbeFail,
+) -> ExpectedW034 {
+    let ProbeFail {
+        comp,
+        meta,
+        reason,
+        flags,
+    } = fail;
+    let meta_str = meta.map_or_else(
+        || "uid unknown, mode unknown".to_owned(),
+        |(u, m)| format!("uid {u}, mode {m:04o}"),
+    );
+    let target_disp = fmt_os_for_oracle(target);
+    let comp_disp = fmt_os_for_oracle(&comp);
+    let message = format!(
+        "{label} '{target_disp}': first untrusted component '{comp_disp}' ({meta_str}): {reason}"
+    );
+    let help = if flags & 2 != 0 {
+        EXPECTED_W034_HELP_PROD
+    } else {
+        EXPECTED_W034_HELP
+    };
+    ExpectedW034 {
+        config_path,
+        message,
+        help,
+        location,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn probe_linux_target_w034(
+    env: &LinuxProbeEnv,
+    config_path: &'static str,
+    label: &str,
+    target: &Path,
+    role: u8,
+    location: Option<serde_json::Value>,
+) -> Option<ExpectedW034> {
+    use rustix::fs::{CWD, FileType, OFlags, readlinkat};
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (is_abs, mut pending) = split_path_segs_for_oracle(target.as_os_str());
+    let has_dotdot = pending.iter().any(|s| s == "..");
+    let is_root_only = pending.iter().all(|s| s == ".");
+    let lexical_reason = match (
+        target.as_os_str().is_empty(),
+        is_abs,
+        role == 2,
+        has_dotdot,
+        is_root_only,
+    ) {
+        (true, _, _, _, _) => Some("could not be inspected (empty path)"),
+        (_, false, _, _, _) => Some("use an absolute path"),
+        (_, _, true, true, _) => Some("private state path must not contain '..'"),
+        (_, _, true, _, true) => Some("refusing filesystem root as private state path"),
+        _ => None,
+    };
+    if let Some(reason) = lexical_reason {
+        return Some(build_expected_w034(
+            config_path,
+            label,
+            target,
+            location,
+            ProbeFail {
+                comp: target.to_path_buf(),
+                meta: None,
+                reason: reason.to_owned(),
+                flags: 1,
+            },
+        ));
+    }
+    let root = Path::new("/");
+    let rfd = match probe_openat(CWD, root, OFlags::DIRECTORY) {
+        Ok(fd) => fd,
+        Err(e) => {
+            return Some(build_expected_w034(
+                config_path,
+                label,
+                target,
+                location,
+                ProbeFail {
+                    comp: root.to_path_buf(),
+                    meta: None,
+                    reason: format!("could not be inspected ({e})"),
+                    flags: 1,
+                },
+            ));
+        }
+    };
+    let (rst, rns) = match probe_inspect_fd(env, &rfd, root) {
+        Ok(v) => v,
+        Err(f) => {
+            return Some(build_expected_w034(config_path, label, target, location, f));
+        }
+    };
+    let rsk = match probe_check_node(env, None, root, &rst) {
+        Ok(v) => v,
+        Err(f) => {
+            return Some(build_expected_w034(config_path, label, target, location, f));
+        }
+    };
+
+    let mut stack = vec![(rfd, root.to_path_buf(), rst, rsk, rns)];
+    let mut hops = 0_usize;
+    let mut via: Option<PathBuf> = None;
+    let mut sym_rem = 0_usize;
+
+    while let Some(seg) = pending.pop() {
+        via = via.filter(|_| sym_rem > 0);
+        sym_rem = sym_rem.saturating_sub(1);
+        let Some((cur_fd, cur_path, cur_st, cur_sticky_wr, cur_nosym)) = stack.last() else {
+            break;
+        };
+        if seg == "." {
+            if let Err(e) = probe_openat(cur_fd, ".", OFlags::DIRECTORY) {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(cur_path, cur_st, format!("could not be inspected ({e})"), 1),
+                ));
+            }
+            continue;
+        }
+        if seg == ".." {
+            let dp = cur_path.join("..");
+            let pfd = match probe_openat(cur_fd, "..", OFlags::NOFOLLOW) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return Some(build_expected_w034(
+                        config_path,
+                        label,
+                        target,
+                        location,
+                        ProbeFail {
+                            comp: dp,
+                            meta: None,
+                            reason: format!("could not be inspected ({e})"),
+                            flags: 1,
+                        },
+                    ));
+                }
+            };
+            let (pst, _) = match probe_inspect_fd(env, &pfd, &dp) {
+                Ok(v) => v,
+                Err(f) => {
+                    return Some(build_expected_w034(config_path, label, target, location, f));
+                }
+            };
+            let exp = stack.get(stack.len().saturating_sub(2)).or(stack.first());
+            if !exp.is_some_and(|e| e.2.st_dev == pst.st_dev && e.2.st_ino == pst.st_ino) {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(&dp, &pst, "parent changed during walk".to_owned(), 1),
+                ));
+            }
+            stack.truncate(stack.len().saturating_sub(1).max(1));
+            continue;
+        }
+        let cp = cur_path.join(&seg);
+        let fd = match probe_openat(cur_fd, &seg, OFlags::NOFOLLOW) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if *cur_sticky_wr => {
+                let reason = format!(
+                    "missing component '{}' under a writable parent, and check the owner and mode after creation",
+                    fmt_os_for_oracle(&seg)
+                );
+                let fail =
+                    wrap_probe_via(via.as_deref(), probe_fail_stat(cur_path, cur_st, reason, 0));
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    fail,
+                ));
+            }
+            Err(Errno::NOENT) => {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    ProbeFail {
+                        comp: cp,
+                        meta: None,
+                        reason: "not found; check the owner and mode after creation".to_owned(),
+                        flags: 1,
+                    },
+                ));
+            }
+            Err(e) => {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    ProbeFail {
+                        comp: cp,
+                        meta: None,
+                        reason: format!("could not be inspected ({e})"),
+                        flags: 1,
+                    },
+                ));
+            }
+        };
+        let (st, nosym) = match probe_inspect_fd(env, &fd, &cp) {
+            Ok(v) => v,
+            Err(f) => {
+                return Some(build_expected_w034(config_path, label, target, location, f));
+            }
+        };
+        let ft = FileType::from_raw_mode(st.st_mode);
+        let is_leaf = ft != FileType::Symlink && pending.iter().all(|s| s == ".");
+        if *cur_sticky_wr && st.st_uid != 0 && env.suid != Some(st.st_uid) {
+            let is_tr = is_leaf && role == 0 && ft == FileType::Directory;
+            let (reason, flags) = match (ft == FileType::Symlink, is_tr, st.st_mode & 0o022 != 0) {
+                (true, _, _) => (
+                    format!("{EXPECTED_SYM_BAD} (owner not trusted in sticky directory)"),
+                    0,
+                ),
+                (_, true, true) => (
+                    format!(
+                        "owner not trusted in sticky directory; group or other writable; directory is controlled by uid {} (the socket producer)",
+                        st.st_uid
+                    ),
+                    0,
+                ),
+                (_, true, false) => (
+                    format!(
+                        "owner not trusted in sticky directory; directory is controlled by uid {} (the socket producer)",
+                        st.st_uid
+                    ),
+                    2,
+                ),
+                _ => ("owner not trusted".to_owned(), 0),
+            };
+            let fail = wrap_probe_via(via.as_deref(), probe_fail_stat(&cp, &st, reason, flags));
+            return Some(build_expected_w034(
+                config_path,
+                label,
+                target,
+                location,
+                fail,
+            ));
+        }
+        if ft == FileType::Symlink {
+            let sw = cur_st.st_mode & 0o1002 == 0o1002;
+            let pu = cur_st.st_uid;
+            let sym_err = match (role == 2, *cur_nosym || nosym, sw, env.suid) {
+                (true, _, _, _) => Some("symbolic links are not allowed for this role"),
+                (_, true, _, _) => Some("mount has nosymfollow"),
+                (_, _, true, None) => Some("service uid is unknown for this sticky directory"),
+                (_, _, true, Some(su))
+                    if env.protected_symlinks && st.st_uid != pu && st.st_uid != su =>
+                {
+                    Some("blocked by fs.protected_symlinks for service uid")
+                }
+                _ => None,
+            };
+            if let Some(why) = sym_err {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(&cp, &st, format!("{EXPECTED_SYM_BAD} ({why})"), 1),
+                ));
+            }
+            hops += 1;
+            if hops > 40 {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(
+                        &cp,
+                        &st,
+                        format!("could not be inspected ({})", Errno::LOOP),
+                        1,
+                    ),
+                ));
+            }
+            let tgt = match readlinkat(&fd, "", Vec::new()) {
+                Ok(t) => t,
+                Err(e) => {
+                    return Some(build_expected_w034(
+                        config_path,
+                        label,
+                        target,
+                        location,
+                        probe_fail_stat(&cp, &st, format!("could not be inspected ({e})"), 1),
+                    ));
+                }
+            };
+            if tgt.as_bytes().is_empty() {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(
+                        &cp,
+                        &st,
+                        "could not be inspected (empty symbolic link target)".to_owned(),
+                        1,
+                    ),
+                ));
+            }
+            via.get_or_insert(cp);
+            let (abs, tsegs) = split_path_segs_for_oracle(OsStr::from_bytes(tgt.as_bytes()));
+            stack.truncate(if abs { 1 } else { stack.len() });
+            sym_rem += tsegs.len();
+            pending.extend(tsegs);
+            continue;
+        }
+        if is_leaf {
+            if !pending.is_empty()
+                && let Err(e) = probe_openat(&fd, ".", OFlags::DIRECTORY)
+            {
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    probe_fail_stat(&cp, &st, format!("could not be inspected ({e})"), 1),
+                ));
+            }
+            if let Err(f) = probe_check_node(env, Some(role), &cp, &st) {
+                let fail = wrap_probe_via(via.as_deref(), f);
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    fail,
+                ));
+            }
+            return None;
+        }
+        if ft != FileType::Directory {
+            return Some(build_expected_w034(
+                config_path,
+                label,
+                target,
+                location,
+                probe_fail_stat(
+                    &cp,
+                    &st,
+                    format!("could not be inspected ({})", Errno::NOTDIR),
+                    1,
+                ),
+            ));
+        }
+        let sticky = match probe_check_node(env, None, &cp, &st) {
+            Ok(v) => v,
+            Err(f) => {
+                let fail = wrap_probe_via(via.as_deref(), f);
+                return Some(build_expected_w034(
+                    config_path,
+                    label,
+                    target,
+                    location,
+                    fail,
+                ));
+            }
+        };
+        stack.push((fd, cp, st, sticky, nosym));
+    }
+    if let Some((_, cur_path, cur_st, _, _)) = stack.last()
+        && let Err(f) = probe_check_node(env, Some(role), cur_path, cur_st)
+    {
+        let fail = wrap_probe_via(via.as_deref(), f);
+        return Some(build_expected_w034(
+            config_path,
+            label,
+            target,
+            location,
+            fail,
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn observe_expected_linux_w034(
+    euid: u32,
+    sock_dir: &Path,
+    acme_dir: &Path,
+    expected_rel_store: &str,
+    sock_loc: &serde_json::Value,
+    storage_loc: &serde_json::Value,
+) -> Vec<ExpectedW034> {
+    let env = LinuxProbeEnv::detect(euid);
+    let mut expected = Vec::new();
+    let targets: [(&'static str, &str, &Path, u8, Option<serde_json::Value>); 3] = [
+        (
+            "server.sandbox.socket-tree",
+            "server.sandbox socket-tree root",
+            sock_dir,
+            0,
+            Some(sock_loc.clone()),
+        ),
+        ("server.tls.acme", "ACME directory", acme_dir, 2, None),
+        (
+            "site[1].ai-publish.storage",
+            "site 'rel.example' ai-publish storage",
+            Path::new(expected_rel_store),
+            3,
+            Some(storage_loc.clone()),
+        ),
+    ];
+    for (cfg_path, label, target, role, loc) in targets {
+        if let Some(item) = probe_linux_target_w034(&env, cfg_path, label, target, role, loc) {
+            expected.push(item);
+        }
+    }
+    expected
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_candidate_text_w034(
+    stderr_text: &str,
+    case_name: &str,
+) -> (String, Vec<(String, Option<String>)>) {
+    let mut non_w034 = String::new();
+    let mut w034 = Vec::new();
+    let mut seen_w034 = false;
+    let mut lines = stderr_text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(body) = line.strip_prefix("warning[W034]: ") {
+            seen_w034 = true;
+            let help = lines
+                .peek()
+                .and_then(|next| next.strip_prefix("  help: "))
+                .map(str::to_owned);
+            if help.is_some() {
+                let _ = lines.next();
+            }
+            w034.push((body.to_owned(), help));
+        } else {
+            assert!(
+                !seen_w034,
+                "case '{case_name}' emitted non-W034 stderr line after W034: {line:?}"
+            );
+            non_w034.push_str(line);
+            non_w034.push('\n');
+        }
+    }
+    (non_w034, w034)
+}
+
+fn partition_candidate_json_warnings(
+    warnings: &[serde_json::Value],
+    case_name: &str,
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), Box<dyn std::error::Error>> {
+    let mut non_w034 = Vec::new();
+    let mut w034 = Vec::new();
+    let mut seen_w034 = false;
+    for w in warnings {
+        let code = w
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("warning object missing code")?;
+        if code == "W034" {
+            seen_w034 = true;
+            w034.push(w.clone());
+        } else {
+            assert!(
+                !seen_w034,
+                "case '{case_name}' emitted non-W034 JSON warning '{code}' after W034"
+            );
+            non_w034.push(w.clone());
+        }
+    }
+    Ok((non_w034, w034))
+}
+
+#[derive(Debug)]
+struct ExpectedW002Diagnostic {
+    src: miette::NamedSource<String>,
+    span: miette::SourceSpan,
+}
+
+impl std::fmt::Display for ExpectedW002Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(EXPECTED_W002_MESSAGE)
+    }
+}
+
+impl std::error::Error for ExpectedW002Diagnostic {}
+
+impl miette::Diagnostic for ExpectedW002Diagnostic {
+    fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
+        Some(Box::new("miraserve::W002"))
+    }
+
+    fn severity(&self) -> Option<miette::Severity> {
+        Some(miette::Severity::Warning)
+    }
+
+    fn help<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
+        Some(Box::new(EXPECTED_W002_HELP))
+    }
+
+    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
+        Some(&self.src)
+    }
+
+    fn labels(&self) -> Option<Box<dyn Iterator<Item = miette::LabeledSpan> + '_>> {
+        Some(Box::new(std::iter::once(
+            miette::LabeledSpan::new_with_span(Some("here".to_owned()), self.span),
+        )))
+    }
+}
+
+fn render_expected_w002_block(
+    source_name: &str,
+    source_text: &str,
+    offset: usize,
+    len: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let diag = ExpectedW002Diagnostic {
+        src: miette::NamedSource::new(source_name, source_text.to_owned()),
+        span: miette::SourceSpan::new(offset.into(), len),
+    };
+    let handler =
+        miette::GraphicalReportHandler::new_themed(miette::GraphicalTheme::unicode_nocolor());
+    let mut rendered = String::new();
+    handler.render_report(&mut rendered, &diag)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+#[cfg(not(target_os = "linux"))]
+const EXPECTED_NON_LINUX_TP_NOTE: &str = "Run `--fs --trusted-paths` on Linux.";
+
+#[cfg(target_os = "linux")]
+fn expected_linux_observer_note() -> String {
+    let euid = rustix::process::geteuid().as_raw();
+    if euid == 0 {
+        "trusted-paths: running as root; service uid is unknown, so only uid 0 is trusted (server.sandbox.user is unset)".to_owned()
+    } else {
+        format!(
+            "trusted-paths: trusting uid 0 and service uid {euid} (effective uid of this check)"
+        )
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn assert_current_linux_tp_notes(notes: &[&str], expected_observer: &str, case_name: &str) {
+    let obs_positions: Vec<usize> = notes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &n)| (n == expected_observer).then_some(i))
+        .collect();
+    let scope_positions: Vec<usize> = notes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &n)| (n == EXPECTED_SCOPE_NOTE).then_some(i))
+        .collect();
+    assert_eq!(
+        obs_positions.len(),
+        1,
+        "case '{case_name}' on Linux must emit exact observer note once: {notes:?}"
+    );
+    assert_eq!(
+        scope_positions.len(),
+        1,
+        "case '{case_name}' on Linux must emit exact scope note once: {notes:?}"
+    );
+    assert!(
+        matches!(
+            (obs_positions.first(), scope_positions.first()),
+            (Some(&obs_idx), Some(&scope_idx)) if obs_idx < scope_idx
+        ),
+        "case '{case_name}' on Linux must emit observer note before scope note: {notes:?}"
+    );
+}
 
 struct TempDir {
     path: PathBuf,
@@ -422,12 +1313,148 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
 
     let baseline = baseline_bin();
     let mut dump_norm_json: Option<serde_json::Value> = None;
-    let mut fs_json_has_w035: Option<bool> = None;
+    let mut fs_w035_text: Option<String> = None;
+    let mut fs_extra_notes: Vec<String> = Vec::new();
+    let mut fs_json_w035: Option<Option<serde_json::Value>> = None;
+    let (w002_offset, w002_len, w002_loc) = {
+        let w002_node = "min-version \"1.2\"";
+        let w002_offset = clean_kdl
+            .find(w002_node)
+            .ok_or("missing min-version node in clean_kdl")?;
+        let w002_line = clean_kdl
+            .get(..w002_offset)
+            .ok_or("invalid min-version offset")?
+            .chars()
+            .filter(|&c| c == '\n')
+            .count()
+            + 1;
+        assert_eq!(w002_line, 4, "unexpected line for min-version node");
+        (
+            w002_offset,
+            w002_node.len(),
+            serde_json::json!({
+                "line": w002_line,
+                "column": 1,
+                "offset": w002_offset,
+                "length": w002_node.len(),
+            }),
+        )
+    };
+    let expected_w002_json = expected_w002_json_object(&w002_loc);
+    let expected_w002_block = render_expected_w002_block(
+        &clean_cfg.display().to_string(),
+        &clean_kdl,
+        w002_offset,
+        w002_len,
+    )?;
+
+    #[cfg(target_os = "linux")]
+    let expected_observer_note = expected_linux_observer_note();
+    #[cfg(target_os = "linux")]
+    let (sock_loc, storage_loc) = {
+        let sock_node = format!("socket-tree \"{socket_tree_kdl}\"");
+        let sock_offset = clean_kdl
+            .find(&sock_node)
+            .ok_or("missing socket-tree node in clean_kdl")?;
+        let sock_line = clean_kdl
+            .get(..sock_offset)
+            .ok_or("invalid socket-tree offset")?
+            .chars()
+            .filter(|&c| c == '\n')
+            .count()
+            + 1;
+        assert_eq!(sock_line, 9, "unexpected line for socket-tree node");
+
+        let storage_node = "storage \"releases\"";
+        let storage_offset = clean_kdl
+            .find(storage_node)
+            .ok_or("missing storage node in clean_kdl")?;
+        let storage_line = clean_kdl
+            .get(..storage_offset)
+            .ok_or("invalid storage offset")?
+            .chars()
+            .filter(|&c| c == '\n')
+            .count()
+            + 1;
+        assert_eq!(storage_line, 19, "unexpected line for storage node");
+
+        (
+            serde_json::json!({
+                "line": sock_line,
+                "column": 1,
+                "offset": sock_offset,
+                "length": sock_node.len(),
+            }),
+            serde_json::json!({
+                "line": storage_line,
+                "column": 1,
+                "offset": storage_offset,
+                "length": storage_node.len(),
+            }),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let expected_linux_w034 = {
+        let euid = rustix::process::geteuid().as_raw();
+        let expected = observe_expected_linux_w034(
+            euid,
+            &sock_dir,
+            &acme_dir,
+            &expected_rel_store,
+            &sock_loc,
+            &storage_loc,
+        );
+        let acme_is_canon = fs::canonicalize(&acme_dir).is_ok_and(|c| c == acme_dir);
+        if euid == 0
+            && acme_is_canon
+            && !expected
+                .iter()
+                .any(|e| e.config_path == "server.sandbox.socket-tree")
+        {
+            let acme_disp = fmt_os_for_oracle(&acme_dir);
+            let expected_root_acme = format!(
+                "ACME directory '{acme_disp}': first untrusted component '{acme_disp}' (uid 0, mode 0700): service uid is unknown. Run as the configured service account",
+            );
+            assert_eq!(
+                expected.len(),
+                1,
+                "root host with trusted ancestors must expect exactly 1 root-ACME W034: {expected:?}"
+            );
+            assert_eq!(
+                expected.first().map(|e| e.message.as_str()),
+                Some(expected_root_acme.as_str()),
+                "root-ACME expected wording mismatch"
+            );
+        }
+        // Verify ACME lexical '..' rejection mirrors production before probing '/'.
+        let dotdot_env = LinuxProbeEnv::detect(euid);
+        let dotdot_acme = Path::new("/tmp/parent/../acme state");
+        let dotdot_exp = probe_linux_target_w034(
+            &dotdot_env,
+            "server.tls.acme",
+            "ACME directory",
+            dotdot_acme,
+            2,
+            None,
+        );
+        assert_eq!(
+            dotdot_exp.as_ref().map(|e| e.message.as_str()),
+            Some(
+                "ACME directory '/tmp/parent/../acme state': first untrusted component '/tmp/parent/../acme state' (uid unknown, mode unknown): private state path must not contain '..'"
+            )
+        );
+        assert_eq!(
+            dotdot_exp.as_ref().map(|e| e.help),
+            Some(EXPECTED_W034_HELP)
+        );
+        expected
+    };
+
     for (name, args, stdin_data) in &invocations {
         let (code, stdout, stderr) = run_bin(&bin, base, args, *stdin_data)?;
 
         // Always assert clean semantic invariants for every invocation (no wildcard fallthrough;
-        // must pass on BOTH 441a58d and the 0.1.8 branch without assuming a Landlock-capable host).
+        // must pass without assuming a Landlock-capable host).
         match *name {
             "check" | "check_allow_w002" => {
                 assert_eq!(
@@ -592,11 +1619,50 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                     String::from_utf8_lossy(&stdout),
                     String::from_utf8_lossy(&stderr)
                 );
-                let out_text = String::from_utf8_lossy(&stdout);
-                assert!(
-                    out_text.contains("OK:") && out_text.contains("2 site(s)"),
-                    "case '{name}' stdout must contain OK summary for 2 sites: {out_text}"
+                let out_text = String::from_utf8(stdout.clone())?;
+                let err_text = String::from_utf8(stderr.clone())?;
+                let w035_tail = err_text
+                    .strip_prefix(&expected_w002_block)
+                    .ok_or_else(|| {
+                        format!(
+                            "case '{name}' stderr did not start with expected W002 block:\n--- EXPECTED ---\n{expected_w002_block}\n--- ACTUAL ---\n{err_text}"
+                        )
+                    })?;
+                if !cfg!(target_os = "linux") {
+                    assert_eq!(
+                        w035_tail, "",
+                        "case '{name}' on non-Linux had unexpected stderr after W002: {w035_tail:?}"
+                    );
+                } else if !w035_tail.is_empty() {
+                    let w035_lines: Vec<&str> = w035_tail.lines().collect();
+                    assert!(
+                        w035_lines.len() == 2
+                            && w035_lines
+                                .first()
+                                .is_some_and(|l| l.starts_with("warning[W035]: "))
+                            && w035_lines.get(1).is_some_and(|l| l.starts_with("  help: ")),
+                        "case '{name}' unexpected stderr tail after W002: {w035_tail:?}"
+                    );
+                }
+                let fs_warning_count = 1 + usize::from(!w035_tail.is_empty());
+                let expected_ok_line = format!(
+                    "OK: '{}' is valid (1 listener(s), 2 site(s), 0 route(s), TLS >= 1.2, PQC: X25519MLKEM768 enabled, {fs_warning_count} warning(s))",
+                    clean_cfg.display()
                 );
+                let mut out_lines = out_text.lines();
+                assert_eq!(
+                    out_lines.next(),
+                    Some(expected_ok_line.as_str()),
+                    "case '{name}' stdout OK summary mismatch"
+                );
+                fs_extra_notes.clear();
+                for line in out_lines {
+                    let note = line.strip_prefix("note: ").ok_or_else(|| {
+                        format!("case '{name}' unexpected stdout line after OK summary: {line:?}")
+                    })?;
+                    fs_extra_notes.push(note.to_owned());
+                }
+                fs_w035_text = Some(w035_tail.to_owned());
             }
             "check_fs_trusted_paths" => {
                 assert_eq!(
@@ -606,22 +1672,87 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                     String::from_utf8_lossy(&stdout),
                     String::from_utf8_lossy(&stderr)
                 );
-                let out_text = String::from_utf8_lossy(&stdout);
-                assert!(
-                    out_text.contains("OK:") && out_text.contains("2 site(s)"),
-                    "case '{name}' stdout must contain OK summary for 2 sites: {out_text}"
+                let out_text = String::from_utf8(stdout.clone())?;
+                let err_text = String::from_utf8(stderr.clone())?;
+                let (non_w034_stderr, cand_w034_text) = parse_candidate_text_w034(&err_text, name);
+                let expected_w035_tail = fs_w035_text
+                    .as_deref()
+                    .ok_or("check_fs must run before check_fs_trusted_paths")?;
+                let expected_non_w034_stderr = format!("{expected_w002_block}{expected_w035_tail}");
+                assert_eq!(
+                    non_w034_stderr, expected_non_w034_stderr,
+                    "case '{name}' candidate non-W034 stderr (W002 + optional W035) mismatch"
                 );
                 #[cfg(target_os = "linux")]
-                assert!(
-                    out_text.contains("note: trusted-paths:")
-                        && out_text.contains("note: trusted-paths (narrowed):"),
-                    "case '{name}' on Linux must emit trusted-paths notes: {out_text}"
-                );
+                let expected_w034_count = {
+                    let note_entries: Vec<&str> = out_text
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("note: "))
+                        .collect();
+                    assert_current_linux_tp_notes(&note_entries, &expected_observer_note, name);
+                    let expected_w034_text: Vec<(String, Option<String>)> = expected_linux_w034
+                        .iter()
+                        .map(|e| (e.message.clone(), Some(e.help.to_owned())))
+                        .collect();
+                    assert_eq!(
+                        cand_w034_text, expected_w034_text,
+                        "case '{name}' candidate Linux W034 text mismatch"
+                    );
+                    let mut expected_stderr = expected_non_w034_stderr;
+                    for item in &expected_linux_w034 {
+                        expected_stderr.push_str("warning[W034]: ");
+                        expected_stderr.push_str(&item.message);
+                        expected_stderr.push_str("\n  help: ");
+                        expected_stderr.push_str(item.help);
+                        expected_stderr.push('\n');
+                    }
+                    assert_eq!(
+                        err_text, expected_stderr,
+                        "case '{name}' candidate exact stderr mismatch"
+                    );
+                    expected_linux_w034.len()
+                };
                 #[cfg(not(target_os = "linux"))]
-                assert!(
-                    out_text
-                        .contains("note: --trusted-paths is Linux-only; no paths were verified"),
-                    "case '{name}' on non-Linux must emit Linux-only trusted-paths note: {out_text}"
+                let expected_w034_count = {
+                    assert!(
+                        cand_w034_text.is_empty(),
+                        "case '{name}' on non-Linux must emit no W034: {cand_w034_text:?}"
+                    );
+                    assert_eq!(
+                        err_text, expected_non_w034_stderr,
+                        "case '{name}' candidate exact stderr mismatch"
+                    );
+                    0_usize
+                };
+                let expected_total_warnings =
+                    1 + usize::from(!expected_w035_tail.is_empty()) + expected_w034_count;
+                let mut expected_stdout = format!(
+                    "OK: '{}' is valid (1 listener(s), 2 site(s), 0 route(s), TLS >= 1.2, PQC: X25519MLKEM768 enabled, {expected_total_warnings} warning(s))\n",
+                    clean_cfg.display()
+                );
+                #[cfg(target_os = "linux")]
+                {
+                    expected_stdout.push_str("note: ");
+                    expected_stdout.push_str(&expected_observer_note);
+                    expected_stdout.push('\n');
+                    expected_stdout.push_str("note: ");
+                    expected_stdout.push_str(EXPECTED_SCOPE_NOTE);
+                    expected_stdout.push('\n');
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    expected_stdout.push_str("note: ");
+                    expected_stdout.push_str(EXPECTED_NON_LINUX_TP_NOTE);
+                    expected_stdout.push('\n');
+                }
+                for extra_note in &fs_extra_notes {
+                    expected_stdout.push_str("note: ");
+                    expected_stdout.push_str(extra_note);
+                    expected_stdout.push('\n');
+                }
+                assert_eq!(
+                    out_text, expected_stdout,
+                    "case '{name}' candidate exact stdout mismatch"
                 );
             }
             "check_fs_json" => {
@@ -637,25 +1768,44 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                     .get("warnings")
                     .and_then(serde_json::Value::as_array)
                     .ok_or("check_fs_json missing warnings array")?;
-                let codes: Vec<&str> = warnings
-                    .iter()
-                    .filter_map(|w| w.get("code").and_then(serde_json::Value::as_str))
-                    .collect();
-                assert!(
-                    codes.contains(&"W002"),
-                    "case '{name}' must retain W002 warning: {val}"
+                assert_eq!(
+                    warnings.first(),
+                    Some(&expected_w002_json),
+                    "case '{name}' first warning must match expected W002 JSON object"
                 );
-                let has_w035 = codes.contains(&"W035");
-                fs_json_has_w035 = Some(has_w035);
-                assert!(
-                    codes
-                        .iter()
-                        .all(|&c| c == "W002" || (cfg!(target_os = "linux") && c == "W035")),
-                    "case '{name}' had unexpected warnings {codes:?}: {val}"
-                );
+                let w035_obj = match warnings.get(1..) {
+                    Some([]) | None => None,
+                    Some([second])
+                        if cfg!(target_os = "linux")
+                            && second.get("code").and_then(serde_json::Value::as_str)
+                                == Some("W035") =>
+                    {
+                        assert_eq!(
+                            second.get("severity").and_then(serde_json::Value::as_str),
+                            Some("warning"),
+                            "case '{name}' W035 severity must be warning: {second}"
+                        );
+                        assert!(
+                            second
+                                .get("help")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|h| !h.is_empty()),
+                            "case '{name}' W035 must carry non-empty string help: {second}"
+                        );
+                        Some(second.clone())
+                    }
+                    other => {
+                        return Err(format!(
+                            "case '{name}' had unexpected trailing warnings: {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                let has_w035 = w035_obj.is_some();
+                fs_json_w035 = Some(w035_obj);
                 // Do not assume a Landlock-capable Linux host: when the sandbox probe emits W035,
-                // `--strict --allow-warning W002` rejects with exit 1 and valid=false on BOTH 441a58d
-                // and the branch; otherwise it exits 0 with valid=true.
+                // `--strict --allow-warning W002` rejects with exit 1 and valid=false;
+                // otherwise it exits 0 with valid=true.
                 if cfg!(target_os = "linux") && has_w035 {
                     assert_eq!(
                         code,
@@ -707,18 +1857,17 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                     .get("warnings")
                     .and_then(serde_json::Value::as_array)
                     .ok_or("check_fs_trusted_paths_json missing warnings array")?;
-                let codes: Vec<&str> = warnings
-                    .iter()
-                    .filter_map(|w| w.get("code").and_then(serde_json::Value::as_str))
-                    .collect();
-                assert!(
-                    codes.contains(&"W002"),
-                    "case '{name}' must retain W002 warning: {val}"
-                );
+                let (non_w034_objs, w034_objs) = partition_candidate_json_warnings(warnings, name)?;
+                let mut expected_non_w034 = vec![expected_w002_json.clone()];
+                if let Some(w035_obj) = fs_json_w035
+                    .as_ref()
+                    .ok_or("check_fs_json must run before check_fs_trusted_paths_json")?
+                {
+                    expected_non_w034.push(w035_obj.clone());
+                }
                 assert_eq!(
-                    codes.contains(&"W035"),
-                    fs_json_has_w035.unwrap_or(false),
-                    "case '{name}' W035 presence must match check_fs_json on the same host: {val}"
+                    non_w034_objs, expected_non_w034,
+                    "case '{name}' candidate non-W034 JSON warning objects (W002 + optional W035) mismatch"
                 );
                 let notes = val
                     .get("notes")
@@ -727,18 +1876,36 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                 let note_strs: Vec<&str> =
                     notes.iter().filter_map(serde_json::Value::as_str).collect();
                 #[cfg(target_os = "linux")]
-                assert!(
-                    note_strs.iter().any(|n| n.starts_with("trusted-paths:"))
-                        && note_strs
-                            .iter()
-                            .any(|n| n.starts_with("trusted-paths (narrowed):")),
-                    "case '{name}' on Linux must include trusted-paths notes: {note_strs:?}"
-                );
+                {
+                    assert_current_linux_tp_notes(&note_strs, &expected_observer_note, name);
+                    let mut expected_json_notes: Vec<&str> =
+                        vec![expected_observer_note.as_str(), EXPECTED_SCOPE_NOTE];
+                    expected_json_notes.extend(fs_extra_notes.iter().map(String::as_str));
+                    assert_eq!(
+                        note_strs, expected_json_notes,
+                        "case '{name}' candidate exact JSON notes mismatch"
+                    );
+                    let expected_w034_objs: Vec<serde_json::Value> = expected_linux_w034
+                        .iter()
+                        .map(expected_w034_json_object)
+                        .collect();
+                    assert_eq!(
+                        w034_objs, expected_w034_objs,
+                        "case '{name}' candidate complete W034 JSON objects mismatch"
+                    );
+                }
                 #[cfg(not(target_os = "linux"))]
-                assert!(
-                    note_strs.contains(&"--trusted-paths is Linux-only; no paths were verified"),
-                    "case '{name}' on non-Linux must include Linux-only trusted-paths note: {note_strs:?}"
-                );
+                {
+                    assert!(
+                        w034_objs.is_empty(),
+                        "case '{name}' on non-Linux must emit no W034 JSON objects: {w034_objs:?}"
+                    );
+                    assert_eq!(
+                        note_strs,
+                        vec![EXPECTED_NON_LINUX_TP_NOTE],
+                        "case '{name}' on non-Linux must include Linux-only trusted-paths note: {note_strs:?}"
+                    );
+                }
             }
             "check_writable_set" => {
                 assert_eq!(
@@ -749,7 +1916,7 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
                 );
                 let ws_text = String::from_utf8_lossy(&stdout);
                 #[cfg(target_os = "linux")]
-                if fs_json_has_w035 == Some(false) {
+                if fs_json_w035.as_ref().is_some_and(Option::is_none) {
                     assert!(
                         ws_text.contains("releases") && ws_text.contains("acme state"),
                         "writable-set on Landlock-capable Linux must list publish store and acme state dir: {ws_text}"
@@ -775,204 +1942,28 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
             }
         }
 
-        // If MIRASERVE_BASELINE_BIN is provided (e.g. a 441a58d or bef6865 binary), assert exact
-        // byte-for-byte identity of exit code, stdout, and stderr for every flag-off case and
-        // non-Linux flag-on case; on Linux for the two `--trusted-paths` cases, allow ONLY the
-        // exact narrowed-note update and the single `site[1].ai-publish.storage` W034 delta.
+        // If MIRASERVE_BASELINE_BIN is provided, assert exact byte-for-byte identity of exit code,
+        // stdout, and stderr for every case.
         if let Some(base_bin) = &baseline {
             let (b_code, b_stdout, b_stderr) = run_bin(base_bin, base, args, *stdin_data)?;
             assert_eq!(
                 code, b_code,
                 "exit status mismatch vs baseline for case '{name}'"
             );
-            #[cfg(target_os = "linux")]
-            let handled_linux_tp = matches!(
-                *name,
-                "check_fs_trusted_paths" | "check_fs_trusted_paths_json"
+            assert_eq!(
+                stdout,
+                b_stdout,
+                "stdout byte mismatch vs baseline for case '{name}'\n--- BASELINE ---\n{}\n--- BRANCH ---\n{}",
+                String::from_utf8_lossy(&b_stdout),
+                String::from_utf8_lossy(&stdout),
             );
-            #[cfg(not(target_os = "linux"))]
-            let handled_linux_tp = false;
-
-            if handled_linux_tp {
-                #[cfg(target_os = "linux")]
-                {
-                    const OLD_NARROWED: &str = "trusted-paths (narrowed): does not yet inspect config file, read-tree, site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, acme-webroot, basic-auth, bot-auth, ai-publish storage and keys, error-pages, upstream-tls, mcp-gateway, wasm-plugin, or non-rotating log paths";
-                    const NEW_NARROWED: &str = "trusted-paths (narrowed): does not yet inspect config file, read-tree, site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, acme-webroot, basic-auth, bot-auth, ai-publish keys, error-pages, upstream-tls, mcp-gateway, wasm-plugin, or non-rotating log paths";
-                    const HELP_GEN: &str = "keep every ancestor (and exclusive state directory) owned by root or the service account, not group/other-writable, on an ordinary local POSIX filesystem; use absolute paths";
-
-                    let sock_msg_prefix =
-                        format!("server.sandbox socket-tree root '{}': ", sock_dir.display());
-                    let storage_node = "storage \"releases\"";
-                    let storage_offset = clean_kdl
-                        .find(storage_node)
-                        .ok_or("missing storage node in clean_kdl")?;
-                    let storage_line = clean_kdl
-                        .get(..storage_offset)
-                        .ok_or("invalid storage offset")?
-                        .chars()
-                        .filter(|&c| c == '\n')
-                        .count()
-                        + 1;
-                    assert_eq!(storage_line, 19, "unexpected line for storage node");
-
-                    if *name == "check_fs_trusted_paths_json" {
-                        assert_eq!(stderr, b_stderr, "stderr byte mismatch on '{name}'");
-                        let b_str = String::from_utf8(b_stdout.clone())?;
-                        assert_eq!(
-                            b_str.matches(OLD_NARROWED).count(),
-                            1,
-                            "baseline JSON must contain OLD_NARROWED exactly once"
-                        );
-                        let mut expected_str = b_str.replacen(OLD_NARROWED, NEW_NARROWED, 1);
-
-                        // Read-only inspection of baseline JSON to learn whether the shared
-                        // canonical ancestor prefix up to `base` (e.g. overlayfs `/` or a writable
-                        // non-sticky ancestor) already triggered a `server.sandbox.socket-tree`
-                        // W034 (`sock_dir` is canonicalized and 0750 owned by euid, so it walks
-                        // the exact same ancestor chain as canonical relative `ai-publish.storage`
-                        // and fails iff a shared ancestor fails — unlike ACME, which as root also
-                        // flags unknown service uid).
-                        let b_val: serde_json::Value = serde_json::from_str(&b_str)?;
-                        let shared_anc_tail: Option<String> = b_val
-                            .get("warnings")
-                            .and_then(serde_json::Value::as_array)
-                            .and_then(|ws| {
-                                ws.iter().find(|w| {
-                                    w.get("code").and_then(serde_json::Value::as_str)
-                                        == Some("W034")
-                                        && w.get("path").and_then(serde_json::Value::as_str)
-                                            == Some("server.sandbox.socket-tree")
-                                })
-                            })
-                            .and_then(|w| w.get("message").and_then(serde_json::Value::as_str))
-                            .and_then(|m| m.strip_prefix(&sock_msg_prefix))
-                            .map(str::to_owned);
-
-                        if let Some(failure_tail) = shared_anc_tail {
-                            let b_warn_count = b_val
-                                .pointer("/summary/warnings")
-                                .and_then(serde_json::Value::as_u64)
-                                .ok_or("baseline JSON missing summary.warnings")?;
-                            let old_count_line = format!("    \"warnings\": {b_warn_count},\n");
-                            let new_count_line =
-                                format!("    \"warnings\": {},\n", b_warn_count + 1);
-                            assert_eq!(
-                                expected_str.matches(&old_count_line).count(),
-                                1,
-                                "baseline JSON must contain summary.warnings line once"
-                            );
-                            expected_str =
-                                expected_str.replacen(&old_count_line, &new_count_line, 1);
-
-                            let expected_msg = format!(
-                                "site 'rel.example' ai-publish storage '{expected_rel_store}': {failure_tail}"
-                            );
-                            let expected_record = format!(
-                                ",\n    {{\n      \"code\": \"W034\",\n      \"severity\": \"warning\",\n      \"message\": {},\n      \"path\": \"site[1].ai-publish.storage\",\n      \"help\": {},\n      \"location\": {{\n        \"line\": {storage_line},\n        \"column\": 1,\n        \"offset\": {storage_offset},\n        \"length\": {}\n      }}\n    }}",
-                                serde_json::to_string(&expected_msg)?,
-                                serde_json::to_string(HELP_GEN)?,
-                                storage_node.len(),
-                            );
-                            let close_anchor = "\n  ],\n  \"notes\": [";
-                            assert_eq!(
-                                expected_str.matches(close_anchor).count(),
-                                1,
-                                "baseline JSON must contain warnings closing anchor once"
-                            );
-                            expected_str = expected_str.replacen(
-                                close_anchor,
-                                &format!("{expected_record}{close_anchor}"),
-                                1,
-                            );
-                        }
-
-                        assert_eq!(
-                            stdout.as_slice(),
-                            expected_str.as_bytes(),
-                            "JSON stdout byte mismatch vs baseline on '{name}'\n--- EXPECTED ---\n{expected_str}\n--- ACTUAL ---\n{}",
-                            String::from_utf8_lossy(&stdout),
-                        );
-                    } else {
-                        let b_out = String::from_utf8(b_stdout.clone())?;
-                        let b_err = String::from_utf8(b_stderr.clone())?;
-                        assert_eq!(
-                            b_out.matches(OLD_NARROWED).count(),
-                            1,
-                            "baseline text stdout must contain OLD_NARROWED exactly once"
-                        );
-                        let mut expected_out = b_out.replacen(OLD_NARROWED, NEW_NARROWED, 1);
-                        let mut expected_err = b_stderr.clone();
-
-                        let sock_warn_prefix = format!("warning[W034]: {sock_msg_prefix}");
-                        let shared_anc_tail = b_err
-                            .lines()
-                            .find_map(|line| line.strip_prefix(&sock_warn_prefix));
-
-                        if let Some(failure_tail) = shared_anc_tail {
-                            let expected_extra_err = format!(
-                                "warning[W034]: site 'rel.example' ai-publish storage '{expected_rel_store}': {failure_tail}\n  help: {HELP_GEN}\n"
-                            );
-                            expected_err.extend_from_slice(expected_extra_err.as_bytes());
-
-                            let first_line = expected_out
-                                .lines()
-                                .next()
-                                .ok_or("baseline text stdout missing summary line")?;
-                            let warn_suffix = " warning(s))";
-                            let end_idx = first_line
-                                .find(warn_suffix)
-                                .ok_or("baseline summary line missing warning(s) count")?;
-                            let start_idx = first_line
-                                .get(..end_idx)
-                                .and_then(|s| s.rfind(", "))
-                                .ok_or(
-                                "baseline summary line missing comma before warning count",
-                            )? + 2;
-                            let b_warn_count: usize = first_line
-                                .get(start_idx..end_idx)
-                                .ok_or("invalid warning count slice")?
-                                .parse()?;
-                            let old_token = format!(", {b_warn_count}{warn_suffix}");
-                            let new_token = format!(", {}{warn_suffix}", b_warn_count + 1);
-                            assert_eq!(
-                                expected_out.matches(&old_token).count(),
-                                1,
-                                "baseline text stdout must contain summary warning count once"
-                            );
-                            expected_out = expected_out.replacen(&old_token, &new_token, 1);
-                        }
-
-                        assert_eq!(
-                            stdout.as_slice(),
-                            expected_out.as_bytes(),
-                            "text stdout byte mismatch vs baseline on '{name}'\n--- EXPECTED ---\n{expected_out}\n--- ACTUAL ---\n{}",
-                            String::from_utf8_lossy(&stdout),
-                        );
-                        assert_eq!(
-                            stderr.as_slice(),
-                            expected_err.as_slice(),
-                            "text stderr byte mismatch vs baseline on '{name}'\n--- EXPECTED ---\n{}\n--- ACTUAL ---\n{}",
-                            String::from_utf8_lossy(&expected_err),
-                            String::from_utf8_lossy(&stderr),
-                        );
-                    }
-                }
-            } else {
-                assert_eq!(
-                    stdout,
-                    b_stdout,
-                    "stdout byte mismatch vs baseline for case '{name}'\n--- BASELINE ---\n{}\n--- BRANCH ---\n{}",
-                    String::from_utf8_lossy(&b_stdout),
-                    String::from_utf8_lossy(&stdout),
-                );
-                assert_eq!(
-                    stderr,
-                    b_stderr,
-                    "stderr byte mismatch vs baseline for case '{name}'\n--- BASELINE ---\n{}\n--- BRANCH ---\n{}",
-                    String::from_utf8_lossy(&b_stderr),
-                    String::from_utf8_lossy(&stderr),
-                );
-            }
+            assert_eq!(
+                stderr,
+                b_stderr,
+                "stderr byte mismatch vs baseline for case '{name}'\n--- BASELINE ---\n{}\n--- BRANCH ---\n{}",
+                String::from_utf8_lossy(&b_stderr),
+                String::from_utf8_lossy(&stderr),
+            );
         }
     }
 

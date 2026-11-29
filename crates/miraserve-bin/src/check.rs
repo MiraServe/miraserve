@@ -77,31 +77,25 @@ pub(crate) struct CheckArgs {
     #[arg(long)]
     pub(crate) fs: bool,
 
-    /// Opt-in Linux-only check (requires `--fs`); its only warning code is `W034`; it also prints
-    /// notes. It does not change what the server does (with the flag, the listed path classes are
-    /// walked and `W034` can be reported while existing `--fs` probes still run; `W034` counts as
-    /// a warning for `--strict` unless allowed with `--allow-warning W034`). Walks the
-    /// directories on the way to covered configured paths and stops at the first component it
-    /// reports or does not find: `socket-tree` roots, exact `fastcgi-pass` Unix sockets,
-    /// `keyd-socket` (path of the endpoint the server connects to), ACME dir (`--acme-dir` or
-    /// `.miraserve-acme`), and rotating log parents (`--log-file`/`--access-log` when
-    /// `--log-max-bytes > 0`). Also inspects the configured `ai-publish.storage` directory for
-    /// each site that specifies one (using the loaded path; reports `W034` for a missing store,
-    /// ownership/mode problem, or unverified path; stops at the store directory—files and
-    /// directories below it, service write access, and the integrity of published content are
-    /// outside this check). Other configured paths are not looked at yet. For each path it
-    /// considers untrusted or cannot verify, it reports `W034`
-    /// giving the component (when reported), its owner and mode (when known), and the reason. A
-    /// warning means the check found something to fix on that path, or could not verify it; the
-    /// reason in the warning says which, and the usual fixes are to correct the ownership, mode or
-    /// type of the named component, or to move the path. No warning is not a guarantee. Sees
-    /// checker's view; assumes same root/mount view (unit isolates `/tmp`, restricts `/home`),
-    /// ordinary local filesystems (no idmap, stacking, name-hiding encryption, or other writable
-    /// view), stable mounts, no shared service account. Run as the service account or as root with
-    /// `server.sandbox.user` set; when no service account is configured, the check trusts the
-    /// account that runs it (only root when run as root), so run it as the service account. Can
-    /// wait on unresponsive filesystems; writes nothing to configured paths, reads no contents
-    /// (symlink read can update atime; reads uid/symlink system files and account db).
+    /// Opt-in Linux-only check (requires `--fs`) that walks `server.sandbox` `socket-tree` roots,
+    /// exact `fastcgi-pass` Unix sockets, `server.tls.keyd-socket` (Unix endpoint), the ACME
+    /// directory when `--acme-dir` or `server.tls.acme` is configured (default `.miraserve-acme`),
+    /// rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`),
+    /// and each site's configured `ai-publish.storage` directory (stopping at the store directory
+    /// itself). Reports `W034`
+    /// for the first trust or inspection problem encountered on a path (including a missing
+    /// publish-store directory), with component, owner, and mode when supplied; an absent exact
+    /// socket beneath a trusted existing parent can produce an informational note—run the check
+    /// again after its producer creates the socket. Run as the service account, or as root with
+    /// `server.sandbox.user` set, against the same root and mount namespace the service uses,
+    /// using a dedicated service account and ordinary local filesystems with identity UID
+    /// mapping; keep mounts unchanged during the check, inspect alternate writable views
+    /// separately, and verify service-user write access to the publish store and the ownership
+    /// and permissions of its contents. `W034` counts as a warning for `--strict` unless allowed
+    /// with `--allow-warning W034`, and existing `--fs` probes run as usual. The additional
+    /// trusted-path walk reads metadata on configured paths (reading a symbolic link can update
+    /// its access time) and reads system files for UID mapping, symlink protection, and
+    /// `server.sandbox.user` lookup.
     #[arg(long)]
     pub(crate) trusted_paths: bool,
 
@@ -282,9 +276,8 @@ pub(crate) fn sanitize_control_chars(s: &str) -> String {
     out
 }
 
-/// Single sanitizing line writer used for EVERY stdout and stderr line emitted in writable-set
-/// mode (`check --writable-set` and `service generate --print-writable-set`) so no C0, DEL, or C1
-/// control character from any field or diagnostic can ever reach a terminal or pipe raw.
+/// Line writer that escapes C0, DEL, and C1 control characters with `char::escape_default`
+/// before writing to `inner`.
 pub(crate) struct SanitizingLineWriter<W: io::Write> {
     inner: W,
 }
@@ -315,12 +308,12 @@ impl<W: io::Write> SanitizingLineWriter<W> {
     }
 }
 
-/// Validates that `raw` is valid UTF-8 and contains no C0, DEL, or C1 control character, escaping
-/// any rejected value so raw control bytes are never printed to stderr or stdout.
+/// Validates that `raw` is valid UTF-8 with no C0, DEL, or C1 control characters, formatting
+/// rejected values with `escape_debug`.
 pub(crate) fn validate_path_no_control(raw: &Path, label: &str) -> Result<String, String> {
     let Some(raw_str) = raw.to_str() else {
         return Err(format!(
-            "{label} contains non-UTF-8 bytes and cannot be emitted safely: \"{}\"",
+            "{label} contains non-UTF-8 bytes and is refused: \"{}\"",
             raw.to_string_lossy().escape_debug()
         ));
     };
@@ -619,7 +612,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
             crate::trusted_paths::check(&mut filtered_warnings, loaded, args)
         }
         #[cfg(not(target_os = "linux"))]
-        vec!["--trusted-paths is Linux-only; no paths were verified".into()]
+        vec!["Run `--fs --trusted-paths` on Linux.".into()]
     } else {
         Vec::new()
     };
@@ -1877,21 +1870,20 @@ impl FastCgiSocketAccessNotes {
         let mut lines = Vec::new();
         if self.skipped_as_root {
             lines.push(
-                "FastCGI Unix socket access for the service account was not tested because the \
-                 check runs as root (euid 0)"
+                "FastCGI Unix socket access: run the check as the service account (current euid 0)"
                     .to_owned(),
             );
         }
         if self.skipped_ids_differ {
             lines.push(
-                "FastCGI Unix socket access could not be tested because the real and effective \
-                 ids of the checking process differ"
+                "FastCGI Unix socket access: real and effective ids of the checking process \
+                 differ. Run as the service account"
                     .to_owned(),
             );
         }
         for err_desc in self.indeterminate_errors {
             lines.push(format!(
-                "FastCGI Unix socket access could not be tested: {err_desc}"
+                "FastCGI Unix socket access: {err_desc}. Check permissions as the service account."
             ));
         }
         lines
@@ -2167,8 +2159,8 @@ fn collect_filesystem_issues_classified(
                     loaded,
                     &key,
                     format!(
-                        "'{}' could be replaced by an account other than root: {problem}; keep \
-                         every parent directory root-owned and not group/other-writable",
+                        "'{}': {problem}. Keep every parent directory root-owned and not \
+                         group/other-writable.",
                         path.display()
                     ),
                 );
@@ -2202,7 +2194,7 @@ fn collect_filesystem_issues_classified(
                 "server.acme-webroot",
                 format!(
                     "credential files are named inside the acme-webroot challenge directory \
-                     ({}); those names are never answered there, move the credentials elsewhere",
+                     ({}); move the credentials out of the challenge directory",
                     names
                         .iter()
                         .map(|n| n.as_str())
@@ -2377,9 +2369,8 @@ fn collect_filesystem_issues_classified(
                 );
             }
         }
-        // `basic-auth` users files: the server refuses to load a configuration whose file is
-        // missing, unreadable or holds a hash it cannot check, so say so here first, with the
-        // file and line (never the hash).
+        // Report an unusable basic-auth users file with its path and, when available, its line
+        // number. The protected area answers 503.
         let auth_areas = site
             .basic_auth
             .iter()
@@ -2444,7 +2435,7 @@ fn collect_filesystem_issues_classified(
                     &key,
                     format!(
                         "site '{host}' basic-auth users file '{}' is inside a served document \
-                         root and could be downloaded; move it outside every site root",
+                         root; move it outside every site root",
                         auth.users_file
                     ),
                 );
@@ -2706,10 +2697,9 @@ fn handle_error(err: &ConfigError, args: &CheckArgs) -> ExitCode {
     let err_notes: Vec<String> = if !args.trusted_paths {
         Vec::new()
     } else if cfg!(target_os = "linux") {
-        let m = "configuration could not be loaded or is invalid; no paths were verified";
-        vec![format!("trusted-paths: {m}")]
+        vec!["Correct the configuration and rerun `--fs --trusted-paths`.".into()]
     } else {
-        vec!["--trusted-paths is Linux-only; no paths were verified".into()]
+        vec!["Run `--fs --trusted-paths` on Linux.".into()]
     };
     match args.format {
         OutputFormat::Json => {
@@ -2960,7 +2950,10 @@ mod writable_set_unit_tests {
         let ctrl_err = lexical_absolute_writable_path(Path::new("/tmp/a\nb"), "t")
             .err()
             .ok_or("control char must fail")?;
-        assert!(!ctrl_err.contains('\n'), "raw newline leaked: {ctrl_err:?}");
+        assert!(
+            !ctrl_err.contains('\n'),
+            "raw newline remained in stderr: {ctrl_err:?}"
+        );
         Ok(())
     }
 
@@ -2987,7 +2980,7 @@ mod writable_set_unit_tests {
                 .ok_or("missing trailing newline")?;
             assert!(
                 !body.chars().any(is_c0_del_c1),
-                "raw control U+{code:04X} leaked into sanitized line: {body:?}"
+                "raw control U+{code:04X} remained in sanitized line: {body:?}"
             );
             assert!(
                 body.starts_with("prefix-") && body.ends_with("-suffix"),
@@ -3107,7 +3100,9 @@ mod writable_set_unit_tests {
             assert!(issues.is_empty(), "root must emit no issues: {issues:?}");
             let lines = notes.into_note_lines();
             assert_eq!(lines.len(), 1);
-            assert!(lines.first().is_some_and(|l| l.contains("root (euid 0)")));
+            assert!(lines.first().is_some_and(|l| {
+                l.contains("run the check as the service account (current euid 0)")
+            }));
         }
 
         // 3. EACCES -> W033 with required wording (NOT "cannot be opened").
@@ -3167,7 +3162,7 @@ mod writable_set_unit_tests {
             );
             assert!(
                 issues.is_empty(),
-                "{tag} must be indeterminate and never emit W033: {issues:?}"
+                "{tag} must be indeterminate and emit no W033: {issues:?}"
             );
             let lines = notes.into_note_lines();
             assert_eq!(lines.len(), 1);

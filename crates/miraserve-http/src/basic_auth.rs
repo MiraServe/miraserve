@@ -388,14 +388,7 @@ struct Flight {
 /// logins, the running checks, a new charge and the settling of a finished check are each one
 /// atomic step. Shared across reloads with the area.
 ///
-/// The rule: no address learns whether a guess is right without paying for it first. A guess
-/// is charged to `table` before it is checked, and given back when it was right or nobody got a
-/// verdict (full queue, no bcrypt slot in time); so only wrong passwords ever add up to a 429,
-/// and a request blocked only by checks still running waits for one to end.
-/// Comparing a guess with the remembered logins also answers it (a match is let in), so a
-/// comparison whose check then gets no verdict moves to `unanswered`; an address that has used
-/// up its attempts between the two is no longer compared with the remembered logins (its
-/// requests go through bcrypt instead), but not refused.
+/// The throttle tracks failed checks and unanswered comparisons separately.
 pub(crate) struct AreaState {
     table: FailureTable,
     /// Comparisons with the remembered logins that got no verdict.
@@ -1105,7 +1098,7 @@ pub(crate) struct CompiledBasicAuth {
 pub(crate) fn users_file_problem(path: &Path, served_roots: &[PathBuf]) -> Option<String> {
     // Compare normalized configured path components.
     let inside = served_roots.iter().any(|root| lexically_within(path, root));
-    inside.then(|| "it is inside a served document root and could be downloaded".to_owned())
+    inside.then(|| "it is inside a served document root".to_owned())
 }
 
 /// Whether `path` is `root` or below it, comparing normalised components without touching the
@@ -1779,15 +1772,13 @@ mod tests {
         Ok(())
     }
 
-    /// A throttled address is refused before the remembered logins, so
-    /// it cannot guess at full speed and be let in when a guess matches a recently used
-    /// password.
+    /// A throttled address receives 429 before the remembered-login lookup.
     #[tokio::test]
-    async fn throttled_address_cannot_use_a_remembered_login() -> TestResult {
+    async fn throttled_address_does_not_use_a_remembered_login() -> TestResult {
         let users = TempUsersFile::new("throttle-cache")?;
         let auth = load_area(&users.config());
         let user_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 40)));
-        let attacker = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41)));
+        let other_client = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41)));
         // A real user signs in: the login is remembered.
         assert_eq!(
             auth.check(&[basic("ann:s3cret")], user_ip).await,
@@ -1796,13 +1787,13 @@ mod tests {
         // The client uses up its attempts, then tries the right password.
         for _ in 0..MAX_FAILURES_PER_MINUTE {
             assert_eq!(
-                auth.check(&[HeaderValue::from_static("Basic !!!")], attacker)
+                auth.check(&[HeaderValue::from_static("Basic !!!")], other_client)
                     .await,
                 AuthDecision::Denied
             );
         }
         assert_eq!(
-            auth.check(&[basic("ann:s3cret")], attacker).await,
+            auth.check(&[basic("ann:s3cret")], other_client).await,
             AuthDecision::Throttled
         );
         // The real user is unaffected.
@@ -2029,17 +2020,17 @@ mod tests {
     async fn an_address_whose_counters_are_all_shared_is_refused() -> TestResult {
         let users = TempUsersFile::new("collision")?;
         let auth = load_area(&users.config());
-        let victim = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)));
+        let second_client = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)));
         {
             let mut table = auth.failures.lock().unwrap_or_else(PoisonError::into_inner);
-            for slot in table.slots(victim) {
+            for slot in table.slots(second_client) {
                 for _ in 0..MAX_FAILURES_PER_MINUTE {
                     table.current.counts.add(slot);
                 }
             }
         }
         assert_eq!(
-            auth.check(&[basic("ann:s3cret")], victim).await,
+            auth.check(&[basic("ann:s3cret")], second_client).await,
             AuthDecision::Throttled
         );
         Ok(())
@@ -2663,7 +2654,7 @@ mod tests {
 
     /// A remembered login's last use never moves backwards.
     #[tokio::test]
-    async fn an_older_use_never_moves_a_login_back() -> TestResult {
+    async fn an_older_use_does_not_move_a_login_back() -> TestResult {
         let users = TempUsersFile::new("renew-order")?;
         let auth = load_area(&users.config());
         let key = key_of(&auth, "ann", "s3cret");

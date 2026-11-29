@@ -748,7 +748,7 @@ async fn try_files_hit_skips_earlier_candidates_and_index_probes() -> TestResult
 }
 
 #[tokio::test]
-async fn credential_file_and_hard_link_are_never_cached_or_served() -> TestResult {
+async fn credential_file_and_hard_link_are_not_cached_or_served() -> TestResult {
     let root = temp_root("credential")?;
     let cred_dir = temp_root("credential-secret")?;
     let secret_path = cred_dir.join("users.htpasswd");
@@ -1001,7 +1001,7 @@ async fn concurrent_fills_one_wins_none_blocks_and_long_keys_bypass() -> TestRes
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn p1_3_b_unidentified_credential_disables_hits_and_admissions() -> TestResult {
+async fn unidentified_credential_disables_hits_and_admissions() -> TestResult {
     let root = temp_root("unidentified-cred")?;
     let single = root.join("single.txt");
     fs::write(&single, b"single-link-v1")?;
@@ -1036,7 +1036,7 @@ async fn p1_3_b_unidentified_credential_disables_hits_and_admissions() -> TestRe
     assert_eq!(
         r2.status(),
         StatusCode::NOT_FOUND,
-        "P1-3(b): single-link file that gains a link under UNIDENTIFIED_CREDENTIAL must be refused"
+        "single-link file that gains a link under UNIDENTIFIED_CREDENTIAL must be refused"
     );
 
     // Also verify a previously cached entry cannot be hit once UNIDENTIFIED_CREDENTIAL is set.
@@ -1065,7 +1065,7 @@ async fn p1_3_b_unidentified_credential_disables_hits_and_admissions() -> TestRe
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn p1_4_range_and_if_range_bypass_direct_and_try_files() -> TestResult {
+async fn range_and_if_range_bypass_direct_and_try_files() -> TestResult {
     let root = temp_root("range-if-range")?;
     fs::write(root.join("a.txt"), b"0123456789")?;
     let candidates = vec!["{path}".to_owned(), "=404".to_owned()];
@@ -1140,8 +1140,8 @@ async fn p1_4_range_and_if_range_bypass_direct_and_try_files() -> TestResult {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult {
-    let root = temp_root("p2c-namespace")?;
+async fn setters_on_cloned_server_allocate_fresh_namespace() -> TestResult {
+    let root = temp_root("namespace")?;
     fs::write(root.join("a.html"), b"fallback-A")?;
     fs::write(root.join("b.html"), b"fallback-B")?;
     fs::write(root.join("note.txt"), b"note-content")?;
@@ -1179,7 +1179,7 @@ async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult 
     assert_eq!(
         read_body(*rb).await?,
         b"fallback-B",
-        "P2-c: rebinding try-files on clone must NOT hit old fallback-A entry"
+        "rebinding try-files on clone must NOT hit old fallback-A entry"
     );
 
     // 2. Rebinding try-files script predicate gets a fresh namespace id.
@@ -1237,7 +1237,7 @@ async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult 
         .await;
     assert!(
         matches!(out_p2, TryFilesOutcome::InternalRewrite(ref p) if p == "/dir/index.php"),
-        "P2-c: rebinding script predicate on clone must NOT hit old static index entry: {out_p2:?}"
+        "rebinding script predicate on clone must NOT hit old static index entry: {out_p2:?}"
     );
 
     // 3. Changing forbidden_extensions on a clone gets a fresh namespace id.
@@ -1252,7 +1252,7 @@ async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult 
     assert_eq!(
         rn2.status(),
         StatusCode::NOT_FOUND,
-        "P2-c: forbidding .txt on clone must NOT hit cached /note.txt"
+        "forbidding .txt on clone must NOT hit cached /note.txt"
     );
 
     // 4. Changing secret_files on a clone gets a fresh namespace id.
@@ -1266,7 +1266,7 @@ async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult 
     assert_eq!(
         rn3.status(),
         StatusCode::NOT_FOUND,
-        "P2-c: setting secret_files on clone must NOT hit cached /note.txt"
+        "setting secret_files on clone must NOT hit cached /note.txt"
     );
 
     drop(note_handle);
@@ -1276,8 +1276,8 @@ async fn p2_c_setters_on_cloned_server_allocate_fresh_namespace() -> TestResult 
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn p2_d_precompressed_sibling_requires_base_file_within_threshold() -> TestResult {
-    let root = temp_root("p2d-base-threshold")?;
+async fn precompressed_sibling_requires_base_file_within_threshold() -> TestResult {
+    let root = temp_root("base-threshold")?;
     // Base file > 256 KiB (300 KiB), tiny precompressed .br sibling (1 KiB).
     fs::write(root.join("big.js"), vec![b'x'; 300 * 1024])?;
     fs::write(root.join("big.js.br"), b"BR-BIG-V1")?;
@@ -1310,7 +1310,7 @@ async fn p2_d_precompressed_sibling_requires_base_file_within_threshold() -> Tes
     assert_eq!(
         counters.fills(),
         0,
-        "P2-d: precompressed sibling of >256 KiB base file must NOT be cached"
+        "precompressed sibling of >256 KiB base file must NOT be cached"
     );
     assert_eq!(cache.entry_count(), 0);
 
@@ -1344,8 +1344,8 @@ async fn p2_d_precompressed_sibling_requires_base_file_within_threshold() -> Tes
 /// `with_try_files_script_extensions` on a clone allocates a fresh namespace ID.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn p2_c_try_files_filtered_and_unfiltered_never_share_key() -> TestResult {
-    let root = temp_root("p2c-script-ext-ns")?;
+async fn try_files_filtered_and_unfiltered_use_distinct_keys() -> TestResult {
+    let root = temp_root("script-ext-ns")?;
     let dir = root.join("dir");
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("index.php"), b"<?php echo 1; ?>")?;
@@ -1390,7 +1390,7 @@ async fn p2_c_try_files_filtered_and_unfiltered_never_share_key() -> TestResult 
         .await;
     assert!(
         matches!(out2, TryFilesOutcome::InternalRewrite(ref target) if target == "/dir/index.php"),
-        "P2-c: filtered try-files must NOT hit unfiltered cached HTML entry: {out2:?}"
+        "filtered try-files must NOT hit unfiltered cached HTML entry: {out2:?}"
     );
     assert_eq!(counters.hits(), 0);
 
@@ -1424,7 +1424,7 @@ async fn p2_c_try_files_filtered_and_unfiltered_never_share_key() -> TestResult 
     assert_eq!(
         counters.hits(),
         hits_before_unfiltered,
-        "P2-c: unfiltered call must NOT hit a server bound to [.phtml]"
+        "unfiltered call must NOT hit a server bound to [.phtml]"
     );
 
     let srv_php = srv_phtml
@@ -1442,7 +1442,7 @@ async fn p2_c_try_files_filtered_and_unfiltered_never_share_key() -> TestResult 
         .await;
     assert!(
         matches!(out4, TryFilesOutcome::InternalRewrite(ref target) if target == "/dir/index.php"),
-        "P2-c: rebinding script extensions to [.php] must NOT hit [.phtml] cache entry: {out4:?}"
+        "rebinding script extensions to [.php] must NOT hit [.phtml] cache entry: {out4:?}"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -1455,8 +1455,8 @@ async fn p2_c_try_files_filtered_and_unfiltered_never_share_key() -> TestResult 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn p2_d_foreign_fill_start_across_caches_is_refused() -> TestResult {
-    let root = temp_root("p2d-foreign-fill-start")?;
+async fn foreign_fill_start_across_caches_is_refused() -> TestResult {
+    let root = temp_root("foreign-fill-start")?;
     fs::write(root.join("doc.txt"), b"v1-body")?;
 
     let clock_a = ManualClock::new();
@@ -1495,7 +1495,7 @@ async fn p2_d_foreign_fill_start_across_caches_is_refused() -> TestResult {
     assert_eq!(
         counters_b.fills(),
         0,
-        "P2-d: foreign FillStart must NOT admit via serve_canonical_with_query_with_start"
+        "foreign FillStart must NOT admit via serve_canonical_with_query_with_start"
     );
     assert_eq!(cache_b.entry_count(), 0);
 
@@ -1515,7 +1515,7 @@ async fn p2_d_foreign_fill_start_across_caches_is_refused() -> TestResult {
     assert_eq!(
         counters_b.fills(),
         0,
-        "P2-d: foreign FillStart must NOT admit via serve_canonical_looked_up_with_start"
+        "foreign FillStart must NOT admit via serve_canonical_looked_up_with_start"
     );
     assert_eq!(cache_b.entry_count(), 0);
 
@@ -1546,11 +1546,11 @@ async fn p2_d_foreign_fill_start_across_caches_is_refused() -> TestResult {
     assert_eq!(
         counters_b.fills(),
         0,
-        "P2-d: foreign FillStart must NOT admit via serve_try_files_canonical_routed_with_start"
+        "foreign FillStart must NOT admit via serve_try_files_canonical_routed_with_start"
     );
     assert!(
         sampled.is_none(),
-        "P2-d: foreign FillStart must NOT propagate through sampled_out"
+        "foreign FillStart must NOT propagate through sampled_out"
     );
     assert_eq!(cache_b.entry_count(), 0);
 
@@ -1615,7 +1615,7 @@ fn path_ends_with_extension_matches_pcre_final_newline_semantics() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn try_files_fallback_unless_extension_isolates_and_never_caches_refused_fallback()
+async fn try_files_fallback_unless_extension_isolates_and_skips_caching_refused_fallback()
 -> TestResult {
     let openat2_available = !matches!(
         rustix::fs::openat2(

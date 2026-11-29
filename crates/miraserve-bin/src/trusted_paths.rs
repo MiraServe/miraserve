@@ -12,20 +12,16 @@ use std::fmt::Write as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
-const NARROWED: &str = "trusted-paths (narrowed): does not yet inspect config file, read-tree, \
-    site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, acme-webroot, \
-    basic-auth, bot-auth, ai-publish keys, error-pages, upstream-tls, mcp-gateway, \
-    wasm-plugin, or non-rotating log paths";
+const NARROWED: &str = "trusted-paths: selected socket, ACME, rotating-log and publish-store paths";
 const HELP_GEN: &str = "keep every ancestor (and exclusive state directory) owned by root or the \
     service account, not group/other-writable, on an ordinary local POSIX filesystem; use absolute paths";
 const HELP_PROD: &str = "set the socket-tree directory owner to root or the service account, or \
     pass --allow-warning W034 if you trust that socket producer (--allow-warning W034 applies to \
     all W034 warnings under --strict)";
 const SYM_BAD: &str = "symbolic link whose own parent or target chain is untrusted";
-const TREE_WR: &str = "group or other writable \
-    (other accounts with search permission may be able to create or replace sockets)";
+const TREE_WR: &str = "group or other writable";
 const STKY_OWN: &str = "owner not trusted in sticky directory";
-const MISS_INH: &str = "if it is created later the permissions it would inherit are not verified";
+const MISS_INH: &str = "check the owner and mode after creation";
 type WalkRes = Result<Option<(PathBuf, OsString)>, Fail>;
 struct Ctx(Option<u32>, bool, Option<u32>, bool);
 struct Fail(PathBuf, Option<(u32, u32)>, String, u8);
@@ -115,7 +111,7 @@ pub(crate) fn check(out: &mut Vec<ConfigIssue>, l: &LoadedConfig, a: &CheckArgs)
         }
         if let Some(su) = mis {
             let t = format!("but the configured service account is uid {su}");
-            let m = format!("not verified: checked as uid {euid} {t}");
+            let m = format!("checked as uid {euid} {t}");
             fs.push(Fail(p.into(), None, m, 5));
         }
         for Fail(comp, meta, reason, fl) in fs {
@@ -203,7 +199,7 @@ fn split_segs(raw: &OsStr) -> (bool, Vec<OsString>) {
 }
 fn inspect_fd(c: &Ctx, fd: &OwnedFd, p: &Path) -> Result<(Stat, bool), Fail> {
     let st = fstat(fd).map_err(|e| fin(p, e))?;
-    let fb = "could not be verified on this filesystem";
+    let fb = "inspect ownership and mode on the service filesystem";
     let fse = |d: &str| Err(fst(p, &st, format!("{fb} ({d})"), 1));
     match (c.1, c.2 == Some(st.st_uid)) {
         (false, _) => return fse("identity mapping could not be established"),
@@ -228,7 +224,7 @@ fn check_node(ctx: &Ctx, leaf: Option<u8>, path: &Path, st: &Stat) -> Result<boo
     }
     let (uid, wr, stky) = (st.st_uid, st.st_mode & 0o022 != 0, st.st_mode & 0o1000 != 0);
     let unt = uid != 0 && ctx.0 != Some(uid);
-    let unk = "not verified: service uid is unknown; cannot verify ACME directory owner";
+    let unk = "service uid is unknown. Run as the configured service account";
     let ac = |s| format!("ACME directory must be owned by service uid {s} (owned by uid {uid})");
     match (leaf, ctx.0, unt, wr) {
         (Some(2), None, _, _) => fail(unk.into(), 0),
@@ -246,7 +242,7 @@ fn check_node(ctx: &Ctx, leaf: Option<u8>, path: &Path, st: &Stat) -> Result<boo
 fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
     let (is_abs, mut pending) = split_segs(raw.as_os_str());
     let fnv = |r: &str| Err(Fail(raw.into(), None, r.into(), 1));
-    let rel = "not verified: relative path depends on the working directory of the server";
+    let rel = "use an absolute path";
     let dd = pending.iter().any(|s| s == "..");
     let rt = pending.iter().all(|s| s == ".");
     match (raw.as_os_str().is_empty(), is_abs, role == 2, dd, rt) {
@@ -295,7 +291,7 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
         let fd = match op(&cur.0, &seg, OFlags::NOFOLLOW) {
             Ok(fd) => fd,
             Err(Errno::NOENT) if cur.3 => {
-                let m = "under a parent where another account could create it";
+                let m = "under a writable parent";
                 let r = format!("missing component '{}' {m}, and {MISS_INH}", fmt_os(&seg));
                 return Err(wrap(&via, fst(&cur.1, &cur.2, r, 0)));
             }
@@ -320,7 +316,7 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
         }
         if ft == FileType::Symlink {
             let (sw, pu) = (cur.2.st_mode & 0o1002 == 0o1002, cur.2.st_uid);
-            let unk = "not verified: service uid is unknown in sticky world-writable directory";
+            let unk = "service uid is unknown for this sticky directory";
             let blk = "blocked by fs.protected_symlinks for service uid";
             if let Some(w) = match (role == 2, cur.4 || nosym, sw, c.0) {
                 (true, _, _, _) => Some("symbolic links are not allowed for this role"),

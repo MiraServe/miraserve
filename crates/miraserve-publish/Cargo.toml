@@ -1,6 +1,6 @@
 [package]
 name = "miraserve-publish"
-description = "Signed atomic AI website publisher with Ed25519 verification, pre-flight secret/CSP checks, instant rollback, and MCP publishing tools for MiraServe"
+description = "Signed atomic AI website publisher with Ed25519 verification, pre-flight secret/CSP checks, rollback to a retained release, and MCP publishing tools for MiraServe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

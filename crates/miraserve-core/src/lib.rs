@@ -812,7 +812,7 @@ impl MiraServeServer {
             warn!(
                 acme_webroot = %webroot,
                 problem = %problem,
-                "an account other than root could replace the acme-webroot challenge directory; keep every parent directory root-owned and not group/other-writable"
+                "Keep every ACME challenge-directory ancestor root-owned and not group/other-writable."
             );
         }
         if let Some(webroot) = &initial_config.server.acme_webroot
@@ -1609,7 +1609,7 @@ impl RunningServer {
             .clone()
     }
 
-    /// Atomically reloads configuration from an in-memory KDL string with zero downtime.
+    /// Atomically reloads configuration from an in-memory KDL string.
     ///
     /// Uses 2-phase staging (preparing both HTTP router and TLS certificate table before
     /// committing anything) and preserves live ACME certificates across reloads. Any error
@@ -1622,7 +1622,7 @@ impl RunningServer {
         self.apply_reloaded_config(next_cfg, report.warnings.len())
     }
 
-    /// Atomically reloads configuration from disk with zero downtime.
+    /// Atomically reloads configuration from disk.
     ///
     /// # Errors
     /// Returns [`CoreError`] if reading, validation, router compilation, or cert loading fails.
@@ -3865,10 +3865,7 @@ pub fn replaceable_ancestor(path: &std::path::Path) -> Option<String> {
 fn warn_if_hardlinks_unprotected() {
     #[cfg(target_os = "linux")]
     if std::fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "0") {
-        warn!(
-            "fs.protected_hardlinks is 0: any local account can hard-link files it can read into \
-             a document root; set it to 1 (sysctl -w fs.protected_hardlinks=1) on shared hosting"
-        );
+        warn!("fs.protected_hardlinks is 0. On shared hosting set fs.protected_hardlinks=1.");
     }
 }
 
@@ -4398,7 +4395,7 @@ fn spawn_h3_udp_loop(
                     let Some(incoming) = incoming_opt else {
                         break;
                     };
-                    // RFC 9000 stateless QUIC Retry address validation prevents UDP amplification.
+                    // Request QUIC Retry when the peer address has not been validated.
                     if !incoming.remote_address_validated() {
                         let _ = incoming.retry();
                         continue;
@@ -4569,11 +4566,9 @@ mod conn_cap_tests {
             }
         }
         // A 5th distinct /64 inside the SAME /48 is rejected with Ipv6Prefix48.
-        let attacker_next_subnet = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 4, 0, 0, 0, 1));
+        let next_subnet = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 4, 0, 0, 0, 1));
         assert_eq!(
-            tracker
-                .try_acquire(attacker_next_subnet, max_per_ip, 4)
-                .err(),
+            tracker.try_acquire(next_subnet, max_per_ip, 4).err(),
             Some(ConnCapReason::Ipv6Prefix48)
         );
         // A completely different /48 allocation is unaffected.
@@ -4582,17 +4577,12 @@ mod conn_cap_tests {
 
         // Dropping one guard frees both its /64 and /48 slots cleanly.
         held.pop();
-        assert!(
-            tracker
-                .try_acquire(attacker_next_subnet, max_per_ip, 4)
-                .is_ok()
-        );
+        assert!(tracker.try_acquire(next_subnet, max_per_ip, 4).is_ok());
         Ok(())
     }
 
     #[test]
-    fn r6_dos_2_ipv6_prefix48_multiplier_is_configurable() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn ipv6_prefix48_multiplier_is_configurable() -> Result<(), Box<dyn std::error::Error>> {
         let tracker = Arc::new(PerIpConnTracker::default());
         let max_per_ip = 2_u32;
         let custom_mult = 6_u32; // /48 aggregate cap = 12 connections
@@ -4737,7 +4727,7 @@ mod conn_cap_tests {
         );
         assert!(
             !*lease3.evict_rx.borrow(),
-            "upgraded WebSocket lease3 must NEVER be evicted"
+            "upgraded WebSocket lease3 must not be evicted"
         );
 
         // 5th connection evicts lease2 (now the oldest remaining idle).
@@ -5401,15 +5391,15 @@ mod worker_loop_tests {
     /// `is_worker_loop_thread() == false`, and shuts down cleanly via the exact 0.1.4 shared
     /// runtime path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn m015_intersection_9_workers_absent_preserves_014_shared_runtime()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn workers_absent_preserves_014_shared_runtime() -> Result<(), Box<dyn std::error::Error>>
+    {
         #[cfg(target_os = "linux")]
         let _serial = hook_test_lock().lock().await;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-m015-i9-default-{}-{nanos}",
+            "miraserve-workers-default-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir)?;
@@ -5423,7 +5413,7 @@ mod worker_loop_tests {
             "server {{\n    listen \"127.0.0.1:{port}\" protocols=\"h2,h1\"\n}}\nsite \"shared-default.test\" {{\n    root \"{}\"\n}}\n",
             dir.to_string_lossy().replace('\\', "/")
         );
-        let (cfg, _) = miraserve_config::parse_kdl("i9-default.kdl", &kdl)?;
+        let (cfg, _) = miraserve_config::parse_kdl("workers-default.kdl", &kdl)?;
         assert_eq!(cfg.server.workers, Workers::Shared);
         assert!(cfg.server.workers.is_shared());
 
@@ -5483,7 +5473,7 @@ mod worker_loop_tests {
     /// helper as normal shutdown so a stuck worker thread cannot prevent startup from returning
     /// its error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn r1_item5_bounded_worker_join_returns_within_deadline_when_worker_stuck()
+    async fn bounded_worker_join_returns_within_deadline_when_worker_stuck()
     -> Result<(), Box<dyn std::error::Error>> {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();

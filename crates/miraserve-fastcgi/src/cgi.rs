@@ -1,6 +1,6 @@
 //! RFC 3875 CGI/1.1 response parser converting `FCGI_STDOUT` into an [`http::Response`].
 //!
-//! Enforces strict header-block bounds, rejects `1xx` interim status smuggling and
+//! Enforces strict header-block bounds, rejects `1xx` interim status codes and
 //! whitespace-before-colon header names, strips hop-by-hop/framing/`Alt-Svc` headers,
 //! and authoritatively computes `Content-Length` from the actual buffered body.
 
@@ -82,7 +82,7 @@ pub fn parse_cgi_bytes(stdout: &Bytes) -> Result<Response<Bytes>, FastCgiError> 
             let code_u16: u16 = code_token.parse().map_err(|_| {
                 FastCgiError::InvalidCgiResponse(format!("invalid CGI Status header '{val}'"))
             })?;
-            // Reject 1xx informational/upgrade statuses from CGI scripts (prevents 101 smuggling).
+            // Reject 1xx informational/upgrade statuses from CGI scripts.
             if (100..200).contains(&code_u16) {
                 return Err(FastCgiError::InvalidCgiResponse(format!(
                     "1xx interim CGI Status code {code_u16} is forbidden"

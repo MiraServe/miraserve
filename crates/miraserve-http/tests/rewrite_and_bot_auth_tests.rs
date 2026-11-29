@@ -20,7 +20,7 @@ use miraserve_tls::AcmeChallengeStore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SITE_HOST: &str = "r12.example.test";
+const SITE_HOST: &str = "rwbot.example.test";
 
 struct Site {
     engine: HttpEngine,
@@ -34,7 +34,7 @@ impl Drop for Site {
 }
 
 fn site(tag: &str, site_body: &str) -> Result<Site, Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join(format!("miraserve-r12-{tag}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("miraserve-rwbot-{tag}-{}", std::process::id()));
     for dir in ["reports", "vault", "public/sub", "posts"] {
         std::fs::create_dir_all(root.join(dir))?;
     }
@@ -61,7 +61,7 @@ site "{SITE_HOST}" {{
 "#,
         root.display()
     );
-    let (cfg, _) = parse_kdl("review12.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("rwbot.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     Ok(Site { engine, root })
 }
@@ -178,7 +178,7 @@ async fn alias_keeps_the_strict_path_rules_of_the_visitors_own_path() -> TestRes
 
 /// A capture between two literal `/` does not become a `..` segment of a redirect.
 #[tokio::test]
-async fn redirect_capture_cannot_form_a_parent_directory_segment() -> TestResult {
+async fn redirect_capture_does_not_form_a_parent_directory_segment() -> TestResult {
     let s = site("dots", REWRITES)?;
     let (status, location, _) = get(&s, "/out/a.txt").await?;
     assert_eq!(
@@ -332,7 +332,7 @@ async fn placeholder_text_in_the_request_is_not_expanded() -> TestResult {
 /// Path and query are expanded separately, so an empty query can neither join two
 /// slashes into a `//host` form nor turn a fixed query parameter into path text.
 #[tokio::test]
-async fn empty_query_cannot_change_the_shape_of_a_redirect() -> TestResult {
+async fn empty_query_does_not_change_the_shape_of_a_redirect() -> TestResult {
     let s = site("query", REDIRECT_ROUTES)?;
 
     assert_eq!(get(&s, "/q").await?.1, "/new?a=1");
@@ -420,7 +420,7 @@ site "{SITE_HOST}" {{
 }}
 "#
     );
-    parse_kdl("review12-config.kdl", &kdl)
+    parse_kdl("rwbot-config.kdl", &kdl)
         .err()
         .map(|err| format!("{err:?}"))
 }
@@ -547,7 +547,7 @@ async fn header_conditions_see_values_with_opaque_bytes() -> TestResult {
     rewrite {
         rule "^/img/" deny=403 {
             header "Referer" "."
-            not-header "Referer" "^https://r12[.]example[.]test/"
+            not-header "Referer" "^https://rwbot[.]example[.]test/"
         }
     }
 "#,
@@ -558,7 +558,7 @@ async fn header_conditions_see_values_with_opaque_bytes() -> TestResult {
     let mut own = HeaderMap::new();
     own.insert(
         "referer",
-        HeaderValue::from_static("https://r12.example.test/page"),
+        HeaderValue::from_static("https://rwbot.example.test/page"),
     );
     assert_eq!(
         send_with(&s, Method::GET, "/img/a.txt", &own).await?.0,
@@ -604,7 +604,7 @@ async fn file_conditions_treat_a_file_with_trailing_slash_as_absent() -> TestRes
 /// Configuration that would be dropped silently, or expanded on every request, is
 /// refused when it is loaded.
 #[test]
-fn round13_config_rejections() {
+fn rewrite_and_redirect_config_rejections() {
     // A property or child block on a condition line.
     for body in [
         r#"    rewrite { rule "^/a" pass=#true { header "X-A" "1" extra="2" } }"#,
@@ -843,10 +843,12 @@ async fn access_lists_allow_and_deny_by_visitor_address() -> TestResult {
         "not in 10.0.0.0/8"
     );
     // A forwarded address from an untrusted peer is ignored.
-    let mut spoof = HeaderMap::new();
-    spoof.insert("x-forwarded-for", HeaderValue::from_static("10.1.2.3"));
+    let mut client_xff = HeaderMap::new();
+    client_xff.insert("x-forwarded-for", HeaderValue::from_static("10.1.2.3"));
     assert_eq!(
-        send_with(&s, Method::GET, "/vault/v.txt", &spoof).await?.0,
+        send_with(&s, Method::GET, "/vault/v.txt", &client_xff)
+            .await?
+            .0,
         StatusCode::FORBIDDEN
     );
     assert!(
@@ -1008,7 +1010,7 @@ async fn site_basic_auth_protects_every_path_of_the_site() -> TestResult {
                 .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
             Some("no-store"),
-            "{path}: a refusal is never cacheable"
+            "{path}: a refusal is not cacheable"
         );
     }
     assert_eq!(
@@ -1098,7 +1100,7 @@ async fn users_file_inside_a_served_root_refuses_the_configuration() -> TestResu
         &format!(r#"    basic-auth "{}""#, users.display()),
     );
     let err = refused.err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(err.contains("could be downloaded"), "{err}");
+    assert!(err.contains("inside a served document root"), "{err}");
     Ok(())
 }
 
@@ -1163,7 +1165,7 @@ async fn users_file_writable_by_others_makes_the_site_unavailable() -> TestResul
 
 #[cfg(unix)]
 #[tokio::test]
-async fn users_files_are_never_served_through_a_linked_root() -> TestResult {
+async fn users_files_are_not_served_through_a_linked_root() -> TestResult {
     let users = users_file("linked-root")?;
     let auth_dir = users.parent().ok_or("no dir")?.to_path_buf();
     let base = std::env::temp_dir().join(format!("miraserve-linked-root-{}", std::process::id()));
@@ -1214,7 +1216,7 @@ site "b.example.test" {{
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,
-        "the users file is never served"
+        "the users file is not served"
     );
     let resp = engine.handle_request(get_b("/ok.txt")?, &ctx()).await;
     assert_eq!(

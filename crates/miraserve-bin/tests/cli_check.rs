@@ -252,8 +252,8 @@ fn version_and_planned_subcommands_behave_cleanly() -> TestResult {
         "expected features line with precompressed and header-rule-status in `miraserve version` output, got:\n{stdout}"
     );
 
-    // Verify `miraserve service generate` produces hardened systemd, systemd-keyd, launchd, and Windows units
-    // and rejects privileged root accounts or injection payloads fail-closed!
+    // Verify `miraserve service generate` produces systemd, systemd-keyd, launchd, and Windows units
+    // and rejects privileged root accounts or disallowed characters.
     for (target, expected_snippet) in [
         ("systemd", "AmbientCapabilities=CAP_NET_BIND_SERVICE"),
         ("systemd-keyd", "PrivateNetwork=yes"),
@@ -276,7 +276,7 @@ fn version_and_planned_subcommands_behave_cleanly() -> TestResult {
     }
 
     // Refuse privileged root users (including numeric `00`), systemd `%` specifiers,
-    // newline/shell injection, and Unicode smart-quote PowerShell terminators.
+    // newline/shell metacharacters, and Unicode smart-quote PowerShell terminators.
     for bad_args in [
         vec![
             "service", "generate", "--target", "systemd", "--user", "root",
@@ -325,13 +325,10 @@ fn version_and_planned_subcommands_behave_cleanly() -> TestResult {
             "json",
         ])
         .output()?;
-    assert!(
-        !ech.status.success(),
-        "ech-generate must fail closed while server-side ECH decryption is unavailable (ECH-1)"
-    );
+    assert!(!ech.status.success(), "ech-generate must exit non-zero");
     let ech_err = String::from_utf8_lossy(&ech.stderr);
     assert!(
-        ech_err.contains("refusing to print a DNS HTTPS ECH record"),
+        ech_err.contains("error: refusing to print a DNS HTTPS ECH record"),
         "expected explicit ECH refusal diagnostic, got: {ech_err}"
     );
     assert!(
@@ -395,7 +392,7 @@ fn publish_keygen_sign_verify_deploy_list_and_rollback_roundtrip() -> TestResult
         String::from_utf8_lossy(&keygen.stderr)
     );
 
-    // 2. Sign + Verify (`--site-id` is mandatory)
+    // 2. Sign + Verify (`--site-id` is required)
     let sign_no_site = Command::new(miraserve_bin())
         .args(["publish", "sign"])
         .arg(&v1_dir)
@@ -406,7 +403,7 @@ fn publish_keygen_sign_verify_deploy_list_and_rollback_roundtrip() -> TestResult
         .output()?;
     assert!(
         !sign_no_site.status.success(),
-        "publish sign without --site-id must fail (R5-PUB-4)"
+        "publish sign without --site-id must fail"
     );
 
     let sign = Command::new(miraserve_bin())
@@ -488,7 +485,7 @@ fn publish_keygen_sign_verify_deploy_list_and_rollback_roundtrip() -> TestResult
         Some(true)
     );
 
-    // 4. Reject leaked secret in pre-flight check
+    // 4. Reject secret pattern in pre-flight check
     let dep_bad = Command::new(miraserve_bin())
         .args(["publish", "deploy", "--allow-unconfigured-policy"])
         .arg(&bad_dir)
@@ -503,7 +500,7 @@ fn publish_keygen_sign_verify_deploy_list_and_rollback_roundtrip() -> TestResult
     let bad_err = String::from_utf8_lossy(&dep_bad.stderr);
     assert!(
         bad_err.contains("NO_SECRETS"),
-        "expected secret leak rejection, got: {bad_err}"
+        "expected NO_SECRETS rejection, got: {bad_err}"
     );
 
     // 5. Deploy V2
@@ -868,7 +865,7 @@ server {
         .output()?;
     assert!(
         !strip_out.status.success(),
-        "MIG-6: prefix-stripping proxy_pass must exit non-zero without --allow-insecure"
+        "prefix-stripping proxy_pass must exit non-zero without --allow-insecure"
     );
 
     // 4. cert generate-dev refuses to overwrite existing key without --force!
@@ -1106,14 +1103,12 @@ fn packaged_service_units_and_container_config_stay_in_sync() -> TestResult {
 /// - `keyd --socket tcp://127.0.0.1:0` fails fast when no HMAC auth secret is configured.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn cli_wave2_publish_config_policy_resign_and_keyd_tcp_auth_required() -> TestResult {
+fn cli_publish_config_policy_resign_and_keyd_tcp_auth_required() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::env::temp_dir().join(format!(
-        "miraserve-wave2-cli-{}-{nanos}",
-        std::process::id()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("miraserve-pub-cli-{}-{nanos}", std::process::id()));
     let storage_dir = base.join("releases");
     let site_dir = base.join("site");
     std::fs::create_dir_all(&site_dir)?;
@@ -1246,12 +1241,14 @@ site "policy.example.test" {{
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn cli_round3_starter_cert_boot_pid_lock_truncate_and_log_file() -> TestResult {
+fn cli_starter_cert_boot_pid_lock_truncate_and_log_file() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r3-run-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-starter-run-{}-{nanos}",
+        std::process::id()
+    ));
     let certs_dir = base.join("certs");
     let www_dir = base.join("www");
     let acme_dir = base.join("acme");
@@ -1405,7 +1402,7 @@ site "localhost" {{
         .output()?;
     assert!(
         !reload_fail.status.success(),
-        "live reload must exit non-zero when server SIGHUP reload fails (R4-SBX-1)"
+        "live reload must exit non-zero when server SIGHUP reload fails"
     );
     assert!(
         String::from_utf8_lossy(&reload_fail.stderr).contains("reload failed"),
@@ -1425,7 +1422,7 @@ site "localhost" {{
     // PID file MUST still exist (never unlinked!) and be truncated to 0 bytes
     assert!(
         pid_file.exists(),
-        "PID file must not be unlinked on shutdown (R3-RUN-1)"
+        "PID file must not be unlinked on shutdown"
     );
     assert_eq!(
         std::fs::metadata(&pid_file)?.len(),
@@ -1450,12 +1447,14 @@ site "localhost" {{
 /// - `miraserve keyd --allow-peer-user 0` / `root` rejected fail-closed.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn cli_round4_wave1_check_fs_stale_pid_and_keyd_peer_user() -> TestResult {
+fn cli_check_fs_stale_pid_and_keyd_peer_user() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r4w1-cli-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-check-cli-{}-{nanos}",
+        std::process::id()
+    ));
     let site_root = base.join("www");
     std::fs::create_dir_all(&site_root)?;
 
@@ -1581,7 +1580,7 @@ site "localhost" {{
     let bad_root_out = stdin_child.wait_with_output()?;
     assert!(
         !bad_root_out.status.success(),
-        "relative root \"etc\" on stdin must fail validation via E202 (R5-SBX-1)"
+        "relative root \"etc\" on stdin must fail validation via E202"
     );
     assert!(
         String::from_utf8_lossy(&bad_root_out.stderr).contains("E202"),
@@ -1600,7 +1599,7 @@ site "localhost" {{
         .output()?;
     assert!(
         !trav_out.status.success(),
-        "traversal root \"../etc\" must fail validation via E202 (R5-SBX-1)"
+        "traversal root \"../etc\" must fail validation via E202"
     );
     assert!(
         String::from_utf8_lossy(&trav_out.stderr).contains("E202"),
@@ -1617,7 +1616,7 @@ site "localhost" {{
         .output()?;
     assert!(
         !stale_reload.status.success(),
-        "reload must reject an unlocked stale PID file (R3-RUN-1)"
+        "reload must reject an unlocked stale PID file"
     );
     assert!(
         String::from_utf8_lossy(&stale_reload.stderr).contains("not locked"),
@@ -1652,12 +1651,12 @@ site "localhost" {{
 ///   `/usr/local`) fail validation with `E202`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
+fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base =
-        std::env::temp_dir().join(format!("miraserve-r5w1-cli-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("miraserve-check-fs-{}-{nanos}", std::process::id()));
     let certs_dir = base.join("certs");
     let site_root = base.join("www");
     std::fs::create_dir_all(&certs_dir)?;
@@ -1684,7 +1683,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
         let dir_mode = std::fs::metadata(&certs_dir)?.permissions().mode() & 0o777;
         assert_eq!(
             dir_mode, 0o750,
-            "cert generate-dev must preserve existing 0750 certs dir permissions (R5-PKG-2)"
+            "cert generate-dev must preserve existing 0750 certs dir permissions"
         );
         let key_mode = std::fs::metadata(&key_a)?.permissions().mode() & 0o777;
         assert_eq!(key_mode, 0o600, "generated private key must still be 0600");
@@ -1711,7 +1710,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
         .output()?;
     assert!(
         !zero_out.status.success(),
-        "0-byte cert/key must fail check --fs (R5-CHK-1)"
+        "0-byte cert/key must fail check --fs"
     );
     let zero_err = String::from_utf8_lossy(&zero_out.stderr);
     assert!(zero_err.contains("E301"), "expected E301, got: {zero_err}");
@@ -1742,7 +1741,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
         .output()?;
     assert!(
         !mismatch_out.status.success(),
-        "mismatched cert/key pair must fail check --fs (R5-CHK-1)"
+        "mismatched cert/key pair must fail check --fs"
     );
     let mismatch_err = String::from_utf8_lossy(&mismatch_out.stderr);
     assert!(
@@ -1769,7 +1768,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
         .output()?;
     assert!(
         !split_out.status.success(),
-        "missing keyd-socket must fail check --fs (R5-CHK-1)"
+        "missing keyd-socket must fail check --fs"
     );
     let split_err = String::from_utf8_lossy(&split_out.stderr);
     assert!(
@@ -1800,7 +1799,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
         std::fs::set_permissions(&ro_acme, std::fs::Permissions::from_mode(0o755))?;
         assert!(
             !acme_out.status.success(),
-            "read-only --acme-dir must fail check --fs (R5-CHK-1)"
+            "read-only --acme-dir must fail check --fs"
         );
         let acme_err = String::from_utf8_lossy(&acme_out.stderr);
         assert!(
@@ -1826,7 +1825,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
             .output()?;
         assert!(
             !out.status.success(),
-            "forbidden root '{forbidden}' must fail validation (R5-SBX-1)"
+            "forbidden root '{forbidden}' must fail validation"
         );
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -1844,7 +1843,7 @@ fn cli_round5_wave1_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult
 /// importing a stock Nginx config with relative `root html;` produces a valid absolute path
 /// (`/usr/share/nginx/html`) that passes `miraserve check`.
 #[test]
-fn r6_cfg_1_dev_local_quickstart_and_nginx_relative_root_pass_check() -> TestResult {
+fn dev_local_quickstart_and_nginx_relative_root_pass_check() -> TestResult {
     let dev_local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -1864,8 +1863,10 @@ fn r6_cfg_1_dev_local_quickstart_and_nginx_relative_root_pass_check() -> TestRes
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r6cfg1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-check-cfg-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&base)?;
     let nginx_conf = base.join("default.conf");
     std::fs::write(
@@ -1910,12 +1911,14 @@ fn r6_cfg_1_dev_local_quickstart_and_nginx_relative_root_pass_check() -> TestRes
 /// - `miraserve check --fs --acme-dir <dir>` rejects a `site.root` overlapping `<dir>`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization() -> TestResult {
+fn check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r6-chk-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-chk-acme-keyd-{}-{nanos}",
+        std::process::id()
+    ));
     let www = base.join("www");
     let custom_acme = base.join("acme-state");
     std::fs::create_dir_all(&www)?;
@@ -1937,7 +1940,7 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
         .output()?;
     assert!(
         acme_out.status.success(),
-        "R6-CHK-1: check --fs without --acme-dir must succeed in writable CWD; stderr={}",
+        "check --fs without --acme-dir must succeed in writable CWD; stderr={}",
         String::from_utf8_lossy(&acme_out.stderr)
     );
 
@@ -1945,16 +1948,16 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
     //    Keep `overlap.kdl` in a separate `conf/` directory so config-in-docroot
     //    does not preempt the ACME overlap check.
     let conf_dir = base.join("conf");
-    let leak_root = base.join("leak-root");
-    let nested_acme = leak_root.join("acme-state");
+    let overlap_root = base.join("overlap-root");
+    let nested_acme = overlap_root.join("acme-state");
     std::fs::create_dir_all(&conf_dir)?;
     std::fs::create_dir_all(&nested_acme)?;
     let overlap_cfg = conf_dir.join("overlap.kdl");
     std::fs::write(
         &overlap_cfg,
         format!(
-            "server {{\n    listen \":443\"\n    tls {{ acme {{ email \"ops@example.com\" }} }}\n}}\nsite \"leak.example.com\" {{ root \"{}\" }}\n",
-            leak_root.display()
+            "server {{\n    listen \":443\"\n    tls {{ acme {{ email \"ops@example.com\" }} }}\n}}\nsite \"overlap.example.com\" {{ root \"{}\" }}\n",
+            overlap_root.display()
         ),
     )?;
     let overlap_out = Command::new(miraserve_bin())
@@ -1964,7 +1967,7 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
         .output()?;
     assert!(
         !overlap_out.status.success(),
-        "R6-SBX-1: check --fs must reject site.root overlapping --acme-dir"
+        "check --fs must reject site.root overlapping --acme-dir"
     );
     let overlap_err = String::from_utf8_lossy(&overlap_out.stderr);
     assert!(
@@ -1993,7 +1996,7 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
         assert!(cert_gen.status.success());
 
         let sock_path =
-            std::path::PathBuf::from(format!("/tmp/ms-r6-chk-rej-{}.sock", std::process::id()));
+            std::path::PathBuf::from(format!("/tmp/ms-chk-rej-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
         let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
         // Spawn a background thread that accepts and immediately closes (exactly like keyd
@@ -2023,7 +2026,7 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
         let _ = std::fs::remove_file(&sock_path);
         assert!(
             !split_out.status.success(),
-            "R6-CHK-1: check --fs must fail when keyd closes/rejects the peer during ListCerts probe"
+            "check --fs must fail when keyd closes/rejects the peer during ListCerts probe"
         );
         let split_err = String::from_utf8_lossy(&split_out.stderr);
         assert!(
@@ -2041,13 +2044,14 @@ fn r6_chk_1_check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization
 /// `tmpfiles.d` snippet matching custom `--keyd-socket` / `--user` / `--peer-user` without
 /// hardcoding `/usr/lib/tmpfiles.d/miraserve.conf` or `SupplementaryGroups=miraserve`.
 #[test]
-fn r6_pkg_1_service_generate_systemd_keyd_emits_matching_tmpfiles_without_hardcoded_path()
--> TestResult {
+fn service_generate_systemd_keyd_emits_matching_tmpfiles_without_hardcoded_path() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r6-pkg-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-pkg-tmpfiles-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&base)?;
     let unit_path = base.join("custom-keyd.service");
 
@@ -2079,7 +2083,7 @@ fn r6_pkg_1_service_generate_systemd_keyd_emits_matching_tmpfiles_without_hardco
     assert!(!unit_text.contains("/usr/lib/tmpfiles.d/miraserve.conf"));
     assert!(
         unit_text.contains("SupplementaryGroups=edge-worker"),
-        "R7-PKG-1: Unix-socket systemd-keyd unit must include SupplementaryGroups=<peer_user> to traverse 0750 config directories"
+        "Unix-socket systemd-keyd unit must include SupplementaryGroups=<peer_user> to traverse 0750 config directories"
     );
     assert!(
         unit_text
@@ -2091,7 +2095,7 @@ fn r6_pkg_1_service_generate_systemd_keyd_emits_matching_tmpfiles_without_hardco
     let sidecar_tmpfiles = base.join("custom-keyd.tmpfiles.conf");
     assert!(
         sidecar_tmpfiles.is_file(),
-        "R6-PKG-1: expected companion tmpfiles.conf at {}",
+        "expected companion tmpfiles.conf at {}",
         sidecar_tmpfiles.display()
     );
     let tf_text = std::fs::read_to_string(&sidecar_tmpfiles)?;
@@ -2108,12 +2112,14 @@ fn r6_pkg_1_service_generate_systemd_keyd_emits_matching_tmpfiles_without_hardco
 /// Unix-socket unit, or keyd cannot traverse `0750 root:<peer_user>` `/etc/miraserve/conf` to read
 /// its config.
 #[test]
-fn r8_pkg_1_loopback_tcp_keyd_unit_keeps_supplementary_group() -> TestResult {
+fn loopback_tcp_keyd_unit_keeps_supplementary_group() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r8-pkg-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-pkg-tcp-group-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&base)?;
     let unit_path = base.join("tcp-keyd.service");
 
@@ -2141,7 +2147,7 @@ fn r8_pkg_1_loopback_tcp_keyd_unit_keeps_supplementary_group() -> TestResult {
     let unit_text = std::fs::read_to_string(&unit_path)?;
     assert!(
         unit_text.contains("SupplementaryGroups=edge-worker"),
-        "R8-PKG-1: loopback-TCP systemd-keyd unit must include SupplementaryGroups=<peer_user>, got:\n{unit_text}"
+        "loopback-TCP systemd-keyd unit must include SupplementaryGroups=<peer_user>, got:\n{unit_text}"
     );
     assert!(
         unit_text.contains("tcp://127.0.0.1:9555"),
@@ -2157,13 +2163,15 @@ fn r8_pkg_1_loopback_tcp_keyd_unit_keeps_supplementary_group() -> TestResult {
 /// and `ExecStart`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_chk_1_check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_exec_start_pre()
--> TestResult {
+fn check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_exec_start_pre() -> TestResult
+{
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r7-chk-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-chk-secret-{}-{nanos}",
+        std::process::id()
+    ));
     let www = base.join("www");
     std::fs::create_dir_all(&www)?;
 
@@ -2220,11 +2228,11 @@ fn r7_chk_1_check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_
     ] {
         assert!(
             line.contains(&expected_acme_arg),
-            "G5: {label} must include `{expected_acme_arg}`; got: {line}"
+            "{label} must include `{expected_acme_arg}`; got: {line}"
         );
         assert!(
             line.contains(&expected_secret_arg),
-            "R7-CHK-1 / G5: {label} must include `{expected_secret_arg}`; got: {line}"
+            "{label} must include `{expected_secret_arg}`; got: {line}"
         );
     }
 
@@ -2286,7 +2294,7 @@ fn r7_chk_1_check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_
         .output()?;
     assert!(
         !missing_secret.status.success(),
-        "R7-CHK-1: check --fs without --keyd-auth-secret-file must fail against authenticated TCP keyd"
+        "check --fs without --keyd-auth-secret-file must fail against authenticated TCP keyd"
     );
 
     let with_secret = Command::new(miraserve_bin())
@@ -2299,7 +2307,7 @@ fn r7_chk_1_check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_
 
     assert!(
         with_secret.status.success(),
-        "R7-CHK-1: check --fs --keyd-auth-secret-file must succeed against authenticated TCP keyd; stderr={}",
+        "check --fs --keyd-auth-secret-file must succeed against authenticated TCP keyd; stderr={}",
         String::from_utf8_lossy(&with_secret.stderr)
     );
 
@@ -2311,12 +2319,12 @@ fn r7_chk_1_check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_
 /// cleanly, and `miraserve import -o <dangling-symlink>` refuses to follow or create the target
 /// (both with and without `--force`).
 #[test]
-fn r7_mig_13_17_cli_source_root_and_refuse_dangling_symlink_output() -> TestResult {
+fn cli_import_source_root_and_refuse_dangling_symlink_output() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r7-mig-cli-{}-{nanos}",
+        "miraserve-import-cli-{}-{nanos}",
         std::process::id()
     ));
     let tree = base.join("copied-nginx");
@@ -2339,7 +2347,7 @@ fn r7_mig_13_17_cli_source_root_and_refuse_dangling_symlink_output() -> TestResu
         .output()?;
     assert!(
         ok_out.status.success(),
-        "R7-MIG-13: import --source-root failed: {}",
+        "import --source-root failed: {}",
         String::from_utf8_lossy(&ok_out.stderr)
     );
     let kdl_text = String::from_utf8_lossy(&ok_out.stdout);
@@ -2348,7 +2356,7 @@ fn r7_mig_13_17_cli_source_root_and_refuse_dangling_symlink_output() -> TestResu
     // 2. `-o` pointing to a dangling symlink MUST fail and NEVER create its target!
     #[cfg(unix)]
     {
-        let dangling_target = base.join("should-never-exist.kdl");
+        let dangling_target = base.join("missing-target.kdl");
         let dangling_link = base.join("out-link.kdl");
         std::os::unix::fs::symlink(&dangling_target, &dangling_link)?;
         for extra in [Vec::<&str>::new(), vec!["--force"]] {
@@ -2363,11 +2371,11 @@ fn r7_mig_13_17_cli_source_root_and_refuse_dangling_symlink_output() -> TestResu
             let res = cmd.arg(&main_conf).output()?;
             assert!(
                 !res.status.success(),
-                "R7-MIG-17: import -o <dangling-symlink> MUST refuse"
+                "import -o <dangling-symlink> MUST refuse"
             );
             assert!(
                 !dangling_target.exists(),
-                "R7-MIG-17: import -o MUST NOT create dangling symlink target"
+                "import -o MUST NOT create dangling symlink target"
             );
         }
     }
@@ -2380,14 +2388,14 @@ fn r7_mig_13_17_cli_source_root_and_refuse_dangling_symlink_output() -> TestResu
 /// when a site document root is a symlink resolving to `/etc`, instead of emitting only `W017`.
 #[test]
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
-fn r7_sbx_2_check_fs_rejects_symlink_docroot_to_etc_with_hard_e301_error() -> TestResult {
+fn check_fs_rejects_symlink_docroot_to_etc_with_hard_e301_error() -> TestResult {
     #[cfg(unix)]
     {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let base =
-            std::env::temp_dir().join(format!("miraserve-r7-sbx-2-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("miraserve-sym-etc-{}-{nanos}", std::process::id()));
         let conf_dir = base.join("conf");
         std::fs::create_dir_all(&conf_dir)?;
         let cert_path = base.join("cert.pem");
@@ -2432,7 +2440,7 @@ site "sym.local" {{
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && stderr.contains("E301"),
-            "R7-SBX-2: non-strict `check --fs` must fail with E301 for symlink -> /etc, got status={:?} stderr={stderr}",
+            "non-strict `check --fs` must fail with E301 for symlink -> /etc, got status={:?} stderr={stderr}",
             out.status
         );
 
@@ -2624,13 +2632,12 @@ site "a.example" { root "/var/www/a.example" }
 ///   matching runtime tenant isolation.
 #[allow(clippy::too_many_lines)]
 #[test]
-fn wave5_reload_runs_fs_checks_and_check_fs_catches_intermediate_error_page_symlink() -> TestResult
-{
+fn reload_runs_fs_checks_and_check_fs_catches_intermediate_error_page_symlink() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-wave5-cli-{}-{nanos}",
+        "miraserve-reload-fs-cli-{}-{nanos}",
         std::process::id()
     ));
     let good_root = base.join("good-site");
@@ -2754,12 +2761,12 @@ site "deleted.example" {{
 /// on validation issues and warnings, AND `E301` filesystem errors must include BOTH `path`
 /// AND exact `location` (`line`, `column`, `offset`, `length`).
 #[test]
-fn wave6_json_check_report_includes_config_key_path_and_e301_location() -> TestResult {
+fn json_check_report_includes_config_key_path_and_e301_location() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-wave6-json-{}-{nanos}",
+        "miraserve-check-json-{}-{nanos}",
         std::process::id()
     ));
     let root = base.join("www");
@@ -2836,12 +2843,12 @@ site "json.example" {{
 /// Startup with `--access-log` or `--log-file` overlapping a served document root
 /// MUST fail before opening or creating the log file inside the served directory.
 #[test]
-fn g7_p1_startup_rejects_log_inside_docroot_before_creating_file() -> TestResult {
+fn startup_rejects_log_inside_docroot_before_creating_file() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-p1-startup-{}-{nanos}",
+        "miraserve-log-docroot-startup-{}-{nanos}",
         std::process::id()
     ));
     let www = base.join("www");
@@ -2860,7 +2867,7 @@ site "app.example.test" {{
     );
     std::fs::write(&cfg_path, &kdl)?;
 
-    let forbidden_log = www.join("should-never-exist.log");
+    let forbidden_log = www.join("disallowed.log");
     let out = Command::new(miraserve_bin())
         .args(["run", "--dev-tls", "--no-sandbox"])
         .arg(&cfg_path)
@@ -2889,13 +2896,12 @@ site "app.example.test" {{
 /// excluded directory or a configured trust-anchor directory MUST be rejected BEFORE `init_tracing`
 /// creates or opens the log file — matching live reload's exact fail-closed policy.
 #[test]
-fn g7_r3_p2_startup_rejects_rotating_log_in_trust_or_excluded_dir_before_creating_file()
--> TestResult {
+fn startup_rejects_rotating_log_in_trust_or_excluded_dir_before_creating_file() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-r3-startup-{}-{nanos}",
+        "miraserve-rot-log-startup-{}-{nanos}",
         std::process::id()
     ));
     let www = base.join("www");
@@ -2968,7 +2974,7 @@ site "app.example.test" {{
             ])
             .arg(&cfg_path)
             .arg("--access-log")
-            .arg(sym_etc.join("miraserve-never-open.log"))
+            .arg(sym_etc.join("miraserve-disallowed.log"))
             .output()?;
         assert!(
             !out_etc.status.success(),
@@ -2991,12 +2997,12 @@ site "app.example.test" {{
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn g7_r5_p2_run_accepts_non_rotating_log_beside_www_and_refuses_rotation() -> TestResult {
+fn run_accepts_non_rotating_log_beside_www_and_refuses_rotation() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r5-run-beside-{}-{nanos}",
+        "miraserve-run-beside-{}-{nanos}",
         std::process::id()
     ));
     let www = base.join("www");
@@ -3092,7 +3098,7 @@ site "localhost" {{
     }
     assert!(
         listening,
-        "server never accepted connections on port {port}"
+        "server did not accept connections on port {port}"
     );
     std::thread::sleep(std::time::Duration::from_millis(300));
     let _ = Command::new("kill").args(["-TERM", &expected_pid]).status();
@@ -3118,7 +3124,7 @@ site "localhost" {{
     ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"
 )]
 #[allow(clippy::too_many_lines)]
-fn g7_r7_enforced_cli_non_rotating_access_log_records_before_and_after_reload() -> TestResult {
+fn enforced_cli_non_rotating_access_log_records_before_and_after_reload() -> TestResult {
     use rustls::pki_types::pem::PemObject as _;
     use std::io::{Read as _, Write as _};
     use std::sync::Arc;
@@ -3127,7 +3133,7 @@ fn g7_r7_enforced_cli_non_rotating_access_log_records_before_and_after_reload() 
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::fs::canonicalize(std::env::temp_dir())?.join(format!(
-        "miraserve-r7-cli-log-{}-{nanos}",
+        "miraserve-enforced-cli-log-{}-{nanos}",
         std::process::id()
     ));
     let www = base.join("www");
@@ -3225,7 +3231,7 @@ site "logreload.example" {{
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(ready, "miraserve CLI never became ready on port {port}");
+    assert!(ready, "miraserve CLI did not become ready on port {port}");
 
     let mut roots = rustls::RootCertStore::empty();
     let cert_pem = std::fs::read(&cert_path)?;
@@ -3665,7 +3671,7 @@ site "good.example" {{
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(ready, "miraserve never became ready on port {port}");
+    assert!(ready, "miraserve did not become ready on port {port}");
 
     let reload_out = Command::new(miraserve_bin())
         .args(["reload", "--format", "json", "--pid-file"])
@@ -5576,7 +5582,7 @@ site "utf8.example.test" {{
 #[test]
 fn check_fs_sibling_scan_effective_policy_intermediate_symlink_and_site_budget() -> TestResult {
     let base = std::env::temp_dir().join(format!(
-        "miraserve-check-precomp-r1-{}-{}",
+        "miraserve-check-precomp-policy-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -5645,7 +5651,7 @@ fn check_fs_sibling_scan_effective_policy_intermediate_symlink_and_site_budget()
     std::fs::create_dir_all(link_parent.join("public"))?;
 
     let link_root = link_parent.join("public");
-    let cfg_path = base.join("r1.kdl");
+    let cfg_path = base.join("precomp-policy.kdl");
     let p = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
     std::fs::write(
         &cfg_path,
@@ -5773,9 +5779,9 @@ site "inter-symlink.example.test" {{
 ///    trigger inference nor suppress the site's own root note.
 #[allow(clippy::too_many_lines)]
 #[test]
-fn check_fs_sibling_note_is_factual_and_fixes_codex_three_cases() -> TestResult {
+fn check_fs_sibling_note_is_factual_for_symlink_and_mount_cases() -> TestResult {
     let base = std::env::temp_dir().join(format!(
-        "miraserve-check-precomp-r2-{}-{}",
+        "miraserve-check-precomp-notes-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -5804,7 +5810,7 @@ fn check_fs_sibling_note_is_factual_and_fixes_codex_three_cases() -> TestResult 
     std::fs::write(root_case3.join("index.html.zst"), b"zst")?;
 
     let p = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
-    let cfg_path = base.join("r2.kdl");
+    let cfg_path = base.join("precomp-notes.kdl");
     std::fs::write(
         &cfg_path,
         format!(
@@ -6115,42 +6121,9 @@ site "cached.example.com" {
 }
 
 const EXPECTED_ALLOW_OPENAT2_REPLACEMENT: &str = concat!(
-    "# RestrictSUIDSGID omitted (--allow-openat2): systemd's filter answers ENOSYS to every\n",
-    "# openat2(), disabling whole-path lookups, file-cache admission, and inline worker lookups.\n",
-    "# Replaced in-process by MiraServe's seccomp-bpf set-ID policy (active under seccomp\n",
-    "# \"strict\" and \"standard\", NOT under seccomp \"off\" or --no-sandbox), which rejects\n",
-    "# S_ISUID/S_ISGID with EPERM on chmod/fchmod/fchmodat/fchmodat2/mkdir/mkdirat/mknod/\n",
-    "# mknodat/creat/open/openat/mq_open and denies io_uring_{setup,enter,register} in both\n",
-    "# modes. Note: on systemd 258+ with DefaultRestrictSUIDSGID=yes in systemd-system.conf,\n",
-    "# omitting this line still inherits yes (add a drop-in with RestrictSUIDSGID=no).\n",
-    "# Residual (why this is opt-in): seccomp cannot read openat2()'s struct open_how, so a\n",
-    "# compromised worker can create a service-owned set-ID inode (group: effective group, or\n",
-    "# the parent's on a set-GID parent) via openat2 with O_CREAT or O_TMPFILE where its\n",
-    "# effective filesystem policy permits it, and chmod service-owned dirs to be searchable\n",
-    "# (Landlock does not mediate chmod). With enforcing Landlock, named regular-file creation\n",
-    "# (MakeReg) is limited to: --acme-dir (packaged /var/lib/miraserve/acme under /var/lib/\n",
-    "# miraserve, both miraserve:miraserve), ai-publish.storage if set (packaged /var/lib/\n",
-    "# miraserve/releases, miraserve:miraserve), and any rotating-log parent if --log-max-bytes\n",
-    "# > 0 (packaged /var/log/miraserve, miraserve:miraserve). Unnamed O_TMPFILE creation is\n",
-    "# checked by Landlock as a file open (WriteFile, not MakeReg), so configured socket-tree\n",
-    "# dirs can also admit an unnamed inode where the effective mount is writable (a tree\n",
-    "# outside this unit's writable paths is read-only; one under /var/log/miraserve is not)\n",
-    "# and the filesystem and Unix permissions allow. Naming it (linkat) is a separate\n",
-    "# operation that needs MakeReg at the destination (and Refer cross-dir, or fails EXDEV on\n",
-    "# ABI v1): a socket-tree grant ALONE gives no such right, but the grants of one Landlock\n",
-    "# ruleset add up, so a socket-tree beneath a writable grant (e.g. a rotating-log parent)\n",
-    "# can be named in. Without Landlock, whatever the unit and permissions leave writable is\n",
-    "# reachable. NoNewPrivileges=yes and Strict's exec denial protect the worker only; modes\n",
-    "# on service-owned dirs (0700/0750) do NOT bound a compromised worker. No CAP_CHOWN (never\n",
-    "# root-owned); ordinary unprivileged writes can clear set-ID bits. If a usable marked\n",
-    "# executable survives, another local process that EXECUTES it may gain the file owner's\n",
-    "# UID (from S_ISUID) and/or its group (from S_ISGID with group-execute) independently,\n",
-    "# and so reach files accessible to that UID or GID (including worker-owned certs/keys and\n",
-    "# ACME account material; split miraserve-keyd isolates only its own signing keys, disables\n",
-    "# built-in ACME issuance, and leaves existing worker-owned ACME account material in\n",
-    "# place). A root-controlled, non-searchable ancestor is a pathname control only (it does\n",
-    "# not stop a process handed an open fd via a Unix socket); what suppresses the credential\n",
-    "# change is nosuid on every mount through which the inode can be executed.\n",
+    "# Generated with --allow-openat2.\n",
+    "# If the system manager sets DefaultRestrictSUIDSGID=yes, set RestrictSUIDSGID=no\n",
+    "# in this worker unit's drop-in.\n",
 );
 
 /// Golden test for `miraserve service generate --target systemd --allow-openat2`:
@@ -6513,7 +6486,7 @@ fn assert_enosys_check_cases(
         .unwrap_or_default();
     if off_notes.len() != 1
         || !off_notes.first().is_some_and(|n| {
-            n.contains("NO set-ID protection")
+            n.contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off;")
                 && n.contains("do NOT remove RestrictSUIDSGID=yes")
                 && !n.contains("--allow-openat2")
         })
@@ -6641,13 +6614,13 @@ fn startup_reports_openat2_refusal_for_active_seccomp_and_no_sandbox() -> TestRe
             .collect();
         if nosbx_matches.len() != 1
             || !nosbx_matches.first().is_some_and(|l| {
-                l.contains("NO set-ID protection")
+                l.contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off;")
                     && l.contains("do NOT remove RestrictSUIDSGID=yes")
                     && !l.contains("--allow-openat2")
             })
         {
             return Err(format!(
-                "expected --no-sandbox openat2 advisory warning of NO set-ID protection, got:\n{log_nosbx}"
+                "expected --no-sandbox openat2 advisory keeping RestrictSUIDSGID=yes, got:\n{log_nosbx}"
             ));
         }
         Ok(())
@@ -6939,7 +6912,7 @@ fn service_generate_print_writable_set_matches_parsed_unit_and_pins_no_php_dir()
         // Pin: no PHP socket directory is ever left writable by the unit.
         assert!(
             actual_all.iter().all(|l| !l.contains("/run/php")),
-            "generated unit must never include /run/php: {actual_all:?}"
+            "generated unit must omit /run/php: {actual_all:?}"
         );
         // Custom --log-dir is ignored by systemd (LogsDirectory=miraserve always uses /var/log/miraserve).
         assert!(
@@ -8017,7 +7990,7 @@ site "ctrltarget.example.com" {{
                 assert_eq!(chk_ctrl.stdout, [] as [u8; 0]);
                 assert!(
                     !chk_ctrl.stderr.contains(&0x07),
-                    "raw control byte must never be printed"
+                    "raw control byte must not be printed"
                 );
                 let ctrl_stderr = String::from_utf8_lossy(&chk_ctrl.stderr);
                 assert!(
@@ -8032,7 +8005,11 @@ site "ctrltarget.example.com" {{
     // 1f. Control characters: a nonexistent POSITIONAL config filename
     //     containing a newline MUST be rejected without printing the raw newline to stderr.
     let bad_cfg_out = Command::new(miraserve_bin())
-        .args(["check", "--writable-set", "/tmp/nonexistent\ninjected.kdl"])
+        .args([
+            "check",
+            "--writable-set",
+            "/tmp/nonexistent\nsecond-line.kdl",
+        ])
         .output()?;
     assert!(
         !bad_cfg_out.status.success(),
@@ -8041,8 +8018,8 @@ site "ctrltarget.example.com" {{
     assert_eq!(bad_cfg_out.stdout, [] as [u8; 0]);
     let bad_cfg_stderr = String::from_utf8_lossy(&bad_cfg_out.stderr);
     assert!(
-        !bad_cfg_stderr.contains("nonexistent\ninjected.kdl"),
-        "raw newline in positional config filename must never reach stderr: {bad_cfg_stderr:?}"
+        !bad_cfg_stderr.contains("nonexistent\nsecond-line.kdl"),
+        "raw newline in positional config filename must not reach stderr: {bad_cfg_stderr:?}"
     );
     assert!(
         bad_cfg_stderr.contains("control character"),
@@ -8052,8 +8029,8 @@ site "ctrltarget.example.com" {{
     // 2. Direct newline and other control characters — INCLUDING relative paths that would
     //    otherwise trigger W017 — are REFUSED BEFORE any diagnostic interpolates them.
     for bad_acme in [
-        "/tmp/evil\ninjected",
-        "rel\ninjected",
+        "/tmp/bad\nsecond-line",
+        "rel\nsecond-line",
         "/tmp/evil\rbar",
         "/tmp/evil\x07bell",
         "/tmp/evil\tbar",
@@ -8076,7 +8053,9 @@ site "ctrltarget.example.com" {{
         );
         assert_eq!(svc_bad.stdout, [] as [u8; 0]);
         let svc_stderr = String::from_utf8_lossy(&svc_bad.stderr);
-        assert!(!svc_stderr.contains("evil\ninjected") && !svc_stderr.contains("rel\ninjected"));
+        assert!(
+            !svc_stderr.contains("bad\nsecond-line") && !svc_stderr.contains("rel\nsecond-line")
+        );
 
         // check --writable-set (NON-STRICT!) via --acme-dir
         let cfg_kdl = r#"
@@ -8108,8 +8087,8 @@ site "ctrl.example.com" {
         assert_eq!(chk_bad.stdout, [] as [u8; 0]);
         let stderr_str = String::from_utf8_lossy(&chk_bad.stderr);
         assert!(
-            !stderr_str.contains("evil\ninjected")
-                && !stderr_str.contains("rel\ninjected")
+            !stderr_str.contains("bad\nsecond-line")
+                && !stderr_str.contains("rel\nsecond-line")
                 && !stderr_str.contains("W017"),
             "control char must be rejected before W017 interpolation: {stderr_str:?}"
         );
@@ -8413,7 +8392,7 @@ fn writable_set_propagates_stdout_write_errors_on_dev_full() -> TestResult {
 ///    FIFO config with no writer because the report branch runs before config reads.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn service_generate_keyd_spaced_filename_matches_74a8243_and_fifo_config_does_not_block()
+fn service_generate_keyd_spaced_filename_matches_packaged_unit_and_fifo_config_does_not_block()
 -> TestResult {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -8421,11 +8400,11 @@ fn service_generate_keyd_spaced_filename_matches_74a8243_and_fifo_config_does_no
     let pinned_default_keyd = String::from_utf8(std::fs::read(
         repo_root.join("packaging/systemd/miraserve-keyd.service"),
     )?)?;
-    let expected_spaced_unit = pinned_default_keyd.replace(
+    let expected_keyd_unit = pinned_default_keyd.replace(
         "--socket \"/run/miraserve-keyd/keyd.sock\"",
         "--socket \"/run/miraserve-keyd/signer A.sock\"",
     );
-    assert_ne!(expected_spaced_unit, pinned_default_keyd);
+    assert_ne!(expected_keyd_unit, pinned_default_keyd);
 
     let out = Command::new(miraserve_bin())
         .args([
@@ -8439,13 +8418,13 @@ fn service_generate_keyd_spaced_filename_matches_74a8243_and_fifo_config_does_no
         .output()?;
     assert!(
         out.status.success(),
-        "spaced keyd socket filename must be accepted as at 74a8243, stderr: {}",
+        "spaced keyd socket filename must be accepted, stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
         String::from_utf8(out.stdout)?,
-        expected_spaced_unit,
-        "generated unit bytes must match 74a8243 byte-for-byte"
+        expected_keyd_unit,
+        "generated unit bytes must match the packaged unit byte-for-byte"
     );
     assert_eq!(
         String::from_utf8(out.stderr)?,
@@ -8546,7 +8525,7 @@ fn service_generate_keyd_spaced_filename_matches_74a8243_and_fifo_config_does_no
 #[test]
 #[allow(clippy::too_many_lines)]
 fn writable_set_hard_rejections_and_c0_del_c1_sanitizer() -> TestResult {
-    let base = std::env::temp_dir().join(format!("miraserve-ws-r4-p2-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("miraserve-ws-sanitize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let tenant_home = base.join("tenants/alice");
     let tenant_root = tenant_home.join("public_html");
@@ -8659,11 +8638,11 @@ site "pubetc.example.com" {{
     );
     assert!(
         !has_raw_ctrl(&cert_stderr),
-        "raw C0/DEL/C1 control char leaked to stderr: {cert_stderr:?}"
+        "raw C0/DEL/C1 control char remained in stderr: {cert_stderr:?}"
     );
     assert!(
         !has_raw_ctrl(&cert_stdout),
-        "raw C0/DEL/C1 control char leaked to stdout: {cert_stdout:?}"
+        "raw C0/DEL/C1 control char remained in stdout: {cert_stdout:?}"
     );
 
     // 4. KDL validation error carrying raw C0/DEL/C1 chars in source also produces zero raw
@@ -8684,7 +8663,7 @@ site "pubetc.example.com" {{
     let syntax_stderr = String::from_utf8(syntax_out.stderr)?;
     assert!(
         !has_raw_ctrl(&syntax_stderr),
-        "raw C0/DEL/C1 control char leaked to stderr on validation error: {syntax_stderr:?}"
+        "raw C0/DEL/C1 control char remained in stderr on validation error: {syntax_stderr:?}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -8805,7 +8784,7 @@ fn writable_set_under_lowered_rlimit_nofile_preserves_superset_and_fails_on_emfi
         let expected_b = format!("writable landlock {}", canon_healthy_store.display());
         assert!(
             lines_a.iter().any(|l| *l == expected_b),
-            "healthy tenant Site B's publish store must be pinned and reported under RLIMIT_NOFILE=256 (never silently omitted): {lines_a:?}"
+            "healthy tenant Site B's publish store must be pinned and reported under RLIMIT_NOFILE=256 (must not be omitted): {lines_a:?}"
         );
         let first_a_sock = format!(
             "writable-missing landlock {}",
@@ -8889,7 +8868,7 @@ fn writable_set_under_lowered_rlimit_nofile_preserves_superset_and_fails_on_emfi
 /// (`systemd`, `systemd-keyd`, `launchd`, `windows`) and quoted-path inputs.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs() -> TestResult {
+fn plain_service_generate_matches_expected_bytes_for_all_targets_and_edge_inputs() -> TestResult {
     const EXPECTED_SYSTEMD_DEFAULT: &str = concat!(
         "# Generated by `miraserve service generate --target systemd`\n",
         "# Hardened unprivileged systemd unit for MiraServe (Linux Landlock + seccomp-bpf + CAP_NET_BIND_SERVICE)\n",
@@ -8959,7 +8938,7 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
     const EXPECTED_SYSTEMD_KEYD_DEFAULT: &str = concat!(
         "# Generated by `miraserve service generate --target systemd-keyd`\n",
         "# Split-privilege TLS signing vault (Threat Model T2: distinct UID/GID `miraserve-keyd`;\n",
-        "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) never enter worker memory)\n",
+        "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) are loaded by keyd)\n",
         "\n",
         "[Unit]\n",
         "Description=MiraServe Split-Privilege TLS Signing Vault (miraserve-keyd)\n",
@@ -8971,7 +8950,7 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
         "User=miraserve-keyd\n",
         "Group=miraserve-keyd\n",
         "SupplementaryGroups=miraserve\n",
-        "# R5-PKG-3 & R6-PKG-1: Provision /run/miraserve-keyd via systemd-tmpfiles (2750 miraserve-keyd:miraserve)\n",
+        "# Provision /run/miraserve-keyd via systemd-tmpfiles (2750 miraserve-keyd:miraserve)\n",
         "# instead of RuntimeDirectory=, searching /etc/tmpfiles.d and /usr/lib/tmpfiles.d.\n",
         "# Companion tmpfiles.d rule: d /run/miraserve-keyd 2750 miraserve-keyd miraserve -\n",
         "ExecStartPre=+/usr/bin/systemd-tmpfiles --create --prefix=/run/miraserve-keyd\n",
@@ -8981,12 +8960,12 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
         "Restart=on-failure\n",
         "RestartSec=2s\n",
         "\n",
-        "# Zero capabilities (Threat Model T2)\n",
+        "# Capabilities cleared (Threat Model T2)\n",
         "CapabilityBoundingSet=\n",
         "AmbientCapabilities=\n",
         "NoNewPrivileges=yes\n",
-        "# Zero network access: communicates ONLY over the 0660 + exact-UID SO_PEERCRED Unix socket\n",
-        "# inside /run/miraserve-keyd (2750 setgid miraserve-keyd:miraserve; only UID `miraserve` authorized).\n",
+        "# Private network namespace; communicates over the 0660 + exact-UID SO_PEERCRED Unix socket\n",
+        "# inside /run/miraserve-keyd (2750 setgid miraserve-keyd:miraserve; authorized UIDs: the keyd UID and the configured worker UID).\n",
         "PrivateNetwork=yes\n",
         "RestrictAddressFamilies=AF_UNIX\n",
         "\n",
@@ -9129,7 +9108,7 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
     const EXPECTED_KEYD_TCP_TRAILING_SPACE_WITH_SECRET: &str = concat!(
         "# Generated by `miraserve service generate --target systemd-keyd`\n",
         "# Split-privilege TLS signing vault (Threat Model T2: distinct UID/GID `miraserve-keyd`;\n",
-        "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) never enter worker memory)\n",
+        "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) are loaded by keyd)\n",
         "\n",
         "[Unit]\n",
         "Description=MiraServe Split-Privilege TLS Signing Vault (miraserve-keyd)\n",
@@ -9147,7 +9126,7 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
         "Restart=on-failure\n",
         "RestartSec=2s\n",
         "\n",
-        "# Zero capabilities (Threat Model T2)\n",
+        "# Capabilities cleared (Threat Model T2)\n",
         "CapabilityBoundingSet=\n",
         "AmbientCapabilities=\n",
         "NoNewPrivileges=yes\n",
@@ -9353,18 +9332,18 @@ fn plain_service_generate_matches_74a8243_bytes_for_all_targets_and_codex_inputs
             .output()?;
         assert!(
             out.status.success(),
-            "plain service generate ({label}) must succeed as at 74a8243, stderr: {}",
+            "plain service generate ({label}) must succeed, stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(
             out.stdout,
             expected_stdout.as_bytes(),
-            "plain service generate ({label}) stdout diverged from 74a8243 bytes"
+            "plain service generate ({label}) stdout diverged from expected bytes"
         );
         assert_eq!(
             out.stderr,
             expected_stderr.as_bytes(),
-            "plain service generate ({label}) stderr diverged from 74a8243 bytes"
+            "plain service generate ({label}) stderr diverged from expected bytes"
         );
     }
 
@@ -9916,8 +9895,8 @@ site "php-unreachable.example" {{
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn check_fs_fastcgi_unix_socket_never_calls_faccessat2_and_handles_indeterminate_seccomp()
--> TestResult {
+fn check_fs_fastcgi_unix_socket_avoids_faccessat2_and_handles_indeterminate_seccomp() -> TestResult
+{
     use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt as _;
@@ -10071,7 +10050,7 @@ fn check_fs_fastcgi_unix_socket_never_calls_faccessat2_and_handles_indeterminate
                 ));
             }
             if String::from_utf8_lossy(&text_out.stderr).contains("W033") {
-                return Err(format!("{tag} filter must never emit W033"));
+                return Err(format!("{tag} filter must not emit W033"));
             }
             let stdout = String::from_utf8_lossy(&text_out.stdout);
             let note_lines: Vec<&str> = stdout
@@ -10511,8 +10490,7 @@ site "bad.example.test" {
     Ok(())
 }
 
-/// CLI `--help` and packaging descriptions omit the unsupported
-/// "zero-trust" claim and use the agreed description wording.
+/// Check the CLI and packaging descriptions against the expected product description.
 #[test]
 fn cli_help_and_packaging_descriptions_replace_zero_trust_wording() -> TestResult {
     const EXPECTED: &str =
@@ -10579,7 +10557,7 @@ fn debian_postremove_purge_removes_only_empty_dirs_and_notes_kept_paths() -> Tes
     );
     assert!(
         !script_text.contains("rm -r") && !script_text.contains("rm -rf"),
-        "postremove.sh must never use rm -r"
+        "postremove.sh must not use rm -r"
     );
 
     let nanos = std::time::SystemTime::now()

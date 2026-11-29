@@ -344,7 +344,7 @@ fn ech_rfc9849_config_is_accepted_by_rustls_and_supports_hpke_and_rotation() -> 
 }
 
 #[test]
-fn tls_audit_regressions_alpn_isolation_domain_http01_and_tls12_ecdhe_guard() -> TestResult {
+fn tls_alpn_isolation_domain_http01_and_tls12_ecdhe_guard() -> TestResult {
     // 1. Multi-ALPN ["h3", "acme-tls/1"] MUST NOT select acme_alpn (RFC 8737 §3 isolation)
     let kdl = r#"
 server {
@@ -409,22 +409,21 @@ site "acme.example.com" {
         b"arbitrary-oracle-payload"
     ));
 
-    // 4. ECH rejects invalid DNS names with DNS zone-injection characters
+    // 4. ECH rejects invalid DNS names with disallowed syntax characters
     assert!(miraserve_tls::EchRotationManager::new("bad\"name", Duration::from_hours(1)).is_err());
 
     Ok(())
 }
 
-/// Unauthenticated stalled TCP connections do not starve authenticated workers
-/// (pre-auth slots are strictly isolated from the 128-slot authenticated signing pool).
+/// `keyd` accepts an authenticated connection with idle peers.
 #[tokio::test]
-async fn keyd_tcp_preauth_flood_does_not_starve_authenticated_workers() -> TestResult {
+async fn keyd_accepts_an_authenticated_connection_with_idle_peers() -> TestResult {
     let provider = build_crypto_provider(true);
-    let (ck, _pem) = generate_dev_certificate(&["keyd-flood.example.test".to_owned()], &provider)?;
+    let (ck, _pem) = generate_dev_certificate(&["keyd-idle.example.test".to_owned()], &provider)?;
     let mut store = miraserve_tls::KeydKeyStore::new();
     store.insert_certified_key(
-        "flood-key",
-        vec!["keyd-flood.example.test".to_owned()],
+        "idle-pool-key",
+        vec!["keyd-idle.example.test".to_owned()],
         true,
         ck,
     )?;
@@ -573,7 +572,7 @@ async fn keyd_unix_group_peer_policy_sets_0660_socket_and_serves_signing() -> Te
 /// 32 concurrent TCP keyd handshakes + persistent connection reuse under pre-auth load.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round3_acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
+async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
     // 1. Zero ARI delay marks domain immediately due while honoring Retry-After as floor.
     let urgent = miraserve_tls::plan_ari_schedule(Duration::ZERO, Duration::from_secs(3600));
     assert!(
@@ -602,7 +601,7 @@ async fn round3_acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResu
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let acme_dir = std::env::temp_dir().join(format!("ms-r3-acme-{}-{nanos}", std::process::id()));
+    let acme_dir = std::env::temp_dir().join(format!("ms-acme-ari-{}-{nanos}", std::process::id()));
     let provider = build_crypto_provider(true);
     let acme_store = Arc::new(AcmeChallengeStore::new());
     let resolver = Arc::new(DynamicCertResolver::new(Arc::clone(&acme_store)));
@@ -637,7 +636,7 @@ async fn round3_acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResu
     std::fs::remove_dir_all(manager.certs_dir())?;
     assert!(
         !manager.needs_renewal("cached.example.com"),
-        "R2-ACME-1: live in-memory ACME cert must prevent re-ordering when disk cache is missing"
+        "live in-memory ACME cert must prevent re-ordering when disk cache is missing"
     );
     let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let poll_count_ref = Arc::clone(&poll_count);
@@ -773,14 +772,14 @@ async fn round3_acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResu
 ///   authorizes exact peer UID on Unix sockets, and `KeydClient` fails cleanly on missing socket.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> TestResult {
+async fn tls_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> TestResult {
     use_private_umask();
     let provider = build_crypto_provider(true);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base =
-        std::env::temp_dir().join(format!("miraserve-r4w1-tls-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("miraserve-tls-acme-{}-{nanos}", std::process::id()));
 
     // 1. Existing 0755 directory is tightened to 0700 by `create_private_dir_all`
     let acme_dir = base.join("acme");
@@ -797,7 +796,7 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
         let mode = std::fs::metadata(&acme_dir)?.permissions().mode() & 0o777;
         assert_eq!(
             mode, 0o700,
-            "create_private_dir_all must tighten pre-existing 0755 dir to 0700 (R3-PKG-4)"
+            "create_private_dir_all must tighten pre-existing 0755 dir to 0700"
         );
     }
 
@@ -843,7 +842,7 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
     let ari_after_delete = mgr.cached_cert_ari_id("ari-mem.example.test");
     assert!(
         ari_after_delete.is_some(),
-        "cached_cert_ari_id must read in-memory cert state even when disk persistence is missing (R4-ACME-1)"
+        "cached_cert_ari_id must read in-memory cert state even when disk persistence is missing"
     );
 
     // 3. If `.crt` rename fails (e.g. a directory obstructs `.crt`), `.key` is rolled
@@ -879,12 +878,12 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
     );
     assert!(
         persist_res.is_ok(),
-        "R5-ACME-3 residual: atomic .bundle.pem succeeded so legacy .crt obstruction must warn without failing persistence: {persist_res:?}"
+        "Expected bundle persistence and a warning for the legacy certificate path: {persist_res:?}"
     );
     assert_eq!(
         std::fs::read(&key_file)?,
         old_key_bytes,
-        "prior .key must still be rolled back intact when legacy .crt rename fails (R3-ACME-2)"
+        "prior .key must still be rolled back intact when legacy .crt rename fails"
     );
 
     // 4. Unix peer-UID resolution & SameUidOrPeerUid policy
@@ -896,7 +895,7 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
         assert_eq!(miraserve_tls::resolve_unix_user_uid("65534")?, 65534);
 
         let sock_path =
-            std::path::PathBuf::from(format!("/tmp/ms-r4w1-{}.sock", std::process::id()));
+            std::path::PathBuf::from(format!("/tmp/ms-tls-uid-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
         let (ck, _) = generate_dev_certificate(&["peer.example.test".to_owned()], &provider)?;
         let mut store = miraserve_tls::KeydKeyStore::new();
@@ -919,7 +918,7 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
 
         // Missing socket fails cleanly via bounded connect_unix_with_timeout
         let missing_client = miraserve_tls::KeydClient::new(miraserve_tls::KeydEndpoint::Unix(
-            std::path::PathBuf::from(format!("/tmp/ms-r4w1-miss-{}.sock", std::process::id())),
+            std::path::PathBuf::from(format!("/tmp/ms-tls-miss-{}.sock", std::process::id())),
         ));
         let miss_res =
             tokio::task::spawn_blocking(move || missing_client.load_remote_certified_keys())
@@ -942,11 +941,11 @@ async fn tls_round4_wave1_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> Test
 ///   `SO_PEERCRED`/`LOCAL_PEERCRED` while admitting the exact authorized UID.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -> TestResult {
+async fn tls_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -> TestResult {
     use_private_umask();
     let provider = build_crypto_provider(true);
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r5w1-tls-{}-{}",
+        "miraserve-tls-keyd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)?
@@ -966,7 +965,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
         let file_mode = std::fs::metadata(&key_out)?.permissions().mode() & 0o777;
         assert_eq!(
             dir_mode, 0o750,
-            "write_secret_file must not tighten pre-existing 0750 parent dir (R5-PKG-2)"
+            "write_secret_file must not tighten pre-existing 0750 parent dir"
         );
         assert_eq!(file_mode, 0o600, "secret file itself must be 0600");
     }
@@ -1032,10 +1031,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
             std::fs::write(&p, b"CORRUPTED-HALF-WRITE")?;
         }
     }
-    assert!(
-        saw_bundle,
-        "expected crash-atomic .bundle.pem file (R5-ACME-3)"
-    );
+    assert!(saw_bundle, "expected crash-atomic .bundle.pem file");
 
     // Fresh resolver + manager must recover the certificate solely from `.bundle.pem`!
     let challenges2 = Arc::new(AcmeChallengeStore::new());
@@ -1050,7 +1046,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
     mgr2.load_cached_certificates(&["bundle.example.test".to_owned()]);
     assert!(
         !mgr2.needs_renewal("bundle.example.test"),
-        "fresh .bundle.pem must load cleanly despite corrupted .crt/.key (R5-ACME-3)"
+        "fresh .bundle.pem must load cleanly despite corrupted .crt/.key"
     );
 
     // 3. Stale expiring cert on disk + fresh in-memory cert (failed disk write) ->
@@ -1098,7 +1094,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
     );
     assert!(
         !mgr.needs_renewal("memfresh.example.test"),
-        "needs_renewal must honor fresher in-memory cert after failed disk write (R5-ACME-1)"
+        "needs_renewal must honor fresher in-memory cert after failed disk write"
     );
 
     // 4. Run the REAL `run_renewal_loop_with_reload_check` supervisor with
@@ -1136,7 +1132,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
     std::fs::write(&fresh_bundle_path, &saved_fresh_bundle)?;
     assert!(
         !mgr.needs_renewal("diskfresh.example.test"),
-        "fresher disk cert must satisfy needs_renewal (R5-ACME-2)"
+        "fresher disk cert must satisfy needs_renewal"
     );
 
     let loop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1163,7 +1159,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
     let calls_during_idle = loop_calls.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         calls_during_idle <= 2,
-        "ACME supervisor loop spun excessively ({calls_during_idle} passes in 200ms) — R5-ACME-2 regression!"
+        "ACME supervisor loop spun excessively ({calls_during_idle} passes in 200ms)"
     );
 
     // Trigger config-changed reload: supervisor must wake and exit cleanly!
@@ -1171,9 +1167,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
     reload_notify.notify_one();
     tokio::time::timeout(Duration::from_secs(2), loop_handle)
         .await
-        .map_err(
-            |_| "ACME supervisor did not exit promptly after ACME config reload (R5-ACME-4)",
-        )??;
+        .map_err(|_| "ACME supervisor did not exit promptly after ACME config reload")??;
     drop(shutdown_tx);
 
     // 5. Live Unix socket peer-UID rejection via real kernel peer_cred!
@@ -1184,7 +1178,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
         let other_uid = if my_uid == 65534 { 65533 } else { 65534 };
 
         let sock_reject =
-            std::path::PathBuf::from(format!("/tmp/ms-r5w1-rej-{}.sock", std::process::id()));
+            std::path::PathBuf::from(format!("/tmp/ms-tls-rej-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_reject);
         let (ck, _) = generate_dev_certificate(&["uid.example.test".to_owned()], &provider)?;
         let mut store = miraserve_tls::KeydKeyStore::new();
@@ -1210,7 +1204,7 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
 
         // Now authorize exact current UID -> must succeed!
         let sock_ok =
-            std::path::PathBuf::from(format!("/tmp/ms-r5w1-ok-{}.sock", std::process::id()));
+            std::path::PathBuf::from(format!("/tmp/ms-tls-ok-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_ok);
         let mut store_ok = miraserve_tls::KeydKeyStore::new();
         store_ok.insert_certified_key("uid", vec!["uid.example.test".to_owned()], true, ck)?;
@@ -1239,12 +1233,12 @@ async fn tls_round5_wave1_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -
 /// `account.json` and `certs/` under deterministic SHA-256 scoped subdirectories so staging certs
 /// and credentials are NEVER reused after switching to production.
 #[test]
-fn r6_acme_1_directory_and_account_switches_isolate_state_and_certs() -> TestResult {
+fn acme_directory_and_account_switches_isolate_state_and_certs() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let state_dir = std::env::temp_dir().join(format!(
-        "miraserve-r6-acme-1-{}-{nanos}",
+        "miraserve-acme-switch-{}-{nanos}",
         std::process::id()
     ));
     let provider = build_crypto_provider(true);
@@ -1299,12 +1293,12 @@ fn r6_acme_1_directory_and_account_switches_isolate_state_and_certs() -> TestRes
     assert_eq!(
         prod_mgr.scoped_state_dir(),
         other_email_mgr.scoped_state_dir(),
-        "R7-ACME-1: changing contact email within the same ACME directory must keep the same cert cache directory"
+        "changing contact email within the same ACME directory must keep the same cert cache directory"
     );
     assert_ne!(
         prod_mgr.account_path(),
         other_email_mgr.account_path(),
-        "R7-ACME-1: distinct ACME account emails must use separate account credential files"
+        "distinct ACME account emails must use separate account credential files"
     );
 
     let (_, staging_pem) =
@@ -1320,7 +1314,7 @@ fn r6_acme_1_directory_and_account_switches_isolate_state_and_certs() -> TestRes
     prod_mgr.load_cached_certificates(&["switch.example.test".to_owned()]);
     assert!(
         prod_mgr.needs_renewal("switch.example.test"),
-        "R6-ACME-1: switching from staging to production MUST require a fresh production certificate"
+        "switching from staging to production MUST require a fresh production certificate"
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);
@@ -1333,13 +1327,12 @@ fn r6_acme_1_directory_and_account_switches_isolate_state_and_certs() -> TestRes
 /// certificates across a contact-email change without re-issuing.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_acme_1_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_change() -> TestResult
-{
+fn acme_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_change() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r7-acme-1-{}-{nanos}",
+        "miraserve-acme-migrate-{}-{nanos}",
         std::process::id()
     ));
     let seed_state = base.join("seed");
@@ -1402,7 +1395,7 @@ fn r7_acme_1_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_cha
     staging_mgr.load_cached_certificates(&["upgrade.example.test".to_owned()]);
     assert!(
         staging_mgr.needs_renewal("upgrade.example.test"),
-        "R7-ACME-1: staging manager must NOT adopt legacy production ACME certificates"
+        "staging manager must NOT adopt legacy production ACME certificates"
     );
     assert!(
         legacy_state.join("account.json").is_file(),
@@ -1421,15 +1414,15 @@ fn r7_acme_1_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_cha
     prod_mgr.load_cached_certificates(&["upgrade.example.test".to_owned()]);
     assert!(
         !prod_mgr.needs_renewal("upgrade.example.test"),
-        "R7-ACME-1: production manager must adopt legacy 4bd1f41 certs without re-issuing"
+        "production manager must adopt legacy 4bd1f41 certs without re-issuing"
     );
     assert!(
         prod_mgr.account_path().is_file(),
-        "R7-ACME-1: legacy account.json must be migrated to account_path()"
+        "legacy account.json must be migrated to account_path()"
     );
     assert!(
         !legacy_state.join("account.json").exists(),
-        "R7-ACME-1: legacy flat account.json must be moved (no stale secret copy left behind)"
+        "legacy flat account.json must be moved (no stale secret copy left behind)"
     );
 
     // 4. Changing only the contact email MUST keep the cached certificate without re-issuing,
@@ -1445,12 +1438,12 @@ fn r7_acme_1_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_cha
     new_email_mgr.load_cached_certificates(&["upgrade.example.test".to_owned()]);
     assert!(
         !new_email_mgr.needs_renewal("upgrade.example.test"),
-        "R7-ACME-1: changing contact email alone must preserve cached certs with zero re-issuance"
+        "changing contact email alone must preserve cached certs with zero re-issuance"
     );
     assert_ne!(
         prod_mgr.account_path(),
         new_email_mgr.account_path(),
-        "R7-ACME-1: email change must isolate account credentials"
+        "email change must isolate account credentials"
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -1460,7 +1453,7 @@ fn r7_acme_1_migrates_legacy_4bd1f41_layout_and_preserves_certs_across_email_cha
 /// ARI queries run concurrently up to `MAX_CONCURRENT_ARI_QUERIES` (8), enforce per-query
 /// timeouts without head-of-line blocking, and back off exponentially from 15 min to 4 h cap.
 #[tokio::test]
-async fn r5_acme_5_ari_bounded_concurrency_timeout_and_exponential_backoff() -> TestResult {
+async fn acme_ari_bounded_concurrency_timeout_and_exponential_backoff() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Count live query futures with a drop guard so a query cancelled by the per-query
@@ -1534,13 +1527,13 @@ async fn r5_acme_5_ari_bounded_concurrency_timeout_and_exponential_backoff() -> 
 /// the configured `io_timeout`.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
-async fn r6_keyd_1_current_thread_runtime_unix_connect_does_not_panic_and_enforces_timeout()
--> TestResult {
+async fn keyd_current_thread_runtime_unix_connect_does_not_panic_and_enforces_timeout() -> TestResult
+{
     let provider = build_crypto_provider(true);
     let (ck, _) = generate_dev_certificate(&["ct-keyd.example.test".to_owned()], &provider)?;
     // The fixture owns its socket directory. It is made sticky + world-writable
     // like `/tmp` to prove keyd leaves a shared socket parent's mode untouched.
-    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-r6-keyd-{}", std::process::id()));
+    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-keyd-timeout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir)?;
     {
@@ -1570,7 +1563,7 @@ async fn r6_keyd_1_current_thread_runtime_unix_connect_does_not_panic_and_enforc
     let stall_res = client_stall.probe_access();
     assert!(
         stall_res.is_err(),
-        "R5-KEYD-1/R6-KEYD-1: stalled keyd listener must fail within io_timeout"
+        "stalled keyd listener must fail within io_timeout"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1603,7 +1596,7 @@ async fn r6_keyd_1_current_thread_runtime_unix_connect_does_not_panic_and_enforc
 /// `0700` (and a legacy `0755` one too).
 #[cfg(unix)]
 #[test]
-fn r5_acme_private_dir_tightens_sticky_and_legacy_modes_to_0700() -> TestResult {
+fn acme_private_dir_tightens_sticky_and_legacy_modes_to_0700() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     use_private_umask();
 
@@ -1611,7 +1604,7 @@ fn r5_acme_private_dir_tightens_sticky_and_legacy_modes_to_0700() -> TestResult 
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r5-acme-mode-{}-{nanos}",
+        "miraserve-acme-mode-{}-{nanos}",
         std::process::id()
     ));
     for (name, initial) in [("sticky", 0o1777_u32), ("legacy", 0o755)] {
@@ -1636,16 +1629,18 @@ fn r5_acme_private_dir_tightens_sticky_and_legacy_modes_to_0700() -> TestResult 
 /// 3. return an explicit `Err` on metadata/open failure (`ENOTDIR`, `EACCES`).
 #[cfg(unix)]
 #[tokio::test]
-async fn r6_acme_private_dir_rejects_symlink_leaf_metadata_failure_and_migrates_legacy()
--> TestResult {
+async fn acme_private_dir_rejects_symlink_leaf_metadata_failure_and_migrates_legacy() -> TestResult
+{
     use std::os::unix::fs::PermissionsExt as _;
     use_private_umask();
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r6-acme-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-acme-priv-{}-{nanos}",
+        std::process::id()
+    ));
     let provider = build_crypto_provider(true);
     let challenges = Arc::new(AcmeChallengeStore::new());
     let make_mgr = |state_dir: &std::path::Path| {
@@ -1734,19 +1729,19 @@ async fn r6_acme_private_dir_rejects_symlink_leaf_metadata_failure_and_migrates_
 /// UID via `peer_cred`.
 #[cfg(unix)]
 #[tokio::test]
-async fn r6_keyd_trusted_private_parent_tightens_to_0700_and_serves() -> TestResult {
+async fn keyd_trusted_private_parent_tightens_to_0700_and_serves() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-r6-kp-{}", std::process::id()));
+    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-keyd-priv-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir)?;
     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755))?;
     let sock_path = sock_dir.join("keyd.sock");
 
     let provider = build_crypto_provider(true);
-    let (ck, _) = generate_dev_certificate(&["r6-keyd.example.test".to_owned()], &provider)?;
+    let (ck, _) = generate_dev_certificate(&["keyd-priv.example.test".to_owned()], &provider)?;
     let mut store = miraserve_tls::KeydKeyStore::new();
-    store.insert_certified_key("priv", vec!["r6-keyd.example.test".to_owned()], true, ck)?;
+    store.insert_certified_key("priv", vec!["keyd-priv.example.test".to_owned()], true, ck)?;
 
     let endpoint = miraserve_tls::KeydEndpoint::Unix(sock_path.clone());
     let running = miraserve_tls::KeydServer::start(endpoint.clone(), store, false).await?;
@@ -1780,18 +1775,18 @@ async fn r6_keyd_trusted_private_parent_tightens_to_0700_and_serves() -> TestRes
 /// Manual-TLS `load_certified_key_from_files` MUST continue to follow symlinks (e.g. certbot).
 #[cfg(unix)]
 #[test]
-fn r7_acme_cache_reads_reject_unverified_root_and_nested_symlinks_while_manual_tls_works()
--> TestResult {
+fn acme_cache_reads_reject_unverified_root_and_nested_symlinks_while_manual_tls_works() -> TestResult
+{
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r7-acme-cache-{}-{nanos}",
+        "miraserve-acme-cache-{}-{nanos}",
         std::process::id()
     ));
     let provider = build_crypto_provider(true);
     let challenges = Arc::new(AcmeChallengeStore::new());
-    let domain = "r7-cache.example.test";
+    let domain = "acme-cache.example.test";
     let (_, cert_pem) = generate_dev_certificate(&[domain.to_owned()], &provider)?;
 
     let make_mgr = |state_dir: &std::path::Path| {
@@ -2010,8 +2005,7 @@ async fn spawn_local_mock_acme_ca(
 /// (`account-<email hash>.json`), with ZERO second `POST /new-account` request and unchanged
 /// credential bytes on disk.
 #[tokio::test]
-async fn r8_p1_acme_account_reuses_saved_and_migrated_credentials_without_reregistering()
--> TestResult {
+async fn acme_account_reuses_saved_and_migrated_credentials_without_reregistering() -> TestResult {
     use std::sync::atomic::Ordering;
     use_private_umask();
 
@@ -2019,7 +2013,7 @@ async fn r8_p1_acme_account_reuses_saved_and_migrated_credentials_without_reregi
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r8-acme-acct-{}-{nanos}",
+        "miraserve-acme-acct-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&base)?;
@@ -2115,16 +2109,16 @@ async fn r8_p1_acme_account_reuses_saved_and_migrated_credentials_without_reregi
 /// authenticated under an earlier policy or share a pool with differently pinned clones.
 #[cfg(unix)]
 #[tokio::test]
-async fn r8_p2_keyd_client_uid_pin_isolates_warm_pool_and_clones() -> TestResult {
-    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-r8-kp-{}", std::process::id()));
+async fn keyd_client_uid_pin_isolates_warm_pool_and_clones() -> TestResult {
+    let sock_dir = std::path::PathBuf::from(format!("/tmp/ms-keyd-uidpin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sock_dir);
     std::fs::create_dir_all(&sock_dir)?;
     let sock_path = sock_dir.join("keyd.sock");
 
     let provider = build_crypto_provider(true);
-    let (ck, _) = generate_dev_certificate(&["r8-pin.example.test".to_owned()], &provider)?;
+    let (ck, _) = generate_dev_certificate(&["keyd-pin.example.test".to_owned()], &provider)?;
     let mut store = miraserve_tls::KeydKeyStore::new();
-    store.insert_certified_key("pin", vec!["r8-pin.example.test".to_owned()], true, ck)?;
+    store.insert_certified_key("pin", vec!["keyd-pin.example.test".to_owned()], true, ck)?;
 
     let endpoint = miraserve_tls::KeydEndpoint::Unix(sock_path.clone());
     let running = miraserve_tls::KeydServer::start(endpoint.clone(), store, false).await?;
@@ -2181,12 +2175,12 @@ async fn r8_p2_keyd_client_uid_pin_isolates_warm_pool_and_clones() -> TestResult
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r8_p2_acme_cache_rejects_stale_fifo_promptly_while_loading_valid_cache() -> TestResult {
+fn acme_cache_rejects_stale_fifo_promptly_while_loading_valid_cache() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r8-acme-fifo-{}-{nanos}",
+        "miraserve-acme-fifo-{}-{nanos}",
         std::process::id()
     ));
     let provider = build_crypto_provider(false);

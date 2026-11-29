@@ -285,13 +285,13 @@ pub(crate) fn run_import(args: &ImportArgs) -> ExitCode {
                 if report.insecure_sites_emitted.is_empty() {
                     let _ = writeln!(
                         stderr,
-                        "SECURITY WARNING (--allow-insecure): {} security directive(s) were NOT auto-translated (affected individual routes were omitted):",
+                        "SECURITY WARNING (--allow-insecure): {} migration item(s) require manual porting. Port the listed directives before deployment:",
                         report.security_downgrades.len()
                     );
                 } else {
                     let _ = writeln!(
                         stderr,
-                        "SECURITY WARNING (--allow-insecure): {} security directive(s) were NOT translated and {} blocked site(s) ({}) were EMITTED INSECURELY without those controls:",
+                        "SECURITY WARNING (--allow-insecure): {} migration item(s) require manual porting; {} affected site(s) ({}). Port the listed directives before deployment:",
                         report.security_downgrades.len(),
                         report.insecure_sites_emitted.len(),
                         report.insecure_sites_emitted.join("; ")

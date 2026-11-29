@@ -205,7 +205,7 @@ site "php.example.test" {{
     assert_eq!(
         hits.load(Ordering::Acquire),
         hits_before_evil,
-        "blocked/nonexistent PATH_INFO requests must never reach PHP-FPM"
+        "blocked/nonexistent PATH_INFO requests must not reach PHP-FPM"
     );
 
     fcgi_task.abort();
@@ -395,7 +395,7 @@ site "wp-fallback.example.test" {{
             );
         }
     }
-    // Missing path + dotfile on `=404` still return 404 (never 405 existence leak).
+    // Missing path + dotfile on `=404` still return 404 (not 405).
     for path in ["/missing.css", "/.env"] {
         let req = Request::builder()
             .method(Method::POST)
@@ -430,7 +430,7 @@ site "wp-fallback.example.test" {{
 /// A `PATH_INFO` URL such as `/wp-login.php/extra` is governed by the exact script route's
 /// rate limit and non-FastCGI restriction rather than falling through to a general `*.php` route.
 #[tokio::test]
-async fn g4_php_path_info_enforces_exact_script_route_rate_limit_and_restrictions() -> TestResult {
+async fn php_path_info_enforces_exact_script_route_rate_limit_and_restrictions() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -446,7 +446,7 @@ async fn g4_php_path_info_enforces_exact_script_route_rate_limit_and_restriction
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g4-path-info-{}-{nanos}",
+        "miraserve-php-path-info-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
@@ -477,7 +477,7 @@ site "wp-strict.example.test" {{
         root = root.display(),
         fcgi = fcgi_addr,
     );
-    let (cfg, _) = parse_kdl("g4-path-info.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("php-path-info.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
@@ -520,7 +520,7 @@ site "wp-strict.example.test" {{
     assert_eq!(
         resp_secret.status(),
         StatusCode::NOT_FOUND,
-        "PATH_INFO must never allow *.php to execute a script owned by a non-FastCGI exact route"
+        "PATH_INFO must not allow *.php to execute a script owned by a non-FastCGI exact route"
     );
 
     // 4. General `/info.php/extra` still works normally via `*.php`.
@@ -546,7 +546,7 @@ site "wp-strict.example.test" {{
 /// PHP-first order on FastCGI sites), while explicit route-level `static { index ... }` overrides
 /// MUST be preserved.
 #[tokio::test]
-async fn g9_explicit_static_routes_inherit_site_index_and_preserve_route_override() -> TestResult {
+async fn explicit_static_routes_inherit_site_index_and_preserve_route_override() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -562,7 +562,7 @@ async fn g9_explicit_static_routes_inherit_site_index_and_preserve_route_overrid
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g9-static-index-{}-{nanos}",
+        "miraserve-static-index-{}-{nanos}",
         std::process::id()
     ));
     for sub in ["inherited", "override", "docs", "legacy"] {
@@ -617,7 +617,7 @@ site "html-static.example.test" {{
         root = root.display(),
         fcgi = fcgi_addr,
     );
-    let (cfg, _) = parse_kdl("g9-static-index.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("static-index.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
@@ -695,8 +695,7 @@ site "html-static.example.test" {{
 ///    applies via `/gated/`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g4_p1_exact_only_blocks_path_info_and_internal_rewrites_enforce_owner_route() -> TestResult
-{
+async fn exact_only_blocks_path_info_and_internal_rewrites_enforce_owner_route() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -712,7 +711,7 @@ async fn g4_p1_exact_only_blocks_path_info_and_internal_rewrites_enforce_owner_r
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g4-p1-exact-rewrite-{}-{nanos}",
+        "miraserve-exact-rewrite-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(root.join("protected"))?;
@@ -757,7 +756,7 @@ site "rewrite-owner.example.test" {{
         root = root.display(),
         fcgi = fcgi_addr,
     );
-    let (cfg, _) = parse_kdl("g4-p1.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("exact-rewrite.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
@@ -809,7 +808,7 @@ site "rewrite-owner.example.test" {{
     assert_eq!(
         hits.load(Ordering::Acquire),
         hits_before,
-        "PHP-FPM must never be invoked for protected/index.php via direct, dir, or try-files URL"
+        "PHP-FPM must not be invoked for protected/index.php via direct, dir, or try-files URL"
     );
 
     // 3. Rate-limited exact PHP index `/gated/index.php` is enforced via directory `/gated/`!
@@ -848,7 +847,7 @@ site "rewrite-owner.example.test" {{
 /// directory containing BOTH `index.php` and `index.html` MUST use the unified directory-index
 /// resolver and execute `index.php` via FastCGI instead of silently serving `index.html`.
 #[tokio::test]
-async fn g9_explicit_php_first_override_on_static_route_executes_php_over_html() -> TestResult {
+async fn explicit_php_first_override_on_static_route_executes_php_over_html() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -864,7 +863,7 @@ async fn g9_explicit_php_first_override_on_static_route_executes_php_over_html()
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g9-php-override-{}-{nanos}",
+        "miraserve-php-override-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(root.join("php-override"))?;
@@ -910,7 +909,7 @@ site "override-php.example.test" {{
         root = root.display(),
         fcgi = fcgi_addr,
     );
-    let (cfg, _) = parse_kdl("g9-php-override.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("php-override.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
@@ -961,8 +960,7 @@ site "override-php.example.test" {{
 /// request (with exact single-token accounting, no skipping and no double-charging).
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g4_r3_p2_rewritten_path_info_enforces_wildcard_fastcgi_route_rate_limit_parity()
--> TestResult {
+async fn rewritten_path_info_enforces_wildcard_fastcgi_route_rate_limit_parity() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -978,7 +976,7 @@ async fn g4_r3_p2_rewritten_path_info_enforces_wildcard_fastcgi_route_rate_limit
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g4-r3-rewrite-{}-{nanos}",
+        "miraserve-fcgi-rewrite-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
@@ -1007,7 +1005,7 @@ site "rewrite-parity.example.test" {{
         root = root.display(),
         fcgi = fcgi_addr,
     );
-    let (cfg, _) = parse_kdl("g4-r3-rewrite.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("fcgi-rewrite.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
 
     let ctx_for_ip = |last_octet: u8| RequestContext {

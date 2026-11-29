@@ -37,8 +37,10 @@ impl TempDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path =
-            std::env::temp_dir().join(format!("miraserve-w6-{tag}-{}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "miraserve-pcomp-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -223,7 +225,7 @@ site "api.example" {{
     let resp_sse = engine.handle_request(req_sse, &ctx).await;
     assert!(
         resp_sse.headers().get(CONTENT_ENCODING).is_none(),
-        "SSE text/event-stream must never be buffered/compressed"
+        "SSE text/event-stream must not be buffered/compressed"
     );
 
     // 5. `Cache-Control: no-transform` MUST NOT be compressed!
@@ -235,7 +237,7 @@ site "api.example" {{
     let resp_nt = engine.handle_request(req_nt, &ctx).await;
     assert!(
         resp_nt.headers().get(CONTENT_ENCODING).is_none(),
-        "Cache-Control: no-transform response must never be compressed"
+        "Cache-Control: no-transform response must not be compressed"
     );
 
     // 6. Upstream response with existing Content-Encoding MUST NOT be double-compressed!
@@ -320,7 +322,7 @@ site "::1" {{
 /// while the upstream remains open, then receive subsequent chunks until EOF.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g6_unknown_length_proxied_text_stream_delivers_headers_and_first_chunk_before_eof()
+async fn unknown_length_proxied_text_stream_delivers_headers_and_first_chunk_before_eof()
 -> TestResult {
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -393,7 +395,7 @@ async fn g6_unknown_length_proxied_text_stream_delivers_headers_and_first_chunk_
         }
     });
 
-    let root = TempDir::new("g6-stream")?;
+    let root = TempDir::new("proxy-stream")?;
     let kdl = format!(
         r#"
 server {{
@@ -411,7 +413,7 @@ site "logs.example.test" {{
 "#,
         root = root.path.display(),
     );
-    let (cfg, _) = parse_kdl("g6-stream.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("proxy-stream.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 66))),
@@ -497,8 +499,7 @@ site "logs.example.test" {{
 /// adding `Accept-Encoding`, for BOTH buffered (known `Content-Length`) and streaming
 /// (unknown-length chunked) responses.
 #[tokio::test]
-async fn g6_p1_compression_preserves_repeated_vary_headers_for_buffered_and_streaming() -> TestResult
-{
+async fn compression_preserves_repeated_vary_headers_for_buffered_and_streaming() -> TestResult {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -586,7 +587,7 @@ async fn g6_p1_compression_preserves_repeated_vary_headers_for_buffered_and_stre
         }
     });
 
-    let root = TempDir::new("g6-p1-vary")?;
+    let root = TempDir::new("proxy-vary")?;
     let kdl = format!(
         r#"
 server {{
@@ -604,7 +605,7 @@ site "vary.example.test" {{
 "#,
         root.path.display(),
     );
-    let (cfg, _) = parse_kdl("g6-p1-vary.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("proxy-vary.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 70))),
@@ -657,7 +658,7 @@ site "vary.example.test" {{
 /// `Trailer: Content-Digest`) MUST NOT have their representation bytes altered by compression,
 /// preserving the original encoding and digest on both buffered and streaming responses.
 #[tokio::test]
-async fn g6_integrity_protected_responses_with_content_digest_are_not_compressed() -> TestResult {
+async fn integrity_protected_responses_with_content_digest_are_not_compressed() -> TestResult {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -740,7 +741,7 @@ async fn g6_integrity_protected_responses_with_content_digest_are_not_compressed
         }
     });
 
-    let root = TempDir::new("g6-digest")?;
+    let root = TempDir::new("proxy-digest")?;
     let kdl = format!(
         r#"
 server {{
@@ -758,7 +759,7 @@ site "digest.example.test" {{
 "#,
         root.path.display(),
     );
-    let (cfg, _) = parse_kdl("g6-digest.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("proxy-digest.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 71))),
@@ -798,7 +799,7 @@ site "digest.example.test" {{
 ///    and producing valid gzip-compressed bytes.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g6_r3_p2_streaming_compression_preserves_advertised_digest_trailers_and_strips_late_repr_digest()
+async fn streaming_compression_preserves_advertised_digest_trailers_and_strips_late_repr_digest()
 -> TestResult {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -854,7 +855,7 @@ async fn g6_r3_p2_streaming_compression_preserves_advertised_digest_trailers_and
         }
     });
 
-    let root = TempDir::new("g6-r3-trailers")?;
+    let root = TempDir::new("proxy-trailers")?;
     let kdl = format!(
         r#"
 server {{
@@ -872,7 +873,7 @@ site "trailers.example.test" {{
 "#,
         root.path.display(),
     );
-    let (cfg, _) = parse_kdl("g6-r3-trailers.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("proxy-trailers.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 72))),

@@ -7,11 +7,8 @@
 //! the stream often runs on another worker thread than its connection (a cross-thread wake-up, and
 //! responses travel back through shared mutex state).
 //!
-//! In-task execution speeds up requests that finish in one poll (static files, redirects, fixed
-//! responses, immediate errors, ACME answers) and slows down requests that wait on another task
-//! (reverse proxy, FastCGI/PHP, WASM, MCP/publish). Therefore [`InTaskExec`] dispatches **per
-//! request** using a per-connection [`StreamHandoff`] cell (`AtomicU8` inside the connection's
-//! single shared `Arc<InTaskInner>`, never a thread-local):
+//! [`InTaskExec`] dispatches **per request** using a per-connection [`StreamHandoff`] cell
+//! (`AtomicU8` inside the connection's single shared `Arc<InTaskInner>`, never a thread-local):
 //!
 //! - In pinned `hyper 1.12.0` (`proto/h2/server.rs:308–316`), `Serving::poll_server` calls
 //!   `service.call(req)` (`L309`), clones `exec` for `H2Stream` (`L313`), and immediately calls
@@ -24,7 +21,7 @@
 //!   - [`StreamExec::Spawn`]: hands `fut` directly to `tokio::spawn(fut)` — not in `Driven`'s set,
 //!     no [`IsolatedStream`], no poll budget, no non-blocking inline context (exact v0.1.4 model).
 //!   - Missing decision or double `service.call` without an intervening `execute`: counts the
-//!     mismatch ([`test_h2_handoff_mismatch_count`]), falls back to the safe side (`tokio::spawn`),
+//!     mismatch (`test_h2_handoff_mismatch_count`), falls back to the safe side (`tokio::spawn`),
 //!     and trips `debug_assert!`.
 //! - Non-stream executor uses in pinned `hyper 1.12.0` / `hyper-util 0.1.21`:
 //!   - `hyper-util 0.1.21` (`server/conn/auto/mod.rs:95–97, 686–694`): passes the executor ONLY to
@@ -38,15 +35,13 @@
 //!
 //! For in-task streams, [`Driven`] enforces:
 //! - **Panic isolation ([`IsolatedStream`]):** every stream poll and drop runs inside
-//!   [`std::panic::catch_unwind`]. A panicking handler drops only its own `hyper` stream future
-//!   (causing `h2` to emit `RST_STREAM(CANCEL)` for that stream and drop in-flight guards), while
-//!   sibling streams and the connection continue unaffected.
+//!   [`std::panic::catch_unwind`]. A panicking handler drops its stream future and its in-flight
+//!   guards, while sibling streams and the connection continue unaffected.
 //! - **Bounded work per poll:** each [`Driven::poll`] caps both the number of stream polls
 //!   ([`MAX_STREAM_POLLS_PER_POLL`]) and outer accept/poll iterations ([`MAX_OUTER_ITERATIONS`]),
 //!   and respects Tokio's cooperative task budget, then yields back to the runtime (waking itself
-//!   and returning `Poll::Pending`) so one busy connection cannot starve sibling connections on a
-//!   worker thread.
-//! - **Race-free wake-ups:** while `Driven` is parked, any asynchronous [`InTaskExec::execute`]
+//!   and returning `Poll::Pending`).
+//! - **Connection wake-ups:** while `Driven` is parked, any asynchronous [`InTaskExec::execute`]
 //!   wakes the stored connection waker outside the queue lock; while [`Driven::poll`] is active,
 //!   synchronous `execute` calls skip waking to avoid spurious reschedules.
 
@@ -200,7 +195,7 @@ pub struct H2ExecSelection {
 
 /// Evaluates whether new HTTP/2 connections should use per-request in-task execution
 /// ([`H2ExecMode::InTask`]: static/local streams in-task, waiting handlers spawned) or plain
-/// [`H2ExecMode::Spawned`] (`TokioExecutor`, zero overhead, exact v0.1.4 model), avoiding any
+/// [`H2ExecMode::Spawned`] (`TokioExecutor`, exact v0.1.4 model), avoiding any
 /// `openat2(2)` probe unless HTTP/2, static file work, and Linux 5.12–6.11 are ALL active:
 ///
 /// 1. No HTTP/2 listener configured -> `Spawned` (no `openat2` syscall).
@@ -309,7 +304,7 @@ struct QueueState {
 /// `!Sync`, so `Arc<Cell<_>>` is `!Send` and cannot live inside a `tokio::spawn` connection task).
 /// Because only the single connection task touches `handoff` (synchronously between
 /// `service.call(req)` and `exec.execute_h2stream(fut)` in `hyper 1.12.0`
-/// `proto/h2/server.rs:308–316`), `Ordering::Relaxed` suffices with zero fences or locks.
+/// `proto/h2/server.rs:308–316`), `Ordering::Relaxed` suffices without fences or locks.
 #[derive(Default)]
 struct InTaskInner {
     state: Mutex<QueueState>,
@@ -376,8 +371,7 @@ impl Future for IsolatedStream {
             Ok(None) => Poll::Ready(()),
             Err(payload) => {
                 // `fut` was already dropped during stack unwinding inside `catch_unwind`, which
-                // dropped hyper's `SendResponse`/`SendStream` (scheduling `RST_STREAM(CANCEL)`)
-                // and released all RAII request guards.
+                // dropped hyper's `SendResponse`/`SendStream` and released all RAII request guards.
                 log_stream_panic(&*payload);
                 // Guard against a custom panic payload whose own `Drop` panics.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -420,7 +414,7 @@ fn log_stream_panic(payload: &(dyn std::any::Any + Send)) {
     // Emit inside the non-blocking inline context so panic recovery queues its diagnostic line
     // onto the off-thread writer instead of writing synchronously on the connection task.
     miraserve_static::with_nonblocking_inline_context(|| {
-        tracing::error!(panic = %msg, "HTTP/2 stream future panicked; stream reset");
+        tracing::error!(panic = %msg, "HTTP/2 stream future panicked");
     });
 }
 
@@ -661,7 +655,7 @@ where
 }
 
 /// Connection driver matching [`H2Exec`]: polls queued HTTP/2 stream futures alongside `conn` when
-/// [`H2Exec::InTask`] was selected, or polls `conn` directly with zero extra overhead when
+/// [`H2Exec::InTask`] was selected, or polls `conn` directly when
 /// [`H2Exec::Spawned`] was selected.
 pub(crate) enum ConnDriver<'a, C> {
     InTask(Driven<'a, C>),
@@ -1858,34 +1852,30 @@ mod tests {
             }
         });
 
-        // Connect Connection A (flooder) and Connection B (victim) on the single-thread runtime.
-        let tcp_flood = TcpStream::connect(addr).await?;
-        let _ = tcp_flood.set_nodelay(true);
-        let (flood_sender, flood_conn) = h2_client::handshake::<_, _, Empty<Bytes>>(
-            TokioExecutor::new(),
-            TokioIo::new(tcp_flood),
-        )
-        .await?;
-        let flood_conn_task = tokio::spawn(async move {
-            let _ = flood_conn.await;
+        // Connect Connection A (concurrent-request connection) and Connection B (sequential-request connection) on the single-thread runtime.
+        let tcp_a = TcpStream::connect(addr).await?;
+        let _ = tcp_a.set_nodelay(true);
+        let (sender_a, conn_a) =
+            h2_client::handshake::<_, _, Empty<Bytes>>(TokioExecutor::new(), TokioIo::new(tcp_a))
+                .await?;
+        let burst_conn_task = tokio::spawn(async move {
+            let _ = conn_a.await;
         });
 
-        let tcp_victim = TcpStream::connect(addr).await?;
-        let _ = tcp_victim.set_nodelay(true);
-        let (mut victim_sender, victim_conn) = h2_client::handshake::<_, _, Empty<Bytes>>(
-            TokioExecutor::new(),
-            TokioIo::new(tcp_victim),
-        )
-        .await?;
-        let victim_conn_task = tokio::spawn(async move {
-            let _ = victim_conn.await;
+        let tcp_b = TcpStream::connect(addr).await?;
+        let _ = tcp_b.set_nodelay(true);
+        let (mut sender_b, conn_b) =
+            h2_client::handshake::<_, _, Empty<Bytes>>(TokioExecutor::new(), TokioIo::new(tcp_b))
+                .await?;
+        let seq_conn_task = tokio::spawn(async move {
+            let _ = conn_b.await;
         });
 
         // Connection A continuously pipelines 96 concurrent streams (above `MAX_STREAM_POLLS_PER_POLL`).
         let stop_a = Arc::clone(&stop);
         let a_total_c = Arc::clone(&a_total);
-        let a_flood = tokio::spawn(async move {
-            let mut sender = flood_sender;
+        let task_a = tokio::spawn(async move {
+            let mut sender = sender_a;
             while !stop_a.load(Ordering::Relaxed) {
                 let mut futs = Vec::with_capacity(96);
                 for _ in 0..96 {
@@ -1914,9 +1904,9 @@ mod tests {
         // times out instead of spinning indefinitely.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_total.load(Ordering::Relaxed) < 96 {
-            if a_flood.is_finished() {
+            if task_a.is_finished() {
                 return Err(format!(
-                    "connection A flood producer exited early after {} completions",
+                    "connection A load producer exited early after {} completions",
                     a_total.load(Ordering::Relaxed)
                 )
                 .into());
@@ -1931,14 +1921,14 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // Connection B sends 20 sequential requests while A is actively flooding.
+        // Connection B sends 20 sequential requests while Connection A pipelines concurrent requests.
         let a_at_b_start = a_total.load(Ordering::Relaxed);
         for _ in 0..20 {
             let a_before = a_total.load(Ordering::Relaxed);
-            victim_sender.ready().await?;
+            sender_b.ready().await?;
             let resp = tokio::time::timeout(
                 Duration::from_secs(10),
-                victim_sender.send_request(
+                sender_b.send_request(
                     Request::builder()
                         .uri("https://example.test/b")
                         .body(Empty::new())?,
@@ -1955,8 +1945,8 @@ mod tests {
                 .push(a_total.load(Ordering::Relaxed).saturating_sub(a_before));
         }
         assert!(
-            !a_flood.is_finished(),
-            "connection A flooder must still be active throughout connection B's requests"
+            !task_a.is_finished(),
+            "connection A load task must still be active throughout connection B's requests"
         );
         let a_at_b_end = a_total.load(Ordering::Relaxed);
         stop.store(true, Ordering::Relaxed);
@@ -1967,10 +1957,10 @@ mod tests {
             "connection A should also have continued making interleaved progress (before={a_at_b_start}, after={a_at_b_end})"
         );
 
-        drop(victim_sender);
-        let _ = tokio::time::timeout(Duration::from_secs(5), a_flood).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), flood_conn_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), victim_conn_task).await;
+        drop(sender_b);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), burst_conn_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), seq_conn_task).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), accept_task).await;
         Ok(())
     }
@@ -2089,13 +2079,13 @@ mod tests {
                             let _sig = DropSignal(dsd);
                             dse.notify_one();
                             std::future::pending::<()>().await;
-                            Ok::<_, Infallible>(Response::new(full_body(b"never")))
+                            Ok::<_, Infallible>(Response::new(full_body(b"pending")))
                         }
                         "/in-task-drop" => {
                             let _sig = DropSignal(did);
                             die.notify_one();
                             std::future::pending::<()>().await;
-                            Ok::<_, Infallible>(Response::new(full_body(b"never")))
+                            Ok::<_, Infallible>(Response::new(full_body(b"pending")))
                         }
                         _ => Ok::<_, Infallible>(Response::new(full_body(b"other"))),
                     }
@@ -2697,7 +2687,7 @@ mod tests {
         assert_eq!(
             test_h2_handoff_mismatch_count(),
             mm_before,
-            "CONNECT execute_upgrade must never disturb per-connection handoff"
+            "CONNECT execute_upgrade must not disturb per-connection handoff"
         );
 
         drop(io);

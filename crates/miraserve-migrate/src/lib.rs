@@ -121,9 +121,8 @@ pub struct MigrateOptions {
 
 /// Imports a legacy configuration string into validated MiraServe KDL v2 (fail-closed default).
 ///
-/// Security-sensitive routes protected by untranslatable authentication, ACL, or rate-limit
-/// directives are omitted from `report.kdl` and recorded in `report.security_downgrades`
-/// so migrated configs never silently widen access.
+/// By default, the CLI withholds output when the importer reports an untranslatable security
+/// control.
 ///
 /// # Errors
 /// Returns [`MigrateError`] if no sites remain or generated KDL fails validation.

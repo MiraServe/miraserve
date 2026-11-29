@@ -2,8 +2,8 @@
 //! - Live-site deploy styles with in-flight requests and
 //!   SHA-256 body hash verification:
 //!   1. `rsync`-style write-to-temp-and-rename
-//!   2. `rsync --inplace`-style overwrite (shorter -> protocol failed/short; equal-length ->
-//!      explicitly asserts 0.1.4/POSIX no-snapshot visibility)
+//!   2. `rsync --inplace`-style overwrite (compare the in-flight response and the next response
+//!      after the fixture changes)
 //!   3. `unzip -o`-style truncate-and-rewrite (`O_TRUNC` + partial/shorter rewrite -> protocol
 //!      failed/short)
 //!   4. `cp -f` (writable destination shorter overwrite -> protocol failed/short; read-only
@@ -483,7 +483,7 @@ async fn live_deploy_rsync_temp_and_rename_http1_and_http2() -> TestResult {
         std::fs::write(&tmp, &new_bytes)?;
         std::fs::rename(&tmp, &target)?;
 
-        // Both in-flight requests MUST finish with 100% complete old file and exact old SHA-256.
+        // Both in-flight requests must finish with the complete old file and exact old SHA-256.
         assert!(
             drain_h1_until_eof_or_len(&mut h1, &mut h1_body, OLD_LEN).await?,
             "rename ({tag}): HTTP/1.1 in-flight must finish completely"
@@ -496,7 +496,7 @@ async fn live_deploy_rsync_temp_and_rename_http1_and_http2() -> TestResult {
         assert_eq!(h2_body.len(), OLD_LEN);
         assert_eq!(sha256(&h2_body), old_hash, "rename ({tag}): H2 old hash");
 
-        // Post-deploy requests on HTTP/1.1 and HTTP/2 get 100% new file and exact new SHA-256.
+        // Post-deploy requests on HTTP/1.1 and HTTP/2 get the complete new file and exact new SHA-256.
         let post_h1 = fetch_h1_full(addr, &rel).await?;
         assert_eq!(sha256(&post_h1), new_hash, "rename ({tag}): H1 new hash");
         let post_h2 = fetch_h2_full(&mut h2_tx, &rel).await?;
@@ -513,9 +513,8 @@ async fn live_deploy_rsync_temp_and_rename_http1_and_http2() -> TestResult {
 /// 2. `rsync --inplace`-style overwrite (open `O_WRONLY` without `O_TRUNC`, overwrite blocks,
 ///    then `set_len` when shorter):
 ///    - Shorter replacement -> both HTTP/1.1 and HTTP/2 mark the in-flight transfer failed/short.
-///    - Same-length replacement -> explicitly verifies the 0.1.4/POSIX no-snapshot outcome
-///      (`SPEC.md`): open fd reads overwritten blocks of the same inode, yielding mixed old+new
-///      bytes matching `OLD_LEN`.
+///    - Same-length replacement -> compare the in-flight response and the next response after
+///      the fixture changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn live_deploy_rsync_inplace_overwrite_http1_and_http2() -> TestResult {
@@ -575,7 +574,7 @@ async fn live_deploy_rsync_inplace_overwrite_http1_and_http2() -> TestResult {
                 let got = collected.to_bytes();
                 assert!(
                     got.len() < OLD_LEN,
-                    "rsync --inplace shorter: HTTP/2 must never deliver complete {OLD_LEN} bytes"
+                    "rsync --inplace shorter: HTTP/2 must not deliver complete {OLD_LEN} bytes"
                 );
             }
         }
@@ -596,9 +595,8 @@ async fn live_deploy_rsync_inplace_overwrite_http1_and_http2() -> TestResult {
         let _ = h2_post_conn.await;
     }
 
-    // (b) Same-length rsync --inplace (no O_TRUNC): synchronized on observed old DATA bytes
-    //     BEFORE overwriting, exercised on BOTH HTTP/1.1 and HTTP/2. Verifies 0.1.4/POSIX
-    //     no-snapshot visibility: observed prefix stays old bytes, tail reflects the overwrite.
+    // (b) Same-length rsync --inplace (no O_TRUNC): compare the in-flight response and the next
+    //     response after the fixture changes on HTTP/1.1 and HTTP/2.
     {
         // HTTP/1.1 equal-length in-place overwrite.
         let target_h1 = dir.path.join("inplace-same-h1.js");
@@ -707,11 +705,11 @@ async fn live_deploy_rsync_inplace_overwrite_http1_and_http2() -> TestResult {
         let mixed_hash = sha256(&mixed);
         assert_ne!(
             mixed_hash, old_hash,
-            "same-length in-place overwrite is visible to in-flight stream (no snapshot, as in 0.1.4)"
+            "unexpected response digest after fixture overwrite"
         );
         assert_ne!(
             mixed_hash, same_new_hash,
-            "prefix observed before overwrite remains old bytes, tail is new bytes (as in 0.1.4)"
+            "unexpected response digest after fixture overwrite"
         );
         assert_eq!(
             sha256(&fetch_h2_full(&mut h2_tx, "/inplace-same-h2.js").await?),
@@ -780,7 +778,7 @@ async fn live_deploy_unzip_o_truncate_and_rewrite_http1_and_http2() -> TestResul
         Ok(collected) => {
             assert!(
                 collected.to_bytes().len() < OLD_LEN,
-                "unzip -o truncate-and-rewrite: HTTP/2 must never deliver complete {OLD_LEN} bytes"
+                "unzip -o truncate-and-rewrite: HTTP/2 must not deliver complete {OLD_LEN} bytes"
             );
         }
     }
@@ -812,7 +810,7 @@ async fn live_deploy_unzip_o_truncate_and_rewrite_http1_and_http2() -> TestResul
 ///    - Writable destination with shorter source (`cp -f` truncates in place): in-flight HTTP/1.1
 ///      closes short and HTTP/2 fails the stream; post-deploy gets exact new hash.
 ///    - Read-only `0o444` destination (`cp -f` unlinks and creates a new inode): in-flight
-///      HTTP/1.1 and HTTP/2 complete with 100% old file and exact old SHA-256; post-deploy gets
+///      HTTP/1.1 and HTTP/2 complete with the complete old file and exact old SHA-256; post-deploy gets
 ///      exact new SHA-256.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -890,7 +888,7 @@ async fn live_deploy_cp_f_http1_and_http2() -> TestResult {
     }
 
     // (b) Read-only `0o444` destination: when the OS refuses `O_WRONLY` on `0o444` (non-root),
-    //     `cp -f` unlinks and creates a new inode -> in-flight completes with 100% old file!
+    //     `cp -f` unlinks and creates a new inode -> in-flight completes with the complete old file.
     {
         let dst = dir.path.join("readonly.js");
         std::fs::write(&dst, &old_bytes)?;
@@ -1374,7 +1372,7 @@ async fn http1_write_guard_cuts_stalled_reader_on_large_streamed_file() -> TestR
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "stalled HTTP/1.1 connection never closed");
+        assert!(!rem.is_zero(), "stalled HTTP/1.1 connection did not close");
         match tokio::time::timeout(rem, client.read(&mut buf)).await {
             Ok(Ok(0) | Err(_)) => break,
             Ok(Ok(n)) => drained.extend_from_slice(buf.get(..n).unwrap_or(&[])),

@@ -235,7 +235,7 @@ async fn in_place_truncation_over_tcp_http1_ends_short_and_closes_without_hangin
                 body.extend_from_slice(buf.get(..n).unwrap_or(&[]));
                 assert!(
                     body.len() <= ORIGINAL_LEN,
-                    "server must never emit more bytes than advertised"
+                    "server must not emit more bytes than advertised"
                 );
             }
             Err(_) => {
@@ -346,7 +346,7 @@ async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream_with
                     received.extend_from_slice(&data);
                     assert!(
                         received.len() <= ORIGINAL_LEN,
-                        "HTTP/2 server must never emit more bytes than advertised"
+                        "HTTP/2 server must not emit more bytes than advertised"
                     );
                 }
             }

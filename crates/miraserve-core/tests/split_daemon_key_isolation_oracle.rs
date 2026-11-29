@@ -127,7 +127,9 @@ fn kernel_enforces_landlock() -> Result<bool, String> {
             Ok(EnforcementStatus::Enforced | EnforcementStatus::PartiallyEnforced) => Ok(true),
             Ok(other) => Err(format!("unexpected Landlock probe status: {other:?}")),
             Err(SandboxError::Landlock(msg))
-                if msg.contains("kernel does not support Landlock LSM") =>
+                if msg.contains(
+                    "Run this configuration on a Linux kernel with Landlock enabled.",
+                ) =>
             {
                 Ok(false)
             }
@@ -813,14 +815,14 @@ fn split_daemon_hidden_vault_serves_and_fails_closed() -> TestResult {
         // unsearchable vault (rules out uid 0, CAP_DAC_OVERRIDE, and CAP_DAC_READ_SEARCH).
         if rustix::process::geteuid().as_raw() == 0 {
             return Err(
-                "hidden-vault oracle requires non-root worker (uid 0 bypasses 0000 vault)".into(),
+                "hidden-vault oracle requires non-root worker (uid 0 overrides 0000 mode)".into(),
             );
         }
         match fs::metadata(&hidden_key) {
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
             other => {
                 return Err(format!(
-                    "worker cannot stat or open the key through the unsearchable vault: expected DAC stat PermissionDenied before Landlock (no DAC override), got: {other:?}"
+                    "expected worker stat on the key in 0000 vault to fail with PermissionDenied before Landlock (no DAC override), got: {other:?}"
                 )
                 .into());
             }
@@ -829,7 +831,7 @@ fn split_daemon_hidden_vault_serves_and_fails_closed() -> TestResult {
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
             other => {
                 return Err(format!(
-                    "worker cannot stat or open the key through the unsearchable vault: expected DAC open PermissionDenied before Landlock (no DAC override), got: {other:?}"
+                    "expected worker open on the key in 0000 vault to fail with PermissionDenied before Landlock (no DAC override), got: {other:?}"
                 )
                 .into());
             }
@@ -976,7 +978,7 @@ fn split_daemon_hidden_vault_serves_and_fails_closed() -> TestResult {
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
         other => {
             return Err(format!(
-                "test environment bypassed 0000 vault permissions (DAC override active): {other:?}"
+                "test environment opened 0000 vault despite mode 0000 (DAC override active): {other:?}"
             )
             .into());
         }
@@ -1056,8 +1058,12 @@ site "hv.split.test" {{
             .parse()?;
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-        let leaked = inspect_worker_fds(child_pid, control_id, &[("server.tls.key", key_id)])?;
-        assert!(leaked.is_empty(), "leaked fds: {leaked:?}");
+        let unexpected_fds =
+            inspect_worker_fds(child_pid, control_id, &[("server.tls.key", key_id)])?;
+        assert!(
+            unexpected_fds.is_empty(),
+            "unexpected open fds: {unexpected_fds:?}"
+        );
 
         writeln!(child_stdin, "PROBE_OPEN")?;
         child_stdin.flush()?;

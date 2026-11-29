@@ -57,7 +57,7 @@ pub(crate) fn validate_config(
                 ctx.error(
                     "E202",
                     format!(
-                        "site.root '{root}' contains the configuration directory '{}' and would expose the config file over HTTP (R7-CFG-1)",
+                        "site.root '{root}' contains the configuration directory '{}'",
                         cfg_dir.display()
                     ),
                     &key,
@@ -74,7 +74,7 @@ pub(crate) fn validate_config(
                     ctx.error(
                         "E202",
                         format!(
-                            "route.root '{root}' contains the configuration directory '{}' and would expose the config file over HTTP (R7-CFG-1)",
+                            "route.root '{root}' contains the configuration directory '{}'",
                             cfg_dir.display()
                         ),
                         &key,
@@ -102,7 +102,7 @@ pub(crate) fn validate_config(
         if any_site_needs_acme || config.sites.is_empty() && !has_global_manual {
             ctx.error(
                 "E106",
-                "server.tls.acme cannot issue certificates when key-isolation is \"split-daemon\"",
+                "For split-daemon mode, supply manual certificate and key pairs.",
                 "server.tls.acme",
                 Some(
                     "use key-isolation \"in-process\" for built-in ACME, or supply manual cert/key pairs to miraserve-keyd and remove the acme block",
@@ -173,7 +173,7 @@ pub(crate) fn validate_config(
             .any(|l| l.addr.host.is_some_and(|ip| ip.is_loopback()));
         // Also warn on wildcard listeners bound to non-standard high ports (e.g. `:8443`
         // or `0.0.0.0:8080`, typical container/LB backend binds) serving production hostnames!
-        // A server that also listens on 443 or 80 is directly exposed; an extra port next to
+        // A server that also listens on 443 or 80 listens on a standard port; an extra port next to
         // them (a panel, a tool) is not a sign of sitting behind a load balancer.
         let is_wildcard =
             |l: &crate::schema::ListenConfig| l.addr.host.is_none_or(|ip| ip.is_unspecified());
@@ -244,7 +244,7 @@ pub(crate) fn validate_config(
                         ctx.error(
                             "E202",
                             format!(
-                                "site root '{root}' overlaps ai-publish.storage '{store_raw}' and would expose publish metadata/releases"
+                                "site root '{root}' overlaps ai-publish.storage '{store_raw}'"
                             ),
                             &format!("{prefix}.root"),
                             Some("keep static document roots completely disjoint from `ai-publish.storage` directories"),
@@ -263,7 +263,7 @@ pub(crate) fn validate_config(
                             ctx.error(
                                 "E202",
                                 format!(
-                                    "route root '{r_root}' overlaps ai-publish.storage '{store_raw}' and would expose publish metadata/releases"
+                                    "route root '{r_root}' overlaps ai-publish.storage '{store_raw}'"
                                 ),
                                 &format!("{prefix}.routes.{r_idx}.root"),
                                 Some("keep static document roots completely disjoint from `ai-publish.storage` directories"),
@@ -407,8 +407,7 @@ impl ValidatorCtx<'_> {
             {
                 let h = s.hosts.first().map_or("<site>", String::as_str);
                 let msg = format!(
-                    "site '{h}' uses 'owner-dir' and declares its own TLS certificate/key pair, \
-                     which is not supported with key-isolation \"split-daemon\" in this release"
+                    "For owner-dir site '{h}' in split-daemon mode, use the server certificate and key pair."
                 );
                 let help = Some("remove site.tls cert/key for server pair, or use in-process mode");
                 self.error("E109", msg, &format!("site[{i}].tls"), help);
@@ -611,7 +610,7 @@ impl ValidatorCtx<'_> {
                 "W001",
                 "post-quantum hybrid key exchange (X25519MLKEM768) is disabled globally",
                 "server.tls.pqc-hybrid",
-                Some("set 'pqc-hybrid true' to defend against harvest-now-decrypt-later attacks (Threat Model T3)"),
+                Some("Set pqc-hybrid #true to enable hybrid post-quantum key exchange."),
             );
         }
 
@@ -653,7 +652,7 @@ impl ValidatorCtx<'_> {
                             "E105",
                             format!("'keyd-socket' TCP endpoint '{sock}' must bind strictly to loopback (127.0.0.1 or [::1])"),
                             "server.tls.keyd-socket",
-                            Some("never expose the TLS signing daemon over non-loopback networks (Threat Model T2)"),
+                            Some("Bind the TLS signing daemon to a local Unix socket or loopback address."),
                         );
                     }
                     Err(_) => {
@@ -676,9 +675,9 @@ impl ValidatorCtx<'_> {
         if tls.ech {
             self.error(
                 "E107",
-                "TLS 'ech true' is not yet supported for server termination (rustls 0.23 lacks server-side ECH decryption)",
+                "Omit ech or set it to #false.",
                 "server.tls.ech",
-                Some("set 'ech false' (or omit it); ECH server decryption is not yet active at runtime"),
+                Some("Omit ech or set it to #false."),
             );
         }
 
@@ -692,14 +691,14 @@ impl ValidatorCtx<'_> {
                     "E107",
                     format!("invalid ECH public name '{pub_name}'"),
                     "server.tls.ech-public-name",
-                    Some("remove 'ech-public-name'; ECH server decryption is not yet active at runtime"),
+                    Some("Remove ech-public-name."),
                 );
             } else {
                 self.error(
                     "E107",
-                    "TLS 'ech-public-name' is not yet supported because ECH server termination is inactive",
+                    "Remove ech-public-name.",
                     "server.tls.ech-public-name",
-                    Some("remove 'ech-public-name' until server-side ECH decryption is implemented"),
+                    Some("Remove ech-public-name."),
                 );
             }
         }
@@ -708,14 +707,14 @@ impl ValidatorCtx<'_> {
                 "E107",
                 "TLS 'ech-rotate' interval must be greater than zero",
                 "server.tls.ech-rotate",
-                Some("remove 'ech-rotate'; ECH server decryption is not yet active at runtime"),
+                Some("Remove ech-rotate."),
             );
         } else if self.spans.contains_key("server.tls.ech-rotate") {
             self.error(
                 "E107",
-                "TLS 'ech-rotate' is not yet supported because ECH server termination is inactive",
+                "Remove ech-rotate.",
                 "server.tls.ech-rotate",
-                Some("remove 'ech-rotate' until server-side ECH decryption is implemented"),
+                Some("Remove ech-rotate."),
             );
         }
 
@@ -728,11 +727,10 @@ impl ValidatorCtx<'_> {
                     Some("provide a valid contact email such as \"ops@example.com\""),
                 );
             }
-            // Reject dns-01 fail-closed because no DNS provider API is bundled.
             if acme.challenge == AcmeChallenge::Dns01 {
                 self.error(
                     "E106",
-                    "ACME challenge \"dns-01\" is not yet supported (no DNS provider integration)",
+                    "Choose `tls-alpn-01` or `http-01` for the ACME challenge.",
                     "server.tls.acme",
                     Some("use challenge \"tls-alpn-01\" (RFC 8737) or \"http-01\" (RFC 8555)"),
                 );
@@ -827,7 +825,7 @@ impl ValidatorCtx<'_> {
                 "W003",
                 "Linux seccomp-bpf syscall filtering is disabled (including MiraServe's in-process set-ID protection)",
                 "server.sandbox.seccomp",
-                Some("set 'seccomp \"strict\"' or \"standard\" in production; never pair 'seccomp \"off\"' with a systemd unit that omits RestrictSUIDSGID=yes"),
+                Some("Set seccomp \"strict\" or \"standard\". Keep RestrictSUIDSGID=yes in the systemd unit if seccomp is \"off\"."),
             );
         }
     }
@@ -1064,9 +1062,7 @@ impl ValidatorCtx<'_> {
                             // Warn on overly broad IPv4 CIDRs broader than /24.
                             self.warn(
                                 "W022",
-                                format!(
-                                    "'trusted-proxies' IPv4 entry '{cidr}' is broader than /24; every host in this range skips per-IP connection caps and may forge X-Forwarded-For"
-                                ),
+                                format!("'trusted-proxies' IPv4 entry '{cidr}' is broader than /24"),
                                 "server.limits.trusted-proxies",
                                 Some("prefer exact /32 proxy IPs (e.g. '10.0.1.10/32') or at most a dedicated /24 proxy subnet"),
                             );
@@ -1107,9 +1103,7 @@ impl ValidatorCtx<'_> {
                             // Warn on overly broad IPv6 CIDRs broader than /64.
                             self.warn(
                                 "W022",
-                                format!(
-                                    "'trusted-proxies' IPv6 entry '{cidr}' is broader than /64; every host in this range skips per-IP connection caps and may forge X-Forwarded-For"
-                                ),
+                                format!("'trusted-proxies' IPv6 entry '{cidr}' is broader than /64"),
                                 "server.limits.trusted-proxies",
                                 Some("prefer exact /128 proxy IPs or at most a dedicated /64 proxy subnet"),
                             );
@@ -1123,7 +1117,7 @@ impl ValidatorCtx<'_> {
         if merged_u64_interval_coverage(&mut v4_ranges) >= (1_u64 << 31) {
             self.error(
                 "E007",
-                "'trusted-proxies' entries cumulatively cover >= 50% of IPv4 address space and are forbidden (R6-XFF-4)",
+                "'trusted-proxies' entries cumulatively cover >= 50% of IPv4 address space and are forbidden",
                 "server.limits.trusted-proxies",
                 Some("restrict 'trusted-proxies' to exact /32 proxy IPs or dedicated load-balancer subnets"),
             );
@@ -1131,7 +1125,7 @@ impl ValidatorCtx<'_> {
         if merged_u128_interval_coverage(&mut v6_ranges) >= (1_u128 << 127) {
             self.error(
                 "E007",
-                "'trusted-proxies' entries cumulatively cover >= 50% of IPv6 address space and are forbidden (R6-XFF-4)",
+                "'trusted-proxies' entries cumulatively cover >= 50% of IPv6 address space and are forbidden",
                 "server.limits.trusted-proxies",
                 Some("restrict 'trusted-proxies' to exact /128 proxy IPs or dedicated load-balancer subnets"),
             );
@@ -1219,7 +1213,7 @@ impl ValidatorCtx<'_> {
                             "duplicate ai-publish site-id '{effective_sid}' shared between sites '{prev_site}' and '{primary_host}'"
                         ),
                         &span_key,
-                        Some("assign a unique `site-id` to every ai-publish site so signed bundles and JWT audiences remain isolated (R5-PUB-5)"),
+                        Some("assign a unique `site-id` to every ai-publish site so signed bundles and JWT audiences remain isolated"),
                     );
                 }
                 let norm_storage = normalize_storage_path_key(&publish.storage);
@@ -1239,7 +1233,7 @@ impl ValidatorCtx<'_> {
                             publish.storage
                         ),
                         &format!("{prefix}.ai-publish.storage"),
-                        Some("give each ai-publish site its own disjoint, non-nested storage directory (R5-PUB-5)"),
+                        Some("give each ai-publish site its own disjoint, non-nested storage directory"),
                     );
                 } else {
                     seen_publish_storages.push((
@@ -1342,9 +1336,7 @@ impl ValidatorCtx<'_> {
                 "W004",
                 format!("default security headers are disabled for site '{primary_host}'"),
                 &format!("{prefix}.security-headers"),
-                Some(
-                    "use \"strict\" or \"standard\" unless an upstream injects equivalent headers",
-                ),
+                Some("Use \"strict\" or \"standard\" unless an upstream sets equivalent headers."),
             );
         }
 
@@ -1417,7 +1409,7 @@ impl ValidatorCtx<'_> {
                     "W010",
                     format!("RFC 9421 cryptographic bot verification is disabled on site '{primary_host}'"),
                     &format!("{prefix}.bot-auth.verify-rfc9421"),
-                    Some("enable 'verify-rfc9421 true' instead of trusting spoofable User-Agent headers (Threat Model T6)"),
+                    Some("Set verify-rfc9421 #true for signature verification."),
                 );
             }
             if let Some(keys_file) = &bot_auth.agent_keys_file {
@@ -1594,7 +1586,7 @@ impl ValidatorCtx<'_> {
                     "ai-publish on site '{primary_host}' omits 'site-id' while using multiple or wildcard hosts; reordering hosts changes the derived publish identity and JWT audience"
                 ),
                 &format!("{prefix}.ai-publish"),
-                Some("set an explicit stable `site-id` matching the current first host, or re-sign existing releases with `miraserve publish resign --config <CONFIG> --site <SITE> --old-pubkey <PUBKEY> --key <SECRET_KEY> --rebind-site-id` when migrating to a new site-id (R4-PUB-3 / R5-PUB-1)"),
+                Some("set an explicit stable `site-id` matching the current first host, or re-sign existing releases with `miraserve publish resign --config <CONFIG> --site <SITE> --old-pubkey <PUBKEY> --key <SECRET_KEY> --rebind-site-id --from-site-id <OLD_SITE_ID>` when migrating to a new site-id"),
             );
         }
         if publish.keep_versions == 0 || publish.keep_versions > 1_000 {
@@ -1684,7 +1676,7 @@ impl ValidatorCtx<'_> {
                             "ai-publish 'allowed-subjects' entry '{subj}' must be a non-empty RFC 4514 Distinguished Name (e.g. \"O=Corp, CN=deploy-bot\")"
                         ),
                         &format!("{prefix}.ai-publish.allowed-subjects"),
-                        Some("specify the full client certificate Subject DN (R5-PUB-2)"),
+                        Some("specify the full client certificate Subject DN"),
                     );
                 }
             }
@@ -1737,7 +1729,7 @@ impl ValidatorCtx<'_> {
                                 "ai-publish mcp-endpoint with auth=\"oauth-jwt\" on site '{primary_host}' requires 'require-signature' to prevent unsigned bundle deploys"
                             ),
                             &format!("{prefix}.ai-publish.mcp-endpoint"),
-                            Some("configure `require-signature \"ed25519:/path/to/deploy.pub\"` alongside `jwt-public-key` (R5-PUB-3)"),
+                            Some("configure `require-signature \"ed25519:/path/to/deploy.pub\"` alongside `jwt-public-key`"),
                         );
                     } else if publish.jwt_public_key.is_none() {
                         // Emit explicit warning W020 when oauth-jwt falls back to reusing the
@@ -1768,7 +1760,7 @@ impl ValidatorCtx<'_> {
                         self.error(
                             "E401",
                             format!(
-                                "ai-publish mcp-endpoint with auth=\"mtls\" on site '{primary_host}' also requires 'require-signature' to prevent any CA-issued certificate from publishing unsigned bundles"
+                                "ai-publish mcp-endpoint with auth=\"mtls\" on site '{primary_host}' also requires 'require-signature'"
                             ),
                             &format!("{prefix}.ai-publish.mcp-endpoint"),
                             Some("configure `require-signature \"ed25519:/path/to/deploy.pub\"` alongside `client-ca`"),
@@ -1778,7 +1770,7 @@ impl ValidatorCtx<'_> {
                         self.warn(
                             "W019",
                             format!(
-                                "ai-publish mcp-endpoint with auth=\"mtls\" on site '{primary_host}' omits 'allowed-subjects'; any certificate issued by client-ca can call site_rollback and site_list_releases"
+                                "ai-publish mcp-endpoint with auth=\"mtls\" on site '{primary_host}' omits 'allowed-subjects'; configure allowed-subjects for the intended publisher identities"
                             ),
                             &format!("{prefix}.ai-publish.mcp-endpoint"),
                             Some("configure `allowed-subjects \"CN=deploy-agent\"` to restrict mTLS publisher identities"),
@@ -1899,7 +1891,7 @@ impl ValidatorCtx<'_> {
                                 route.pattern
                             ),
                             &format!("{r_prefix}.fastcgi-pass"),
-                            Some("set `root \"/var/www/site\"` on the site or route so FastCGI never falls back to the current working directory"),
+                            Some("Set root \"/var/www/site\" on the site or route for FastCGI requests."),
                         );
                     }
                     match &fcgi.target {
@@ -2007,7 +1999,7 @@ impl ValidatorCtx<'_> {
                             "W008",
                             format!("dotfile access (.env, .git) is allowed on route '{}' of site '{primary_host}'", route.pattern),
                             &format!("{r_prefix}.static.dotfiles"),
-                            Some("set 'dotfiles \"deny\"' to prevent leaking secrets and VCS metadata (Threat Model T5)"),
+                            Some("Set dotfiles \"deny\" to reject dotfile requests."),
                         );
                     }
                 }
@@ -2139,7 +2131,7 @@ impl ValidatorCtx<'_> {
                 "W013",
                 "automatic secret redaction in access/audit logs is disabled",
                 "server.telemetry.redact-logs",
-                Some("keep 'redact-logs true' to prevent leaking Authorization headers, cookies, and API keys"),
+                Some("Set redact-logs #true to redact credentials in log output."),
             );
         }
     }
@@ -2184,9 +2176,9 @@ impl ValidatorCtx<'_> {
         if !wasm.allow_outbound_hosts.is_empty() {
             self.error(
                 "E501",
-                "wasm-plugin 'allow-hosts' is not yet supported (outbound wasi:http requests remain denied fail-closed)",
+                "Leave the wasm-plugin allow-hosts list empty.",
                 &format!("{r_prefix}.wasm-plugin.allow-hosts"),
-                Some("remove 'allow-hosts' until outbound WASM HTTP proxying is enabled"),
+                Some("Leave the wasm-plugin allow-hosts list empty."),
             );
         }
     }
@@ -2208,7 +2200,7 @@ impl ValidatorCtx<'_> {
                     mcp.max_json_depth
                 ),
                 &format!("{r_prefix}.mcp-gateway.max-json-depth"),
-                Some("aligned with serde_json recursion depth limit (128) so JSON inspection never fails open"),
+                Some("Set max-json-depth to a value from 1 through 128."),
             );
         }
         if mcp.max_request_bytes.as_bytes() == 0 {
@@ -2275,14 +2267,14 @@ impl ValidatorCtx<'_> {
                         "mcp-gateway jwks-url '{jwks}' must use https:// for non-loopback hosts"
                     ),
                     &format!("{r_prefix}.mcp-gateway.jwks-url"),
-                    Some("switch jwks-url to https:// to prevent MITM key injection"),
+                    Some("Use an https:// URL for non-loopback JWKS hosts."),
                 );
             }
             if mcp.jwt_audience.is_none() {
                 self.warn(
                     "W006",
                     format!(
-                        "mcp-gateway route '{pattern}' uses 'jwks-url' without 'jwt-audience'; tokens minted for other services by the same IdP may be accepted"
+                        "Configure jwt-audience for MCP gateway route '{pattern}' when using jwks-url."
                     ),
                     &format!("{r_prefix}.mcp-gateway.jwks-url"),
                     Some("set `jwt-audience \"<this-mcp-service-id>\"` (and `jwt-issuer`)"),
@@ -2338,7 +2330,7 @@ impl ValidatorCtx<'_> {
                     "mcp-gateway route '{pattern}' enables 'oauth-resource-metadata' without an explicit 'jwt-audience'"
                 ),
                 &format!("{r_prefix}.mcp-gateway.jwt-audience"),
-                Some("set `jwt-audience \"https://your-site.example.com/mcp\"` so tokens minted for other resources are rejected (R5-MCP-7)"),
+                Some("set `jwt-audience \"https://your-site.example.com/mcp\"` so tokens minted for other resources are rejected"),
             );
         }
 
@@ -2355,7 +2347,7 @@ impl ValidatorCtx<'_> {
                 "W006",
                 format!("MCP audit logging is disabled on route '{pattern}'"),
                 &format!("{r_prefix}.mcp-gateway.audit-log"),
-                Some("set 'audit-log \"structured-json\"' for tamper-evident redacted audit trails (Threat Model T6)"),
+                Some("Set audit-log \"structured-json\" for redacted JSON audit records."),
             );
         }
         if mcp.allow_tools.iter().any(|t| t == "*") && mcp.deny_tools.is_empty() {
@@ -2615,7 +2607,7 @@ impl ValidatorCtx<'_> {
                 "E204",
                 "'rate-limit' max-keys-per-ip must be between 1 and 1024",
                 key,
-                Some("keep max-keys-per-ip <= 1024 to bound per-IP rate-limiter memory (R6-DOS-2)"),
+                Some("keep max-keys-per-ip <= 1024 to bound per-IP rate-limiter memory"),
             );
         }
     }

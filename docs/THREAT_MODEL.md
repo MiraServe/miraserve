@@ -35,7 +35,7 @@ This document defines the assets, trust boundaries, adversary classes, and concr
 
 ---
 
-## 3. Threat Analysis & Mandatory Mitigations
+## 3. Threat Analysis & Mitigations
 
 ### T1. Rust runtime and parser testing
 - **Mitigations:**
@@ -53,7 +53,7 @@ This document defines the assets, trust boundaries, adversary classes, and concr
 ### T3. TLS key exchange and ECH configuration
 - **Mitigations:**
   - TLS 1.3 only by default; `X25519MLKEM768` (RFC 10024) post-quantum hybrid key exchange prioritized by default.
-  - Encrypted Client Hello is unavailable in this release.
+  - Omit `ech`, `ech-public-name` and `ech-rotate` from the TLS configuration.
 
 ### T4. HTTP framing and connection limits
 - **Mitigations:**
@@ -73,7 +73,7 @@ This document defines the assets, trust boundaries, adversary classes, and concr
   - MiraServe stores versioned releases, verifies the configured Ed25519 bundle signature, runs the site's configured preflight checks, and atomically selects the active release. Rollback selects a retained release after verification. The MCP endpoint supports Ed25519, JWT and site-scoped mTLS authentication.
   - `no-inline-scripts` checks active markup during publish preflight. Set the site's `Content-Security-Policy` header to `script-src 'none'` when scripts must be disabled.
   - The MCP gateway can publish protected-resource metadata, validate configured JWT claims, and apply its route's tool allow and deny rules.
-  - RFC 9421 / Web Bot Auth cryptographically verifies bot identity rather than trusting spoofable `User-Agent` strings.
+  - RFC 9421 / Web Bot Auth cryptographically verifies bot identity.
 
 ### T7. WebAssembly plugins
 - **Mitigations:**
@@ -82,6 +82,6 @@ This document defines the assets, trust boundaries, adversary classes, and concr
 ---
 
 ## 4. Explicit Security Non-Goals
-- MiraServe does **not** guarantee security of arbitrary backend application logic (e.g., SQL injection inside an upstream PHP or Node app), though its deterministic edge WAF and presets reduce common exploit surfaces.
+- Backend application logic is outside MiraServe’s scope.
 - MiraServe does **not** protect against a compromised host root user or compromised kernel.
 - MiraServe does **not** eliminate L3/L4 volumetric network DDoS that saturates physical NIC bandwidth (requires upstream BGP/anycast scrubbing).

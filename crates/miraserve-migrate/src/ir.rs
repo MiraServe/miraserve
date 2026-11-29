@@ -152,9 +152,7 @@ pub struct MigrationReport {
     pub migrated_routes: usize,
     /// Automatic security upgrades applied during migration.
     pub security_upgrades: Vec<String>,
-    /// Security controls (auth, ACLs, rate limits, mTLS, deny rules) present in the source
-    /// config that could not be automatically translated; affected routes/sites are withheld
-    /// unless `--allow-insecure` is explicitly passed.
+    /// Migration items requiring operator action before deployment.
     pub security_downgrades: Vec<MigrationNote>,
     /// Site hostnames that had site-wide security blockers and were STILL emitted into `kdl`
     /// because `--allow-insecure` was enabled (empty when fail-closed).
@@ -299,7 +297,7 @@ impl MigratedSite {
             && self.http_binds.iter().all(|b| is_scoped_bind(b))
     }
 
-    /// Returns `true` when this site is publicly exposed (either no explicit binds, defaulting to
+    /// Returns `true` when this site listens on a non-scoped address (either no explicit binds, defaulting to
     /// public `:443`, or at least one non-scoped wildcard bind like `:443` / `0.0.0.0:443`).
     pub(crate) fn is_public_site(&self) -> bool {
         let total = self.https_binds.len().saturating_add(self.http_binds.len());
@@ -551,14 +549,14 @@ pub(crate) fn classify_untranslated_security_header(
 ) -> HeaderClassification {
     let trimmed_name = raw_name.trim().trim_matches('"').trim_matches('\'');
     // Caddy `-Header` / Nginx `proxy_hide_header` / `more_clear_headers` removes a response header:
-    // only safe to drop for `Server` / `X-Powered-By`.
+    // Dropping a response header is limited to `Server` / `X-Powered-By`.
     if let Some(removed) = trimmed_name.strip_prefix('-') {
         let low_rem = removed.trim().to_ascii_lowercase();
         if matches!(low_rem.as_str(), "server" | "x-powered-by") {
             return HeaderClassification::CoveredByStrict;
         }
         return HeaderClassification::SecurityDowngrade(
-            "response header removal is not auto-translated by MiraServe `security-headers \"strict\"`",
+            "Response header removal: Configure the source header policy explicitly before deployment.",
         );
     }
     let name = trimmed_name
@@ -614,25 +612,25 @@ pub(crate) fn classify_untranslated_security_header(
             "non-security caching/diagnostic response header is not auto-translated",
         ),
         "content-security-policy" => HeaderClassification::SecurityDowngrade(
-            "Content-Security-Policy is not emitted by MiraServe `security-headers \"strict\"`",
+            "Content-Security-Policy: Configure the source header policy explicitly before deployment.",
         ),
         "content-security-policy-report-only" => HeaderClassification::SecurityDowngrade(
-            "Content-Security-Policy-Report-Only is not emitted by MiraServe `security-headers \"strict\"`",
+            "Content-Security-Policy-Report-Only: Configure the source header policy explicitly before deployment.",
         ),
         "strict-transport-security" => HeaderClassification::SecurityDowngrade(
-            "Strict-Transport-Security policy (`preload` or custom `max-age`) differs from MiraServe `security-headers \"strict\"` (`max-age=63072000; includeSubDomains`)",
+            "Strict-Transport-Security: Configure the source header policy explicitly before deployment.",
         ),
         "referrer-policy" => HeaderClassification::SecurityDowngrade(
-            "Referrer-Policy is stricter than or differs from MiraServe `security-headers \"strict\"` (`strict-origin-when-cross-origin`)",
+            "Referrer-Policy: Configure the source header policy explicitly before deployment.",
         ),
         "permissions-policy" => HeaderClassification::SecurityDowngrade(
-            "custom Permissions-Policy may restrict browser features beyond MiraServe `security-headers \"strict\"`",
+            "Permissions-Policy: Configure the source header policy explicitly before deployment.",
         ),
         "set-cookie" => HeaderClassification::SecurityDowngrade(
-            "Set-Cookie policy/flag mutation cannot be auto-translated by MiraServe `security-headers \"strict\"`",
+            "Set-Cookie: Configure the source header policy explicitly before deployment.",
         ),
         _ => HeaderClassification::SecurityDowngrade(
-            "response header is not auto-translated by MiraServe `security-headers \"strict\"`",
+            "Configure the source header policy explicitly before deployment.",
         ),
     }
 }
@@ -705,14 +703,14 @@ pub(crate) enum PhpLocationPattern {
     Extensions(Vec<String>),
     /// Anchored exact-path allow-list (e.g. `["/index.php", "/wp-login.php", "/wp-cron.php"]`).
     ExactPaths(Vec<String>),
-    /// Complex or path-scoped regex (e.g. `^/app/.*\.php$`, negative lookahead) that cannot be
-    /// represented faithfully without widening or narrowing execution — caller MUST fail closed!
+    /// Complex or path-scoped regex (e.g. `^/app/.*\.php$`, negative lookahead) that does not
+    /// map directly to extension or exact routes.
     Untranslatable,
 }
 
 /// Strictly classifies a PHP regex from Nginx `location ~ ...` or Apache `<FilesMatch ...>` so:
 /// - Allow-list regexes like `^/(index|wp-login|wp-cron)\.php$` emit exact paths,
-///   never widened to `*.php`.
+///   mapped as exact routes rather than `*.php`.
 /// - Multi-extension regexes like `\.(php|phtml|php5)$` or `.+\.ph(ar|p|tml)$` emit one route per
 ///   executed extension.
 /// - Any regex that cannot be represented faithfully returns [`PhpLocationPattern::Untranslatable`].
@@ -1030,24 +1028,24 @@ pub(crate) fn render_kdl(
     if insecure_emitted_count > 0 {
         let _ = writeln!(
             out,
-            "// INSECURE OUTPUT (--allow-insecure): {} security directive(s) could not be translated; {insecure_emitted_count} blocked site(s) WERE EMITTED PUBLICLY WITHOUT THOSE CONTROLS (DO NOT DEPLOY AS-IS)!",
+            "// INSECURE OUTPUT (--allow-insecure): {} migration item(s) require manual porting; {insecure_emitted_count} affected site(s) emitted in draft. Port the listed directives before deployment.",
             doc.security_downgrades.len()
         );
     } else if !doc.security_downgrades.is_empty() {
         let mode_note = if allow_insecure {
-            " (--allow-insecure: affected routes were omitted; review before deploying)"
+            " (--allow-insecure)"
         } else {
-            "; affected routes/sites were omitted!"
+            ""
         };
         let _ = writeln!(
             out,
-            "// SECURITY WARNING: {} security directive(s) could not be translated{mode_note}",
+            "// SECURITY WARNING{mode_note}: {} migration item(s) require manual porting. Port the listed directives before deployment.",
             doc.security_downgrades.len()
         );
     }
     let _ = writeln!(out);
 
-    // Never silently widen a loopback/scoped-only HTTP config onto public
+    // Keep a loopback/scoped-only HTTP config on its scoped address rather than public
     // `0.0.0.0:443`, AND never put TLS onto port 80 (promote scoped `:80` to `:443` while keeping
     // the scoped `:80` as an HTTP->HTTPS redirect listener)!
     let https_binds: Vec<String> = if !doc.https_binds.is_empty() {
@@ -1290,9 +1288,8 @@ pub(crate) fn normalize_fastcgi_target(raw: &str) -> String {
 
 /// Normalizes legacy route prefixes/locations into valid MiraServe route patterns.
 ///
-/// When `exact == true` (e.g. Nginx `location = /health`), preserves the exact path without
-/// widening it to a prefix wildcard. Never widens literal paths containing `.php`
-/// (e.g. `location /status.php`) into site-wide `*.php`.
+/// Exact locations preserve the literal path. Prefix locations such as `/status.php` produce
+/// `/status.php/*`.
 pub(crate) fn normalize_route_pattern_with_mode(raw: &str, exact: bool) -> String {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed == "/" {
@@ -1463,7 +1460,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
             downgrades_to_add.push((
                 Some(line),
                 "file_server".to_owned(),
-                "this site rewrites requests (`php_fastcgi` / `try_files`) but has no site-wide `file_server`, so the source never returns static files; the translation would. Site withheld".to_owned(),
+                "Site uses `php_fastcgi` or `try_files` without a site-wide `file_server`: configure static serving explicitly before deployment.".to_owned(),
             ));
             site.block_site(Some(line), "php_fastcgi/try_files without file_server");
         }
@@ -1475,7 +1472,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                     line,
                     directive.clone(),
                     format!(
-                        "'{directive}' redirects or rewrites every request of this site, so its other content was never reachable in the source; site withheld rather than exposing that content"
+                        "Directive '{directive}' redirects or rewrites all site requests: configure the site redirect or routes explicitly before deployment."
                     ),
                 ));
                 site.block_site(line, &format!("{directive} (whole site)"));
@@ -1586,16 +1583,11 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                 .chain(site.http_binds.iter())
                 .map(String::as_str)
                 .collect();
-            let action_note = if allow_insecure {
-                "EMITTED INSECURELY across public listeners via --allow-insecure (deploy in a separate MiraServe instance instead)"
-            } else {
-                "withheld to avoid public exposure (deploy in a separate MiraServe instance)"
-            };
             downgrades_to_add.push((
                 None,
                 "listen".to_owned(),
                 format!(
-                    "Site '{label}' was restricted to scoped/loopback bind(s) ({}) alongside public listener(s); MiraServe serves all sites across all listeners, so this scoped site was {action_note}",
+                    "Site '{label}' uses scoped bind(s) ({}) alongside public listener(s). Deploy this site in a separate MiraServe instance.",
                     binds.join(", ")
                 ),
             ));
@@ -1631,7 +1623,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                     line,
                     directive.clone(),
                     format!(
-                        "'{directive}' for '{pattern}' was not migrated; the path now answers 404 so nothing under it is exposed. Re-create it as an explicit MiraServe route if it is still needed"
+                        "Generated a 404 route for '{pattern}' ({directive}). Configure an explicit MiraServe route if needed."
                     ),
                 ));
             } else {
@@ -1639,7 +1631,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                     line,
                     directive.clone(),
                     format!(
-                        "'{directive}' for '{pattern}' cannot be migrated and this site has no document root to answer 404 from; overlapping routes withheld"
+                        "Configure an explicit MiraServe route for '{pattern}' ({directive}) before deployment."
                     ),
                 ));
                 site.blocked_locations.push((pattern, line, directive));
@@ -1715,7 +1707,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                             *b_line,
                             b_dir.clone(),
                             format!(
-                                "Route '{r_pat}' overlaps blocked location '{b_pat}' ({b_dir}) and was withheld so the protected path is not exposed"
+                                "Omitted route '{r_pat}' overlapping '{b_pat}' ({b_dir}). Port the listed directives before deployment."
                             ),
                         ));
                     }
@@ -1830,28 +1822,25 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
             {
                 dg.message = dg
                     .message
-                    .replace(
-                        "site routes withheld",
-                        "EMITTED INSECURELY via --allow-insecure",
-                    )
+                    .replace("site routes withheld", "included in --allow-insecure draft")
                     .replace(
                         "server routes withheld",
-                        "EMITTED INSECURELY via --allow-insecure",
+                        "included in --allow-insecure draft",
                     )
                     .replace(
                         "affected routes withheld",
-                        "EMITTED INSECURELY via --allow-insecure",
+                        "included in --allow-insecure draft",
                     )
-                    .replace("sites withheld", "EMITTED INSECURELY via --allow-insecure")
-                    .replace("site withheld", "EMITTED INSECURELY via --allow-insecure")
-                    .replace("route omitted", "EMITTED INSECURELY via --allow-insecure")
-                    .replace("route withheld", "EMITTED INSECURELY via --allow-insecure");
+                    .replace("sites withheld", "included in --allow-insecure draft")
+                    .replace("site withheld", "included in --allow-insecure draft")
+                    .replace("route omitted", "included in --allow-insecure draft")
+                    .replace("route withheld", "included in --allow-insecure draft");
             }
         }
     }
     // When a plain-HTTP-only config has scoped non-80 listeners (e.g. `127.0.0.1:8081`,
     // `10.0.0.5:8080`, `[::1]:8080`, `127.0.0.1:8088`), `render_kdl` upgrades them to TLS on the
-    // same scoped address rather than widening onto public `:443`/`:80`. Always emit an explicit
+    // same scoped address rather than using public `:443`/`:80`. Always emit an explicit
     // note so the operator knows plain HTTP became TLS!
     if doc.https_binds.is_empty() && !doc.http_binds.is_empty() {
         let all_scoped = doc.http_binds.iter().all(|b| is_scoped_bind(b));

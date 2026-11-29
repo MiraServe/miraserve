@@ -22,7 +22,7 @@ if [ ! -e /etc/miraserve/conf ]; then
 fi
 if [ ! -e /etc/miraserve/conf/miraserve.kdl ]; then
     if [ -f /etc/miraserve/miraserve.kdl ] && [ ! -L /etc/miraserve/miraserve.kdl ]; then
-        echo "NOTICE: migrating legacy config /etc/miraserve/miraserve.kdl -> /etc/miraserve/conf/miraserve.kdl so Landlock allows atomic-rename SIGHUP reloads in split-daemon mode without exposing /etc/miraserve/keys." >&2
+        echo "NOTICE: migrating legacy config /etc/miraserve/miraserve.kdl -> /etc/miraserve/conf/miraserve.kdl." >&2
         cp -p /etc/miraserve/miraserve.kdl /etc/miraserve/conf/miraserve.kdl
     elif [ -f /usr/share/miraserve/starter.kdl ]; then
         install -m 0640 -o root -g miraserve /usr/share/miraserve/starter.kdl /etc/miraserve/conf/miraserve.kdl

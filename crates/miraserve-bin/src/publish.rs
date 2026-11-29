@@ -116,12 +116,11 @@ pub(crate) enum PublishCommand {
         #[arg(long)]
         note: Option<String>,
 
-        /// Number of historical releases to keep for instant rollback (used only with
-        /// `--allow-unconfigured-policy`).
+        /// Number of releases to retain (used only with `--allow-unconfigured-policy`).
         #[arg(long, default_value_t = 10)]
         keep_versions: u32,
 
-        /// Also enforce the `no-inline-scripts` HTML XSS pre-flight check.
+        /// Also enforce the `no-inline-scripts` pre-flight check.
         #[arg(long)]
         no_inline_scripts: bool,
 
@@ -139,7 +138,7 @@ pub(crate) enum PublishCommand {
         format: OutputFormat,
     },
 
-    /// Instantly roll back an immutable release store to the previous (or specified) release.
+    /// Roll back a release store to the previous or specified retained release.
     Rollback {
         /// Optional MiraServe KDL config file to load exact site `ai-publish` policy from.
         #[arg(long)]
@@ -208,13 +207,11 @@ pub(crate) enum PublishCommand {
         #[arg(long)]
         include_unsigned: bool,
 
-        /// Explicitly rebind stored releases from `--from-site-id` to the site's current
-        /// `site-id` AFTER cryptographically verifying existing signatures.
+        /// Rebind selected stored releases to the site's current `site-id`.
         #[arg(long)]
         rebind_site_id: bool,
 
-        /// Required alongside `--rebind-site-id`: exact previous `site-id` to migrate from so
-        /// releases belonging to another site sharing the same key are never adopted.
+        /// Supply the previous `site-id` with `--rebind-site-id`.
         #[arg(long)]
         from_site_id: Option<String>,
 
@@ -380,7 +377,7 @@ fn run_sign(
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
             stderr,
-            "error: --site-id '{site_id}' must be a non-empty identifier without whitespace or slashes (R5-PUB-4)"
+            "error: --site-id '{site_id}' must be a non-empty identifier without whitespace or slashes"
         );
         return ExitCode::FAILURE;
     }
@@ -722,7 +719,7 @@ fn run_resign(
             let mut stderr = io::stderr().lock();
             let _ = writeln!(
                 stderr,
-                "error: --rebind-site-id requires --from-site-id <OLD_SITE_ID> so only releases bound to the expected prior site-id are migrated (R6-PUB-4)"
+                "error: --rebind-site-id requires --from-site-id <OLD_SITE_ID>"
             );
             return ExitCode::FAILURE;
         };

@@ -101,7 +101,7 @@ pub fn build_crypto_provider(pqc_hybrid: bool) -> Arc<CryptoProvider> {
 }
 
 /// Per-site strict mTLS client-certificate trust verifier built from ONE site's effective
-/// `client-ca` PEM bundle (prevents cross-site CA confusion across TCP, QUIC/HTTP/3, and
+/// `client-ca` PEM bundle (isolates each site's client CA across TCP, QUIC/HTTP/3, and
 /// HTTP/2 coalesced connections).
 #[derive(Debug, Clone)]
 pub struct ClientCertTrust {

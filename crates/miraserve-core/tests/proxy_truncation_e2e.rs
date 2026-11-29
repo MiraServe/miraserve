@@ -846,7 +846,7 @@ async fn run_truncation_case(
 
                     assert!(
                         saw_body_error,
-                        "{case_tag}: H1 client MUST observe a body error on truncation, never clean EOF (received {} bytes)",
+                        "{case_tag}: H1 client MUST observe a body error on truncation, not clean EOF (received {} bytes)",
                         received.len()
                     );
                     assert!(
@@ -984,7 +984,7 @@ async fn run_truncation_case(
 
                     assert!(
                         saw_stream_error,
-                        "{case_tag}: H2 stream MUST end with RST_STREAM/body error, NEVER clean END_STREAM (received {} bytes)",
+                        "{case_tag}: H2 stream MUST end with RST_STREAM/body error, not clean END_STREAM (received {} bytes)",
                         received.len()
                     );
                     assert!(

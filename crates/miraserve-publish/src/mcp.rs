@@ -1,14 +1,11 @@
 //! Built-in cryptographically authenticated MCP JSON-RPC 2.0 publishing endpoint (`/_miraserve/publish`).
 //!
-//! Exposes `site_publish`, `site_rollback`, `site_list_releases`, and `site_status` tools
-//! so verified AI agents can deploy and roll back self-updating sites safely:
-//! - `OAuthJwt`: verifies compact `EdDSA` (`alg="EdDSA"`) JWT signature and `sub`/`exp`/`nbf`/`iat`
-//!   claims cryptographically against `store.verifying_key()` (failing closed if absent).
-//! - `Mtls`: requires out-of-band TLS-verified peer certificate subject DN (`verified_client_cert_dn`);
-//!   NEVER trusts client-supplied HTTP headers such as `X-Client-Cert-DN`.
-//! - `Ed25519`: requires fresh `X-MiraServe-Timestamp` (±300s) and valid `X-MiraServe-Signature`
-//!   over `POST\n<endpoint_path>\n<ts>\n<sha256_hex(body)>` verified against `store.verifying_key()`
-//!   for EVERY MCP method (failing closed if absent).
+//! Exposes `site_publish`, `site_rollback`, `site_list_releases`, and `site_status`:
+//! - `OAuthJwt` verifies the JWT signature with `store.jwt_verifying_key()` and validates the claims.
+//! - `Mtls`: checks the TLS peer certificate subject DN (`verified_client_cert_dn`) from the
+//!   connection state.
+//! - `Ed25519`: checks `X-MiraServe-Timestamp` (±300s) and verifies `X-MiraServe-Signature` over
+//!   `canonical_mcp_request_signing_input` with `store.verifying_key()`.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -138,7 +135,7 @@ impl VerifiedScopes {
     }
 }
 
-/// Fast header-only authentication pre-check invoked BEFORE buffering large HTTP request bodies.
+/// Header-only authentication pre-check invoked before buffering request bodies.
 ///
 /// Enforces TLS (`ctx.is_https`), validates JWT/mTLS completely, and checks Ed25519 key presence,
 /// fresh timestamp, and signature header structure before reading the body.
@@ -333,7 +330,7 @@ fn verify_oauth_jwt(
         );
     }
     let Some(vk) = store.jwt_verifying_key() else {
-        return Err("OAuth JWT verification key not configured (fail-closed)");
+        return Err("OAuth JWT verification key is not configured.");
     };
 
     let Some(token) = headers
@@ -457,7 +454,7 @@ fn verify_mtls_context(
         .filter(|s| !s.is_empty())
     else {
         return Some(unauthorized_response(
-            "verified mTLS client certificate required; HTTP identity headers are never trusted",
+            "Verified mTLS client certificate is required.",
         ));
     };
     // Require the store's bundle verification key before authorizing this publish endpoint.

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Atomic self-updating AI website publisher (`miraserve-publish`) enforcing Threat Model T6:
 //! - Ed25519 bundle signing and cryptographic verification (`aws-lc-rs`)
-//! - Mandatory pre-flight checks (secret scanning, inline-script/XSS defense, CSP validation, quotas)
-//! - Immutable versioned release storage with zero-downtime `ArcSwap` activation & instant rollback
+//! - Validates bundle paths and runs the site's configured preflight checks.
+//! - Immutable versioned release storage with `ArcSwap` activation and rollback to a retained release
 //! - Built-in authenticated MCP JSON-RPC 2.0 publishing endpoint (`/_miraserve/publish`)
 
 pub mod crypto;

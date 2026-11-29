@@ -426,7 +426,7 @@ site "app.example.test" {{
         .send_request(
             Request::builder()
                 .uri("/phish")
-                .header(HOST, "evil.attacker.test")
+                .header(HOST, "other.unconfigured.test")
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
@@ -833,8 +833,8 @@ site "explicit.example.test" {{
 /// `max-body-bytes` without `Content-Length` MUST return exact `413 Payload Too Large`, NOT 400/408).
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn round4_per_ip_connection_cap_and_h3_413_payload_too_large() -> TestResult {
-    let root = TempDir::new("r4-cap-h3")?;
+async fn per_ip_connection_cap_and_h3_413_payload_too_large() -> TestResult {
+    let root = TempDir::new("cap-h3")?;
     fs::write(root.path.join("index.html"), b"cap ok")?;
     let root_str = root.path.to_string_lossy().replace('\\', "/");
 
@@ -880,7 +880,7 @@ site "cap.example.test" {{
 }}
 "#
         );
-        let (cfg, _) = parse_kdl("r4-cap-h3.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("cap-h3.kdl", &kdl)?;
         Ok(cfg)
     })
     .await?;
@@ -1401,7 +1401,7 @@ site "pages.example.test" {{
     let up_404_body = up_404.into_body().collect().await?.to_bytes();
     assert_eq!(up_404_body.as_ref(), b"{\"upstream_custom\":\"keep-me\"}");
 
-    // 7. MiraServe proxy 502 renders branded upstream-chain page WITHOUT leaking upstream address!
+    // 7. MiraServe proxy 502 renders branded upstream-chain page without including upstream address.
     let r502 = sender
         .send_request(
             Request::builder()
@@ -1417,11 +1417,11 @@ site "pages.example.test" {{
     assert!(body_502.contains("Invalid response"));
     assert!(
         !body_502.contains("127.0.0.1"),
-        "502 page must never leak upstream IP addresses"
+        "502 page must omit upstream IP addresses"
     );
     assert!(
         !body_502.contains(&dead_upstream_port.to_string()),
-        "502 page must never leak upstream port"
+        "502 page must omit upstream port"
     );
 
     // 8. Rate-limited route triggers 429 HTML page with Retry-After header + countdown box!
@@ -1472,12 +1472,11 @@ site "pages.example.test" {{
 ///   returns 400 on static route.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn round5_wave4_h3_stream_reset_per_route_sse_timeout_trusted_proxies_and_legacy_uri()
--> TestResult {
+async fn h3_stream_reset_per_route_sse_timeout_trusted_proxies_and_legacy_uri() -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let tmp = TempDir::new("r5-wave4")?;
-    std::fs::write(tmp.path.join("index.html"), b"<h1>wave4</h1>")?;
+    let tmp = TempDir::new("h3-limits")?;
+    std::fs::write(tmp.path.join("index.html"), b"<h1>h3-limits</h1>")?;
     let root_str = tmp.path.to_string_lossy().replace('\\', "/");
 
     // Upstream 1: Sends 200 + first chunk, then pauses 300ms and sends "second\n" + EOF.
@@ -1536,7 +1535,7 @@ server {{
     }}
 }}
 
-site "wave4.example.test" {{
+site "h3-limits.example.test" {{
     root "{root_str}"
     route "/short-idle/*" {{
         reverse-proxy {{
@@ -1565,7 +1564,7 @@ site "wave4.example.test" {{
 }}
 "#
         );
-        let (cfg, _) = parse_kdl("wave4-e2e.kdl", &kdl)?;
+        let (cfg, _) = parse_kdl("h3-limits-e2e.kdl", &kdl)?;
         Ok(cfg)
     })
     .await?;
@@ -1583,7 +1582,9 @@ site "wave4.example.test" {{
     let mut quic_ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     quic_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_cli_crypto)));
     let target_addr: SocketAddr = format!("127.0.0.1:{tls_port}").parse()?;
-    let quinn_conn = quic_ep.connect(target_addr, "wave4.example.test")?.await?;
+    let quinn_conn = quic_ep
+        .connect(target_addr, "h3-limits.example.test")?
+        .await?;
     let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(quinn_conn)).await?;
     let driver_task = tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
@@ -1593,7 +1594,7 @@ site "wave4.example.test" {{
         .send_request(
             Request::builder()
                 .method(http::Method::GET)
-                .uri("https://wave4.example.test/short-idle/stream")
+                .uri("https://h3-limits.example.test/short-idle/stream")
                 .body(())?,
         )
         .await?;
@@ -1635,7 +1636,7 @@ site "wave4.example.test" {{
     );
     assert!(
         saw_reset_error,
-        "R5-PRX-2: truncated HTTP/3 response MUST reset stream with error instead of clean FIN EOF"
+        "truncated HTTP/3 response MUST reset stream with error instead of clean FIN EOF"
     );
 
     // 2. On the SAME server, `/sse/stream` has per-route `upstream-body-idle-timeout "2s"`
@@ -1644,7 +1645,7 @@ site "wave4.example.test" {{
         .send_request(
             Request::builder()
                 .method(http::Method::GET)
-                .uri("https://wave4.example.test/sse/stream")
+                .uri("https://h3-limits.example.test/sse/stream")
                 .body(())?,
         )
         .await?;
@@ -1663,7 +1664,7 @@ site "wave4.example.test" {{
     }
     assert_eq!(
         sse_bytes, b"first\nsecond\n",
-        "R5-PRX-3: per-route upstream-body-idle-timeout override must survive 320ms SSE pause"
+        "per-route upstream-body-idle-timeout override must survive 320ms SSE pause"
     );
     driver_task.abort();
     quic_ep.close(0_u32.into(), b"done");
@@ -1685,7 +1686,7 @@ site "wave4.example.test" {{
     for _ in 0..3 {
         let tcp = TcpStream::connect(target_addr).await?;
         let tls = TlsConnector::from(Arc::clone(&h1_cfg))
-            .connect(ServerName::try_from("wave4.example.test")?, tcp)
+            .connect(ServerName::try_from("h3-limits.example.test")?, tcp)
             .await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         let task = tokio::spawn(async move {
@@ -1695,7 +1696,7 @@ site "wave4.example.test" {{
             .send_request(
                 Request::builder()
                     .uri("/index.html")
-                    .header(HOST, "wave4.example.test")
+                    .header(HOST, "h3-limits.example.test")
                     .body(Empty::<Bytes>::new())?,
             )
             .await?;
@@ -1709,12 +1710,12 @@ site "wave4.example.test" {{
     let fourth_tls = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         TlsConnector::from(Arc::clone(&h1_cfg))
-            .connect(ServerName::try_from("wave4.example.test")?, tcp4),
+            .connect(ServerName::try_from("h3-limits.example.test")?, tcp4),
     )
     .await;
     assert!(
         !matches!(fourth_tls, Ok(Ok(_))),
-        "R5-DOS-1: 4th concurrent connection must be dropped by configurable max-connections 3"
+        "4th concurrent connection must be dropped by configurable max-connections 3"
     );
 
     // Use one of the open trusted-proxy connections to test XFF peeling and legacy encoding.
@@ -1725,7 +1726,7 @@ site "wave4.example.test" {{
             .send_request(
                 Request::builder()
                     .uri("/api/fichier%E9.pdf")
-                    .header(HOST, "wave4.example.test")
+                    .header(HOST, "h3-limits.example.test")
                     .header("x-forwarded-for", "198.51.100.11, 127.0.0.1")
                     .body(Empty::<Bytes>::new())?,
             )
@@ -1734,7 +1735,7 @@ site "wave4.example.test" {{
             assert_eq!(
                 resp.status(),
                 StatusCode::OK,
-                "R5-HTTP-3 + R5-RL-1: client A req {idx} to /api/fichier%E9.pdf must return 200"
+                "client A req {idx} to /api/fichier%E9.pdf must return 200"
             );
             let body = resp.into_body().collect().await?.to_bytes();
             assert!(
@@ -1745,7 +1746,7 @@ site "wave4.example.test" {{
             assert_eq!(
                 resp.status(),
                 StatusCode::TOO_MANY_REQUESTS,
-                "R5-RL-1: client A 3rd request must hit per-client 429"
+                "client A 3rd request must hit per-client 429"
             );
             let _ = resp.into_body().collect().await?;
         }
@@ -1755,7 +1756,7 @@ site "wave4.example.test" {{
         .send_request(
             Request::builder()
                 .uri("/api/fichier%E9.pdf")
-                .header(HOST, "wave4.example.test")
+                .header(HOST, "h3-limits.example.test")
                 .header("x-forwarded-for", "198.51.100.22, 127.0.0.1")
                 .body(Empty::<Bytes>::new())?,
         )
@@ -1763,7 +1764,7 @@ site "wave4.example.test" {{
     assert_eq!(
         client_b_resp.status(),
         StatusCode::OK,
-        "R5-RL-1: distinct client B via trusted proxy X-Forwarded-For must have its own bucket"
+        "distinct client B via trusted proxy X-Forwarded-For must have its own bucket"
     );
     let _ = client_b_resp.into_body().collect().await?;
 
@@ -1772,14 +1773,14 @@ site "wave4.example.test" {{
         .send_request(
             Request::builder()
                 .uri("/static/fichier%E9.pdf")
-                .header(HOST, "wave4.example.test")
+                .header(HOST, "h3-limits.example.test")
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
     assert_eq!(
         static_latin1.status(),
         StatusCode::BAD_REQUEST,
-        "R5-HTTP-3: static filesystem route must strictly reject non-UTF-8 /static/fichier%E9.pdf"
+        "static filesystem route must strictly reject non-UTF-8 /static/fichier%E9.pdf"
     );
     let _ = static_latin1.into_body().collect().await?;
 

@@ -314,12 +314,14 @@ site "ai.example.com" {
 /// - `uncovered_paths_in` detects newly added paths after reload.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn sandbox_round3_certbot_symlink_broad_dirs_and_reload_diff() -> TestResult {
+fn sandbox_certbot_symlink_broad_dirs_and_reload_diff() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-sbx-r3-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-sbx-certbot-{}-{nanos}",
+        std::process::id()
+    ));
     let live_dir = base.join("letsencrypt").join("live").join("example.com");
     let archive_dir = base.join("letsencrypt").join("archive").join("example.com");
     std::fs::create_dir_all(&live_dir)?;
@@ -379,26 +381,23 @@ site "example.com" {{ root "/var/www/site1" }}
                 .read_only_paths
                 .iter()
                 .any(|p| p == &canon_archive),
-            "certbot canonical target parent archive/<site> must be granted RO in in-process mode (R3-SBX-2)"
+            "certbot canonical target parent archive/<site> must be granted RO in in-process mode"
         );
     }
-    // `/etc/miraserve/miraserve.kdl` is an ancestor of `/etc/miraserve/keys`
-    // so it falls back to exact-file access (never exposing `/etc/miraserve/keys`!) and records
-    // the fallback so startup warns the operator. Placing config in `/etc/miraserve/conf/` widens
-    // cleanly to `/etc/miraserve/conf` for atomic-rename SIGHUP reloads!
+    // The policy grants access to the config file and records the fallback.
     assert!(
         !in_proc_policy
             .read_only_paths
             .iter()
             .any(|p| p == Path::new("/etc/miraserve")),
-        "must not widen /etc/miraserve/miraserve.kdl to /etc/miraserve when /etc/miraserve/keys is unused (R3-SBX-3)"
+        "must not grant /etc/miraserve for /etc/miraserve/miraserve.kdl"
     );
     assert!(
         in_proc_policy
             .exact_file_fallbacks
             .iter()
             .any(|p| p == Path::new("/etc/miraserve/miraserve.kdl")),
-        "exact-file fallback must be recorded for startup advisory (R4-SBX-1)"
+        "exact-file fallback must be recorded for startup advisory"
     );
     let conf_policy = SandboxPolicy::from_config_with_file(
         &in_proc_cfg,
@@ -410,7 +409,7 @@ site "example.com" {{ root "/var/www/site1" }}
             .read_only_paths
             .iter()
             .any(|p| p == Path::new("/etc/miraserve/conf")),
-        "/etc/miraserve/conf/miraserve.kdl must widen cleanly to /etc/miraserve/conf (R4-SBX-1)"
+        "/etc/miraserve/conf/miraserve.kdl must widen cleanly to /etc/miraserve/conf"
     );
     assert!(
         !conf_policy
@@ -477,7 +476,7 @@ site "bad8.example" { root "/var/www/placeholder8" }
                 .read_only_paths
                 .iter()
                 .any(|p| p == Path::new(allowed)),
-            "explicitly configured docroot '{allowed}' must be allowed (R4-SBX-2)"
+            "explicitly configured docroot '{allowed}' must be allowed"
         );
     }
     for blocked in [
@@ -494,7 +493,7 @@ site "bad8.example" { root "/var/www/placeholder8" }
                 .read_only_paths
                 .iter()
                 .any(|p| p == Path::new(blocked)),
-            "unsafe configured root '{blocked}' must be refused (R3-SBX-3 / R4-SBX-2 / R5-SBX-1)"
+            "unsafe configured root '{blocked}' must be refused"
         );
     }
     #[cfg(unix)]
@@ -503,7 +502,7 @@ site "bad8.example" { root "/var/www/placeholder8" }
             .read_only_paths
             .iter()
             .any(|p| p == &symlink_to_etc),
-        "symlinked root pointing into /etc must be canonicalized and refused (R5-SBX-1)"
+        "symlinked root pointing into /etc must be canonicalized and refused"
     );
     assert!(
         roots_policy.warnings.len() >= 7,
@@ -550,7 +549,7 @@ site "example.com" {{ root "/var/www/site1" }}
             .read_only_paths
             .iter()
             .any(|p| p == live_key.as_path()),
-        "split-daemon mode must never expose tls.key to the worker"
+        "split-daemon mode must not grant tls.key to the worker"
     );
     #[cfg(unix)]
     {
@@ -560,7 +559,7 @@ site "example.com" {{ root "/var/www/site1" }}
                 .read_only_paths
                 .iter()
                 .any(|p| p == &canon_archive),
-            "split-daemon mode must NEVER widen archive/<site> when privkey lives beside cert (R3-SBX-3)"
+            "split-daemon mode must not widen archive/<site> when privkey lives beside cert"
         );
     }
 
@@ -617,13 +616,13 @@ site "new.example.com" {{ root "/var/www/site2" }}
 /// symlink-aliased to `acme_dir` (and `SandboxPolicy` refuses granting RO access to them), and
 /// `run_command_stdout_with_timeout` bounds NSS helper subprocesses cleanly.
 #[test]
-fn r6_sbx_1_and_r5_sbx_3_blocks_acme_docroot_overlap_and_bounds_nss_subprocess_timeout()
+fn blocks_acme_docroot_overlap_and_bounds_nss_subprocess_timeout()
 -> Result<(), Box<dyn std::error::Error>> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let base =
-        std::env::temp_dir().join(format!("miraserve-r6-sbx-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("miraserve-acme-sbx-{}-{nanos}", std::process::id()));
     let acme_dir = base.join("custom-acme");
     let safe_root = base.join("public-www");
     std::fs::create_dir_all(&acme_dir)?;
@@ -638,7 +637,7 @@ server {{
         acme {{ email "ops@example.com"; }}
     }}
 }}
-site "leak.example.test" {{ root "{}"; }}
+site "overlap.example.test" {{ root "{}"; }}
 site "safe.example.test" {{ root "{}"; }}
 "#,
         kdl_path(&base),
@@ -654,7 +653,7 @@ site "safe.example.test" {{ root "{}"; }}
     let policy = SandboxPolicy::from_config_with_file(&cfg, None, Some(&acme_dir));
     assert!(
         !policy.read_only_paths.contains(&base),
-        "R6-SBX-1: SandboxPolicy must not grant Landlock RO to a docroot overlapping acme_dir"
+        "SandboxPolicy must not grant Landlock RO to a docroot overlapping acme_dir"
     );
     assert!(
         policy.read_only_paths.contains(&safe_root),
@@ -731,7 +730,7 @@ site "safe.example.test" {{ root "{}"; }}
 /// symlink-to-`/etc`, ACME overlaps, config-dir containment, and TLS key containment.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_sbx_section5_default_deny_docroots_allow_docroot_and_symlink_confinement() -> TestResult {
+fn default_deny_docroots_allow_docroot_and_symlink_confinement() -> TestResult {
     let section5_denied = [
         // MiraServe's own state on other prefixes
         "/opt/homebrew/var/lib/miraserve/acme",
@@ -824,7 +823,7 @@ site "app.example" {{ root "/var/www/app" }}
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-r7-sbx-sec5-{}-{nanos}",
+        "miraserve-docroot-confine-{}-{nanos}",
         std::process::id()
     ));
     let acme_dir = base.join("acme-state");
@@ -840,8 +839,8 @@ server {{
     listen ":443"
     tls {{ cert "/etc/miraserve/certs/a.crt"; key "{}" }}
 }}
-site "keyleak.example" {{ root "{}" }}
-site "acmeleak.example" {{ root "{}" }}
+site "key-overlap.example" {{ root "{}" }}
+site "acme-overlap.example" {{ root "{}" }}
 "#,
         kdl_path(&leaked_key),
         kdl_path(&key_dir),
@@ -880,7 +879,7 @@ site "sym.example" {{ root "{}" }}
             sym_violations
                 .iter()
                 .any(|v| v.contains("resolves to forbidden directory")),
-            "R7-SBX-2: symlink to /etc must be reported by find_unsafe_docroots, got: {sym_violations:?}"
+            "symlink to /etc must be reported by find_unsafe_docroots, got: {sym_violations:?}"
         );
     }
 
@@ -929,11 +928,11 @@ site "example.com" { root "/var/www/site" }
         !policy
             .read_only_paths
             .contains(&PathBuf::from("/etc/ssl/private")),
-        "/etc/ssl/private must never be granted RO"
+        "/etc/ssl/private must not be granted RO"
     );
     assert!(
         !policy.read_only_paths.contains(&PathBuf::from("/etc/ssl")),
-        "/etc/ssl wholesale must never be granted RO"
+        "/etc/ssl wholesale must not be granted RO"
     );
     Ok(())
 }
@@ -941,12 +940,14 @@ site "example.com" { root "/var/www/site" }
 /// The docroot secret check covers the reverse-proxy upstream mTLS client key and the
 /// `keyd` HMAC secret file named on the command line.
 #[test]
-fn r8_sbx_1_docroot_check_covers_upstream_client_key_and_keyd_secret_file() -> TestResult {
+fn docroot_check_covers_upstream_client_key_and_keyd_secret_file() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r8-sbx-1-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-docroot-secrets-{}-{nanos}",
+        std::process::id()
+    ));
     let pub_dir = base.join("pub");
     std::fs::create_dir_all(&pub_dir)?;
     let client_key = pub_dir.join("upstream-client-key");
@@ -960,7 +961,7 @@ server {{
     listen ":443"
     tls {{ cert "/etc/miraserve/certs/a.crt"; key "/etc/miraserve/certs/a.key" }}
 }}
-site "leak.example" {{
+site "overlap.example" {{
     root "{root}"
     route "/api/*" {{
         reverse-proxy {{
@@ -976,16 +977,16 @@ site "leak.example" {{
         root = kdl_path(&pub_dir),
         client_key = kdl_path(&client_key),
     );
-    let (cfg, _) = parse_kdl("r8-sbx-1.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("docroot-secrets.kdl", &kdl)?;
 
     let violations = miraserve_sandbox::find_unsafe_docroots(&cfg, None, None);
     assert!(
         violations.iter().any(|v| v.contains("client-key")),
-        "R8-SBX-1: upstream mTLS client key inside a document root must be reported, got: {violations:?}"
+        "upstream mTLS client key inside a document root must be reported, got: {violations:?}"
     );
     assert!(
         !violations.iter().any(|v| v.contains("keyd auth secret")),
-        "without the CLI path the keyd secret is unknown to the check: {violations:?}"
+        "unexpected keyd-secret entry in the default inspection: {violations:?}"
     );
 
     let with_secret = miraserve_sandbox::find_unsafe_docroots_with_secret_files(
@@ -996,7 +997,7 @@ site "leak.example" {{
     );
     assert!(
         with_secret.iter().any(|v| v.contains("keyd auth secret")),
-        "R8-SBX-1: keyd HMAC secret file inside a document root must be reported, got: {with_secret:?}"
+        "keyd HMAC secret file inside a document root must be reported, got: {with_secret:?}"
     );
 
     // A secret outside every document root is fine.
@@ -1197,7 +1198,7 @@ site "a.example" {{ root "{}" }}
         "control: a real directory inside the tree is covered"
     );
 
-    let (escaping, _) = parse_kdl("sym-escape.kdl", &config(&tree.join("rootlink")))?;
+    let (escaping, _) = parse_kdl("sym-outside.kdl", &config(&tree.join("rootlink")))?;
     let uncovered = startup_policy.uncovered_paths_in(&SandboxPolicy::from_config(&escaping, None));
     assert!(
         uncovered.iter().any(|p| p.ends_with("rootlink")),
@@ -1211,14 +1212,12 @@ site "a.example" {{ root "{}" }}
 /// rotating log parent directories so `rename()` + reopen succeed under Landlock, while refusing
 /// broad system/secret directories and any directory overlapping configured document roots.
 #[test]
-fn g7_allow_log_rotation_dir_grants_safe_dir_and_refuses_system_or_docroot_dirs() -> TestResult {
+fn allow_log_rotation_dir_grants_valid_dir_and_refuses_system_or_docroot_dirs() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-log-sbx-{}-{nanos}",
-        std::process::id()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("miraserve-log-sbx-{}-{nanos}", std::process::id()));
     let docroot = base.join("www");
     let log_dir = base.join("logs");
     let tls_dir = base.join("tls");
@@ -1240,7 +1239,7 @@ site "app.example.test" {{
         key = tls_dir.join("c.key").to_string_lossy().replace('\\', "/"),
         root = docroot.to_string_lossy().replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-log-sbx.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-sbx.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
 
     // 1. Safe dedicated log directory is granted RW (bound to its validated canonical path).
@@ -1271,14 +1270,14 @@ site "app.example.test" {{
         policy
             .allow_log_rotation_dir(std::path::Path::new("/etc/access.log"), &cfg)
             .is_err(),
-        "/etc must never be granted RW for log rotation"
+        "/etc must not be granted RW for log rotation"
     );
     #[cfg(windows)]
     assert!(
         policy
             .allow_log_rotation_dir(std::path::Path::new(r"C:\Windows\access.log"), &cfg)
             .is_err(),
-        "C:\\Windows must never be granted RW for log rotation"
+        "C:\\Windows must not be granted RW for log rotation"
     );
 
     // 3. Log directory overlapping a site document root is refused.
@@ -1286,7 +1285,7 @@ site "app.example.test" {{
         policy
             .allow_log_rotation_dir(&docroot.join("access.log"), &cfg)
             .is_err(),
-        "docroot must never be granted RW for log rotation"
+        "docroot must not be granted RW for log rotation"
     );
     assert!(
         !policy.read_write_paths.contains(&docroot),
@@ -1303,12 +1302,12 @@ site "app.example.test" {{
 /// Landlock RW grant to the validated canonical directory.
 #[cfg(unix)]
 #[test]
-fn g7_p1_log_rotation_dir_blocks_symlink_escape_and_custom_split_key_dirs() -> TestResult {
+fn log_rotation_directory_validation() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-p1-sbx-{}-{nanos}",
+        "miraserve-log-sym-sbx-{}-{nanos}",
         std::process::id()
     ));
     let docroot = base.join("www");
@@ -1347,7 +1346,7 @@ site "app.example.test" {{
             .replace('\\', "/"),
         root = docroot.to_string_lossy().replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-p1.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-sym.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
 
     // 1. Symlink pointing into `/etc` must be rejected!
@@ -1394,14 +1393,12 @@ site "app.example.test" {{
 /// directory at the path is replaced with a different directory or symlink.
 #[cfg(unix)]
 #[test]
-fn g7_r3_p1_pinned_log_dir_detects_swap_and_blocks_landlock_install() -> TestResult {
+fn pinned_log_dir_detects_swap_and_blocks_landlock_install() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-r3-pin-{}-{nanos}",
-        std::process::id()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("miraserve-log-pin-{}-{nanos}", std::process::id()));
     let docroot = base.join("www");
     let log_dir = base.join("logs");
     let swapped_out = base.join("logs-old");
@@ -1422,7 +1419,7 @@ site "app.example.test" {{
         key = base.join("tls/c.key").to_string_lossy().replace('\\', "/"),
         root = docroot.to_string_lossy().replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-r3-pin.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-pin.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
 
     policy
@@ -1480,12 +1477,12 @@ site "app.example.test" {{
 /// `upstream-tls` CA certs, and WASM plugin modules).
 #[test]
 #[allow(clippy::too_many_lines)]
-fn g7_r3_p1_log_rotation_dir_blocks_trust_anchors_and_verification_keys() -> TestResult {
+fn log_rotation_dir_blocks_trust_anchors_and_verification_keys() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-r3-trust-{}-{nanos}",
+        "miraserve-log-trust-{}-{nanos}",
         std::process::id()
     ));
     let docroot = base.join("www");
@@ -1580,7 +1577,7 @@ site "trust.example.test" {{
             .to_string_lossy()
             .replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-r3-trust.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-trust.kdl", &kdl)?;
     // A WASM module is a tenant file and is protected only when the loader would accept
     // it (an existing regular file with no symlink in any component).
     std::fs::write(wasm_dir.join("filter.wasm"), b"\0asm\x01\0\0\0")?;
@@ -1627,12 +1624,12 @@ site "trust.example.test" {{
 /// file remains allowed.
 #[cfg(unix)]
 #[test]
-fn g7_r4_p2_outward_trust_file_symlink_inside_log_dir_is_protected() -> TestResult {
+fn outward_trust_file_symlink_inside_log_dir_is_protected() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-r4-trust-sym-{}-{nanos}",
+        "miraserve-log-trust-sym-{}-{nanos}",
         std::process::id()
     ));
     let docroot = base.join("www");
@@ -1685,7 +1682,7 @@ site "trust-sym.example.test" {{
             .replace('\\', "/"),
         sig = sig_link.to_string_lossy().replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-r4-trust-sym.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-trust-sym.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
 
     // 1. Directory containing the outward-pointing symlink (`logs_dir`) MUST be rejected!
@@ -1718,14 +1715,12 @@ site "trust-sym.example.test" {{
 /// a document root or Windows system directory (`C:\Windows`) remain rejected.
 #[cfg(windows)]
 #[test]
-fn g7_r4_p2_windows_rotating_log_path_is_allowed_and_docroot_overlap_blocked() -> TestResult {
+fn windows_rotating_log_path_is_allowed_and_docroot_overlap_blocked() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::env::temp_dir().join(format!(
-        "miraserve-g7-r4-win-{}-{nanos}",
-        std::process::id()
-    ));
+    let base =
+        std::env::temp_dir().join(format!("miraserve-log-win-{}-{nanos}", std::process::id()));
     let docroot = base.join("www");
     let log_dir = base.join("logs");
     let tls_dir = base.join("tls");
@@ -1747,7 +1742,7 @@ site "win.example.test" {{
         key = tls_dir.join("c.key").to_string_lossy().replace('\\', "/"),
         root = docroot.to_string_lossy().replace('\\', "/"),
     );
-    let (cfg, _) = parse_kdl("g7-r4-win.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("log-win.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
 
     // 1. Ordinary drive-qualified Windows rotating log path succeeds and pins cleanly.
@@ -1776,12 +1771,14 @@ site "win.example.test" {{
     Ok(())
 }
 
-fn r5_temp_base(tag: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn sandbox_temp_base(tag: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base = std::fs::canonicalize(std::env::temp_dir())?
-        .join(format!("miraserve-r5-{tag}-{}-{nanos}", std::process::id()));
+    let base = std::fs::canonicalize(std::env::temp_dir())?.join(format!(
+        "miraserve-sbx-errpage-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&base)?;
     Ok(base)
 }
@@ -1791,8 +1788,8 @@ fn r5_temp_base(tag: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Err
 /// the built-in page), while a regular page gets a read grant pinned to its validated directory.
 #[cfg(unix)]
 #[test]
-fn g7_r5_p1_intermediate_symlink_error_page_never_widens_read_policy() -> TestResult {
-    let base = r5_temp_base("errpage-policy")?;
+fn intermediate_symlink_error_page_does_not_widen_read_policy() -> TestResult {
+    let base = sandbox_temp_base("errpage-policy")?;
     let tenant_a = base.join("tenant-a");
     let tenant_b = base.join("tenant-b");
     let unrelated = base.join("unrelated");
@@ -1825,7 +1822,7 @@ site "b.example.test" {{
         b = tenant_b.display(),
         b_page = tenant_b.join("errors/404.html").display(),
     );
-    let (cfg, _) = parse_kdl("r5-errpage-policy.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("errpage-policy.kdl", &kdl)?;
     let policy = SandboxPolicy::from_config(&cfg, None);
 
     for p in &policy.read_only_paths {
@@ -1871,8 +1868,8 @@ site "b.example.test" {{
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
-fn g7_r5_p1_enforced_landlock_denies_unrelated_dir_behind_tenant_symlink() -> TestResult {
-    let base = r5_temp_base("errpage-landlock")?;
+fn enforced_landlock_denies_unrelated_dir_behind_tenant_symlink() -> TestResult {
+    let base = sandbox_temp_base("errpage-landlock")?;
     let tenant_a = base.join("tenant-a");
     let tenant_b = base.join("tenant-b");
     let unrelated = base.join("unrelated");
@@ -1910,7 +1907,7 @@ site "b.example.test" {{
         b = tenant_b.display(),
         b_page = tenant_b.join("errors/404.html").display(),
     );
-    let (cfg, _) = parse_kdl("r5-errpage-landlock.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("errpage-landlock.kdl", &kdl)?;
     let policy = SandboxPolicy::from_config(&cfg, None);
     let page = tenant_b.join("errors/404.html");
     let secret = unrelated.join("secret.txt");
@@ -1939,8 +1936,8 @@ site "b.example.test" {{
 /// not widen the read policy; an operator trust file there is still protected.
 #[cfg(unix)]
 #[test]
-fn g7_r5_p1_tenant_wasm_symlink_into_log_dir_never_blocks_rotation() -> TestResult {
-    let base = r5_temp_base("wasm-rotation")?;
+fn tenant_wasm_symlink_into_log_dir_does_not_block_rotation() -> TestResult {
+    let base = sandbox_temp_base("wasm-rotation")?;
     let www = base.join("www");
     let tenant = base.join("tenant");
     let logs = base.join("logs");
@@ -1969,7 +1966,7 @@ site "wasm.example.test" {{
         www = www.display(),
         module = module.display(),
     );
-    let (cfg, _) = parse_kdl("r5-wasm-rotation.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("wasm-rotation.kdl", &kdl)?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     assert!(
         !policy
@@ -1999,7 +1996,7 @@ site "wasm.example.test" {{
         ca = logs.join("ca.pem").display(),
         www = www.display(),
     );
-    let (ca_cfg, _) = parse_kdl("r5-wasm-ca.kdl", &ca_kdl)?;
+    let (ca_cfg, _) = parse_kdl("wasm-ca.kdl", &ca_kdl)?;
     let mut ca_policy = SandboxPolicy::from_config(&ca_cfg, None);
     assert!(
         ca_policy
@@ -2018,8 +2015,8 @@ site "wasm.example.test" {{
 /// when the pin is dropped.
 #[cfg(windows)]
 #[test]
-fn g7_r5_p1_windows_pinned_log_dir_locks_directory_and_ancestors() -> TestResult {
-    let base = r5_temp_base("win-lock")?;
+fn windows_pinned_log_dir_locks_directory_and_ancestors() -> TestResult {
+    let base = sandbox_temp_base("win-lock")?;
     let parent = base.join("parent");
     let logs = parent.join("logs");
     std::fs::create_dir_all(&logs)?;
@@ -2058,8 +2055,8 @@ fn g7_r5_p1_windows_pinned_log_dir_locks_directory_and_ancestors() -> TestResult
 /// directory stays covered.
 #[cfg(target_os = "linux")]
 #[test]
-fn g7_r6_p1_reload_coverage_compares_pinned_identity_not_name() -> TestResult {
-    let base = r5_temp_base("identity-reload")?;
+fn reload_coverage_compares_pinned_identity_not_name() -> TestResult {
+    let base = sandbox_temp_base("identity-reload")?;
     let site = base.join("site");
     let errors = base.join("errors");
     std::fs::create_dir_all(&site)?;
@@ -2081,7 +2078,7 @@ site "id.example.test" {{
         site = site.display(),
         page = errors.join("404.html").display(),
     );
-    let (cfg, _) = parse_kdl("r6-identity.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("identity.kdl", &kdl)?;
     let startup = SandboxPolicy::from_config(&cfg, None);
     assert!(
         startup
@@ -2131,7 +2128,7 @@ site "id.example.test" {{
         site = site.display(),
         page = errors.join("404.html").display(),
     );
-    let (tree_cfg, _) = parse_kdl("r6-identity-tree.kdl", &kdl_with_tree)?;
+    let (tree_cfg, _) = parse_kdl("identity-tree.kdl", &kdl_with_tree)?;
     let startup_with_tree = SandboxPolicy::from_config(&tree_cfg, None);
     std::fs::rename(&errors, base.join("errors-old-2"))?;
     std::fs::create_dir_all(&errors)?;
@@ -2155,8 +2152,8 @@ site "id.example.test" {{
 /// replacing that file at the same name changes its inode and MUST require a restart.
 #[cfg(target_os = "linux")]
 #[test]
-fn g7_r6_p1_exact_file_pin_detects_atomic_replacement_on_reload() -> TestResult {
-    let base = r5_temp_base("identity-exact")?;
+fn exact_file_pin_detects_atomic_replacement_on_reload() -> TestResult {
+    let base = sandbox_temp_base("identity-exact")?;
     let site = base.join("site");
     let shared_key_dir = base.join("shared-key-dir");
     std::fs::create_dir_all(&site)?;
@@ -2186,7 +2183,7 @@ site "id.example.test" {{
         site = site.display(),
         exact_page = exact_page.display(),
     );
-    let (exact_cfg, _) = parse_kdl("r6-identity-exact.kdl", &kdl_exact)?;
+    let (exact_cfg, _) = parse_kdl("identity-exact.kdl", &kdl_exact)?;
     let startup_exact = SandboxPolicy::from_config(&exact_cfg, None);
     assert!(
         startup_exact
@@ -2220,9 +2217,8 @@ site "id.example.test" {{
 /// at the same name changes its inode and MUST report uncovered (restart required).
 #[cfg(unix)]
 #[test]
-fn g7_r7_p2_replacing_granted_read_tree_requires_restart_while_child_replace_reloads() -> TestResult
-{
-    let base = r5_temp_base("read-tree-id")?;
+fn replacing_granted_read_tree_requires_restart_while_child_replace_reloads() -> TestResult {
+    let base = sandbox_temp_base("read-tree-id")?;
     let tree = base.join("tree");
     let site = tree.join("site");
     let errors = tree.join("errors");
@@ -2248,7 +2244,7 @@ site "tree.example.test" {{
         site = site.display(),
         page = errors.join("404.html").display(),
     );
-    let (cfg, _) = parse_kdl("r7-tree-id.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("tree-id.kdl", &kdl)?;
     let startup = SandboxPolicy::from_config(&cfg, None);
 
     // 1. Replacing a child beneath the unchanged `read-tree`: still covered.
@@ -2287,9 +2283,9 @@ site "tree.example.test" {{
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn g7_r8_p2_missing_startup_read_tree_requires_restart_when_created_unless_ancestor_installed()
--> TestResult {
-    let base = r5_temp_base("missing-read-tree")?;
+fn missing_startup_read_tree_requires_restart_when_created_unless_ancestor_installed() -> TestResult
+{
+    let base = sandbox_temp_base("missing-read-tree")?;
     let site_a = base.join("site-a");
     let future = base.join("future");
     let site_b = future.join("site-b");
@@ -2312,7 +2308,7 @@ fn g7_r8_p2_missing_startup_read_tree_requires_restart_when_created_unless_ances
         )
     };
 
-    let (startup_cfg, _) = parse_kdl("r8-miss-start.kdl", &make_kdl(&[&future], None))?;
+    let (startup_cfg, _) = parse_kdl("miss-start.kdl", &make_kdl(&[&future], None))?;
     let startup_policy = SandboxPolicy::from_config(&startup_cfg, None);
 
     // 1. Unchanged reload while `future` stays absent and unused: must NOT force a restart.
@@ -2326,7 +2322,7 @@ fn g7_r8_p2_missing_startup_read_tree_requires_restart_when_created_unless_ances
 
     // 2. Create `future/site-b` after startup and reload to serve it: MUST require restart!
     std::fs::create_dir_all(&site_b)?;
-    let (reload_b_cfg, _) = parse_kdl("r8-miss-use.kdl", &make_kdl(&[&future], Some(&site_b)))?;
+    let (reload_b_cfg, _) = parse_kdl("miss-use.kdl", &make_kdl(&[&future], Some(&site_b)))?;
     let reload_b_policy = SandboxPolicy::from_config(&reload_b_cfg, None);
     let uncovered = startup_policy.uncovered_paths_in(&reload_b_policy);
     assert!(
@@ -2340,14 +2336,12 @@ fn g7_r8_p2_missing_startup_read_tree_requires_restart_when_created_unless_ances
     let nested_future = parent.join("nested-future");
     let nested_site = nested_future.join("site-c");
     std::fs::create_dir_all(&parent)?;
-    let (anc_start_cfg, _) = parse_kdl(
-        "r8-anc-start.kdl",
-        &make_kdl(&[&parent, &nested_future], None),
-    )?;
+    let (anc_start_cfg, _) =
+        parse_kdl("anc-start.kdl", &make_kdl(&[&parent, &nested_future], None))?;
     let anc_startup = SandboxPolicy::from_config(&anc_start_cfg, None);
     std::fs::create_dir_all(&nested_site)?;
     let (anc_reload_cfg, _) = parse_kdl(
-        "r8-anc-reload.kdl",
+        "anc-reload.kdl",
         &make_kdl(&[&parent, &nested_future], Some(&nested_site)),
     )?;
     let anc_reload = SandboxPolicy::from_config(&anc_reload_cfg, None);
@@ -2365,8 +2359,8 @@ fn g7_r8_p2_missing_startup_read_tree_requires_restart_when_created_unless_ances
 /// coverage (matching the descriptor finalized at policy preparation).
 #[cfg(unix)]
 #[test]
-fn g7_r9_p2_policy_identity_stays_pinned_across_replace_and_restore() -> TestResult {
-    let base = r5_temp_base("replace-restore")?;
+fn policy_identity_stays_pinned_across_replace_and_restore() -> TestResult {
+    let base = sandbox_temp_base("replace-restore")?;
     let tree = base.join("tree");
     let site = tree.join("site");
     std::fs::create_dir_all(&site)?;
@@ -2386,7 +2380,7 @@ site "rr.example.test" {{ root "{site}" }}
         tree = tree.display(),
         site = site.display(),
     );
-    let (cfg, _) = parse_kdl("r9-rr.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("replace-restore.kdl", &kdl)?;
     let startup = SandboxPolicy::from_config(&cfg, None);
 
     // Replace `tree` at the same name: must be uncovered.
@@ -2416,7 +2410,7 @@ site "rr.example.test" {{ root "{site}" }}
 
 /// Enforced Linux check: replacing a granted `read-tree` directory BETWEEN policy
 /// preparation and Landlock installation MUST keep recorded reload coverage and actual worker
-/// kernel access in 100% agreement because Landlock installs directly from the finalized `O_PATH`
+/// kernel access in agreement because Landlock installs directly from the finalized `O_PATH`
 /// descriptor (never reopening the pathname per thread):
 /// 1. While the replacement directory is at `tree`: the confined worker gets `PermissionDenied`
 ///    AND `uncovered_paths_in` reports `tree`/`site` uncovered.
@@ -2426,9 +2420,8 @@ site "rr.example.test" {{ root "{site}" }}
 #[test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
 #[allow(clippy::too_many_lines)]
-fn g7_r9_p2_enforced_landlock_replacement_between_prep_and_install_agrees_with_reload() -> TestResult
-{
-    let base = r5_temp_base("enforced-prep-replace")?;
+fn enforced_landlock_replacement_between_prep_and_install_agrees_with_reload() -> TestResult {
+    let base = sandbox_temp_base("enforced-prep-replace")?;
     let tree = base.join("tree");
     // The site root is UNRELATED to the read-tree and the marker sits
     // in a sibling directory covered ONLY by the `read-tree` rule, so a successful read can only
@@ -2458,7 +2451,7 @@ site "prep.example.test" {{ root "{site}" }}
         tree = tree.display(),
         site = site.display(),
     );
-    let (cfg, _) = parse_kdl("r9-enforced.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("enforced-replace.kdl", &kdl)?;
     // 1. Prepare policy while original `tree` (`OLD-TREE`) is in place; this opens the O_PATH fd.
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     policy.finalize_grants()?;
@@ -2537,7 +2530,7 @@ site "prep.example.test" {{ root "{site}" }}
 }
 
 #[cfg(unix)]
-fn r10_tree_kdl(base: &Path, trees: &[&Path]) -> String {
+fn grant_tree_kdl(base: &Path, trees: &[&Path]) -> String {
     use std::fmt::Write as _;
     let mut tree_args = String::new();
     for t in trees {
@@ -2549,7 +2542,7 @@ fn r10_tree_kdl(base: &Path, trees: &[&Path]) -> String {
         format!("    sandbox {{\n        read-tree{tree_args}\n    }}\n")
     };
     format!(
-        "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ cert \"{}\"; key \"{}\" }}\n{sandbox_block}}}\nsite \"r10.example.test\" {{ root \"{}\" }}\n",
+        "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ cert \"{}\"; key \"{}\" }}\n{sandbox_block}}}\nsite \"sbx.example.test\" {{ root \"{}\" }}\n",
         base.join("tls/c.crt").display(),
         base.join("tls/c.key").display(),
         base.join("site").display(),
@@ -2557,7 +2550,7 @@ fn r10_tree_kdl(base: &Path, trees: &[&Path]) -> String {
 }
 
 #[cfg(unix)]
-fn r10_identity(p: &Path) -> std::io::Result<(u64, u64)> {
+fn path_identity(p: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let md = std::fs::metadata(p)?;
     Ok((md.dev(), md.ino()))
@@ -2572,9 +2565,8 @@ fn r10_identity(p: &Path) -> std::io::Result<(u64, u64)> {
 ///    by finalization.
 #[cfg(unix)]
 #[test]
-fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appearance() -> TestResult
-{
-    let base = r5_temp_base("r10-tree-desc")?;
+fn tree_descriptor_validated_and_retained_across_swap_and_first_appearance() -> TestResult {
+    let base = sandbox_temp_base("tree-desc")?;
     std::fs::create_dir_all(base.join("site"))?;
     let real_tree = base.join("real-tree");
     std::fs::create_dir_all(&real_tree)?;
@@ -2582,7 +2574,7 @@ fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appear
     // 1. Already pointing into `/etc`: the name passes, the opened object is refused.
     let evil = base.join("evil");
     std::os::unix::fs::symlink("/etc", &evil)?;
-    let (evil_cfg, _) = parse_kdl("r10-evil.kdl", &r10_tree_kdl(&base, &[&evil]))?;
+    let (evil_cfg, _) = parse_kdl("tree-evil.kdl", &grant_tree_kdl(&base, &[&evil]))?;
     let mut evil_policy = SandboxPolicy::from_config(&evil_cfg, None);
     let err = evil_policy
         .finalize_grants()
@@ -2596,9 +2588,9 @@ fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appear
     // 2. Allowed at validation, swapped before finalization: the validated object is retained.
     let tree = base.join("tree");
     std::os::unix::fs::symlink(&real_tree, &tree)?;
-    let (cfg, _) = parse_kdl("r10-swap.kdl", &r10_tree_kdl(&base, &[&tree]))?;
+    let (cfg, _) = parse_kdl("tree-swap.kdl", &grant_tree_kdl(&base, &[&tree]))?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
-    let validated = r10_identity(&real_tree)?;
+    let validated = path_identity(&real_tree)?;
     assert_eq!(policy.granted_identity(&tree), Some(validated));
     std::fs::remove_file(&tree)?;
     std::os::unix::fs::symlink("/etc", &tree)?;
@@ -2606,11 +2598,11 @@ fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appear
     assert_eq!(
         policy.granted_identity(&tree),
         Some(validated),
-        "finalization must keep the descriptor validated earlier, never reopen the swapped name"
+        "finalization must keep the descriptor validated earlier, not reopen the swapped name"
     );
     assert_ne!(
         policy.granted_identity(&tree),
-        Some(r10_identity(Path::new("/etc"))?)
+        Some(path_identity(Path::new("/etc"))?)
     );
     let next = SandboxPolicy::from_config(&cfg, None);
     let uncovered = policy.uncovered_paths_in(&next);
@@ -2621,7 +2613,7 @@ fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appear
 
     // 3. Absent at construction, first appears as a link into `/etc`: refused at finalization.
     let late = base.join("late");
-    let (late_cfg, _) = parse_kdl("r10-late.kdl", &r10_tree_kdl(&base, &[&late]))?;
+    let (late_cfg, _) = parse_kdl("tree-late.kdl", &grant_tree_kdl(&base, &[&late]))?;
     let mut late_policy = SandboxPolicy::from_config(&late_cfg, None);
     late_policy.finalize_grants()?;
     assert_eq!(late_policy.granted_identity(&late), None);
@@ -2640,14 +2632,17 @@ fn g7_r10_p1_tree_descriptor_validated_and_retained_across_swap_and_first_appear
 /// instead of silently dropping the grant; an absent tree is still accepted.
 #[cfg(unix)]
 #[test]
-fn g7_r10_p2_non_absence_grant_error_is_reported_not_omitted() -> TestResult {
-    let base = r5_temp_base("r10-eloop")?;
+fn non_absence_grant_error_is_reported_not_omitted() -> TestResult {
+    let base = sandbox_temp_base("tree-eloop")?;
     std::fs::create_dir_all(base.join("site"))?;
     let looped = base.join("looped");
     std::os::unix::fs::symlink(&looped, &looped)?;
     let missing = base.join("missing-tree");
 
-    let (cfg, _) = parse_kdl("r10-eloop.kdl", &r10_tree_kdl(&base, &[&looped, &missing]))?;
+    let (cfg, _) = parse_kdl(
+        "tree-eloop.kdl",
+        &grant_tree_kdl(&base, &[&looped, &missing]),
+    )?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     #[cfg(target_os = "linux")]
     {
@@ -2680,7 +2675,7 @@ fn g7_r10_p2_non_absence_grant_error_is_reported_not_omitted() -> TestResult {
         "a genuinely absent tree must not be reported as a failure, got: {err}"
     );
 
-    let (ok_cfg, _) = parse_kdl("r10-absent.kdl", &r10_tree_kdl(&base, &[&missing]))?;
+    let (ok_cfg, _) = parse_kdl("tree-absent.kdl", &grant_tree_kdl(&base, &[&missing]))?;
     SandboxPolicy::from_config(&ok_cfg, None).finalize_grants()?;
 
     let _ = std::fs::remove_dir_all(&base);
@@ -2692,15 +2687,15 @@ fn g7_r10_p2_non_absence_grant_error_is_reported_not_omitted() -> TestResult {
 /// silently skipped rule.
 #[cfg(unix)]
 #[test]
-fn g7_r10_p2_public_path_edits_require_finalize_grants() -> TestResult {
-    let base = r5_temp_base("r10-edit")?;
+fn public_path_edits_require_finalize_grants() -> TestResult {
+    let base = sandbox_temp_base("tree-edit")?;
     std::fs::create_dir_all(base.join("site"))?;
     let ro_extra = base.join("added-ro");
     let rw_extra_dir = base.join("added-rw");
     std::fs::create_dir_all(&ro_extra)?;
     std::fs::create_dir_all(&rw_extra_dir)?;
 
-    let (cfg, _) = parse_kdl("r10-edit.kdl", &r10_tree_kdl(&base, &[]))?;
+    let (cfg, _) = parse_kdl("tree-edit.kdl", &grant_tree_kdl(&base, &[]))?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     policy.read_only_paths.push(ro_extra.clone());
     policy.read_write_paths.push(rw_extra_dir.clone());
@@ -2730,11 +2725,11 @@ fn g7_r10_p2_public_path_edits_require_finalize_grants() -> TestResult {
     assert!(policy.unfinalized_grant_paths().is_empty());
     assert_eq!(
         policy.granted_identity(&ro_extra),
-        Some(r10_identity(&ro_extra)?)
+        Some(path_identity(&ro_extra)?)
     );
     assert_eq!(
         policy.granted_identity(&rw_extra_dir),
-        Some(r10_identity(&rw_extra_dir)?)
+        Some(path_identity(&rw_extra_dir)?)
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -2746,8 +2741,8 @@ fn g7_r10_p2_public_path_edits_require_finalize_grants() -> TestResult {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
-fn g7_r10_p2_enforced_embedder_added_directory_receives_access() -> TestResult {
-    let base = r5_temp_base("r10-edit-enforced")?;
+fn enforced_embedder_added_directory_receives_access() -> TestResult {
+    let base = sandbox_temp_base("tree-edit-enforced")?;
     std::fs::create_dir_all(base.join("site"))?;
     let added = base.join("added");
     let other = base.join("other");
@@ -2756,7 +2751,7 @@ fn g7_r10_p2_enforced_embedder_added_directory_receives_access() -> TestResult {
     std::fs::write(added.join("marker.txt"), b"ADDED")?;
     std::fs::write(other.join("marker.txt"), b"OTHER")?;
 
-    let (cfg, _) = parse_kdl("r10-edit-enf.kdl", &r10_tree_kdl(&base, &[]))?;
+    let (cfg, _) = parse_kdl("tree-edit-enf.kdl", &grant_tree_kdl(&base, &[]))?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     policy.landlock = true;
     policy.seccomp = miraserve_config::SeccompMode::Off;
@@ -2797,7 +2792,7 @@ fn g7_r10_p2_enforced_embedder_added_directory_receives_access() -> TestResult {
 /// filesystem access.
 #[cfg(windows)]
 #[test]
-fn g7_r6_windows_log_paths_accept_only_drive_qualified_namespaces() -> TestResult {
+fn windows_log_paths_accept_only_drive_qualified_namespaces() -> TestResult {
     use miraserve_sandbox::log_path_platform_rejection;
     for bad in [
         r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\logs\access.log",
@@ -2812,8 +2807,8 @@ fn g7_r6_windows_log_paths_accept_only_drive_qualified_namespaces() -> TestResul
             "unsupported Windows namespace must be rejected: {bad}"
         );
     }
-    let base = r5_temp_base("win-ns")?;
-    // `r5_temp_base` canonicalizes, which already prepends `\\?\` on Windows; strip it so we
+    let base = sandbox_temp_base("win-ns")?;
+    // `sandbox_temp_base` canonicalizes, which already prepends `\\?\` on Windows; strip it so we
     // test both an ordinary drive-qualified path and a single-prefixed verbatim `\\?\` path.
     let raw_ok = base.join("access.log");
     let raw_str = raw_ok.to_string_lossy();
@@ -2838,12 +2833,12 @@ fn g7_r6_windows_log_paths_accept_only_drive_qualified_namespaces() -> TestResul
 /// with an actionable error; `finalize_grants` reconciles the pin with the requested class.
 #[cfg(unix)]
 #[test]
-fn g7_r11_p2_pinned_rw_dir_removal_and_downgrade_are_reconciled() -> TestResult {
-    let base = r5_temp_base("r11-pin")?;
+fn pinned_rw_dir_removal_and_downgrade_are_reconciled() -> TestResult {
+    let base = sandbox_temp_base("pin-downgrade")?;
     std::fs::create_dir_all(base.join("site"))?;
     let logs = base.join("logs");
     std::fs::create_dir_all(&logs)?;
-    let (cfg, _) = parse_kdl("r11-pin.kdl", &r10_tree_kdl(&base, &[]))?;
+    let (cfg, _) = parse_kdl("pin-downgrade.kdl", &grant_tree_kdl(&base, &[]))?;
     let fresh_policy = || -> Result<SandboxPolicy, Box<dyn std::error::Error>> {
         let mut p = SandboxPolicy::from_config(&cfg, None);
         p.allow_log_rotation_dir(&logs.join("access.log"), &cfg)?;
@@ -2900,13 +2895,13 @@ fn g7_r11_p2_pinned_rw_dir_removal_and_downgrade_are_reconciled() -> TestResult 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an enforcing Landlock kernel; run with --ignored on the staging VM"]
-fn g7_r11_p2_enforced_downgraded_pin_grants_read_only() -> TestResult {
-    let base = r5_temp_base("r11-pin-enforced")?;
+fn enforced_downgraded_pin_grants_read_only() -> TestResult {
+    let base = sandbox_temp_base("pin-enforced")?;
     std::fs::create_dir_all(base.join("site"))?;
     let logs = base.join("logs");
     std::fs::create_dir_all(&logs)?;
     std::fs::write(logs.join("marker.txt"), b"READ-ONLY")?;
-    let (cfg, _) = parse_kdl("r11-pin-enf.kdl", &r10_tree_kdl(&base, &[]))?;
+    let (cfg, _) = parse_kdl("pin-enforced.kdl", &grant_tree_kdl(&base, &[]))?;
     let mut policy = SandboxPolicy::from_config(&cfg, None);
     policy.landlock = true;
     policy.seccomp = miraserve_config::SeccompMode::Off;

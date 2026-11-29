@@ -1,5 +1,5 @@
-//! Immutable versioned release store with atomic zero-downtime `ArcSwap` activation,
-//! instant rollback, strict canonical release-ID validation, RAII staging cleanup, and
+//! Immutable versioned release store with atomic `ArcSwap` activation,
+//! rollback to a retained release, strict canonical release-ID validation, RAII staging cleanup, and
 //! bounded retention garbage collection.
 
 use std::collections::{HashMap, HashSet};
@@ -507,9 +507,7 @@ impl ReleaseStore {
         )
     }
 
-    /// Opens or initializes an immutable [`ReleaseStore`] during a live configuration reload
-    /// (`SIGHUP` / `miraserve reload`), strictly enforcing current preflight rules with NO
-    /// startup upgrade grace.
+    /// Opens or initializes the release store during a configuration reload.
     ///
     /// # Errors
     /// Returns [`PublishError`] if directories cannot be created or key loading fails.
@@ -538,7 +536,7 @@ impl ReleaseStore {
     }
 
     /// Opens an ALREADY-EXISTING [`ReleaseStore`] without creating missing directories,
-    /// acquiring locks, or deleting staging directories (100% side-effect free on open).
+    /// acquiring locks, or deleting staging directories (read-only open).
     ///
     /// # Errors
     /// Returns [`PublishError`] if the storage directory does not exist or key loading fails.
@@ -573,8 +571,7 @@ impl ReleaseStore {
         )
     }
 
-    /// Opens an ALREADY-EXISTING [`ReleaseStore`] strictly read-only with zero filesystem
-    /// side effects (safe to run concurrently with active `publish` operations).
+    /// Opens an existing release store for inspection.
     ///
     /// # Errors
     /// Returns [`PublishError`] if the storage directory does not exist or key loading fails.
@@ -633,7 +630,7 @@ impl ReleaseStore {
                 error!(
                     storage = %storage_dir.display(),
                     error = %err,
-                    "persisted replay-cache.json is corrupt or unreadable (R6-PUB-8); publish requests will fail closed until repaired"
+                    "Could not load replay-cache.json."
                 );
                 HashMap::new()
             }
@@ -670,7 +667,7 @@ impl ReleaseStore {
                             error!(
                                 release_id = %active_id,
                                 error = %err,
-                                "active ai-publish release failed verification with the current checks and is NOT served; using the newest older release that passes, if any. Publish a corrected release to restore the site (R5-PUB-1, R8-PUB-2)"
+                                "Active release could not be loaded. Checking release history."
                             );
                             let rel_stamp = file_stamp(
                                 &store
@@ -693,7 +690,7 @@ impl ReleaseStore {
                                     warn!(
                                         failed_active = %active_id,
                                         fallback_release_id = %candidate,
-                                        "serving newest valid fallback ai-publish release at startup after active release failed verification (R5-PUB-1)"
+                                        "Selected a fallback release from history."
                                     );
                                     store.active.store(Arc::new(Some(fallback)));
                                     break;
@@ -710,7 +707,7 @@ impl ReleaseStore {
                 warn!(
                     path = %store.state_path().display(),
                     error = %err,
-                    "failed to parse active.json while opening release store (PUB-14); leaving active release unset"
+                    "failed to load active.json while opening release store; leaving active release unset"
                 );
             }
         }
@@ -774,7 +771,7 @@ impl ReleaseStore {
                 error!(
                     storage = %self.storage_dir.display(),
                     error = %err,
-                    "failed to acquire store lock for replay cache (R6-PUB-8/R7-PUB-4); failing closed with 503"
+                    "failed to acquire store lock for replay cache; failing closed with 503"
                 );
                 return ReplayCheckOutcome::CacheFault("replay cache lock timed out");
             }
@@ -785,7 +782,7 @@ impl ReleaseStore {
                 error!(
                     storage = %self.storage_dir.display(),
                     error = %err,
-                    "replay-cache.json is corrupt, oversized, or unreadable (R6-PUB-8/R7-PUB-4); failing closed with 503"
+                    "replay-cache.json is corrupt, oversized, or unreadable; failing closed with 503"
                 );
                 return ReplayCheckOutcome::CacheFault(
                     "replay-cache.json is corrupt or unreadable",
@@ -819,13 +816,13 @@ impl ReleaseStore {
         if rewrite_cleaned_file {
             warn!(
                 storage = %self.storage_dir.display(),
-                "replay-cache.json held entries with an implausibly distant expiry (R8-PUB-3); they now expire within the replay window"
+                "Found replay entries with expiry beyond the expected window."
             );
             if let Err(err) = persist_replay_cache(&self.storage_dir, &guard) {
                 error!(
                     storage = %self.storage_dir.display(),
                     error = %err,
-                    "failed to persist cleaned replay-cache.json (R8-PUB-3); failing closed with 503"
+                    "failed to persist cleaned replay-cache.json; failing closed with 503"
                 );
                 return ReplayCheckOutcome::CacheFault("failed to persist replay-cache.json");
             }
@@ -842,7 +839,7 @@ impl ReleaseStore {
                 storage = %self.storage_dir.display(),
                 active_entries = guard.len(),
                 max_entries = MAX_REPLAY_CACHE_ENTRIES,
-                "ai-publish replay cache saturated with unexpired entries (R7-PUB-4); failing closed with 503 until entries expire"
+                "ai-publish replay cache saturated with unexpired entries; failing closed with 503 until entries expire"
             );
             return ReplayCheckOutcome::CacheFault(
                 "replay cache saturated; retry after replay window expires",
@@ -856,7 +853,7 @@ impl ReleaseStore {
             error!(
                 storage = %self.storage_dir.display(),
                 error = %err,
-                "failed to persist replay-cache.json (R6-PUB-8/R7-PUB-4); failing closed with 503"
+                "failed to persist replay-cache.json; failing closed with 503"
             );
             return ReplayCheckOutcome::CacheFault("failed to persist replay-cache.json");
         }
@@ -1083,7 +1080,7 @@ impl ReleaseStore {
                 let actual_site = signed.bundle.site_id.as_deref().map(str::trim);
                 if !actual_site.is_some_and(|s| s.eq_ignore_ascii_case(expected_site)) {
                     return Err(PublishError::InvalidSignature(format!(
-                        "bundle site_id '{}' does not match target site '{expected_site}' (R3-PUB-5)",
+                        "bundle site_id '{}' does not match target site '{expected_site}'",
                         actual_site.unwrap_or("<missing>")
                     )));
                 }
@@ -1093,7 +1090,7 @@ impl ReleaseStore {
             (signed.bundle.manifest_sha256_hex(), false)
         };
 
-        // 2. Mandatory path safety & configured pre-flight safety checks
+        // 2. Bundle path validation and configured preflight checks
         let violations = run_preflight_checks(&signed.bundle, &self.config.preflight_checks);
         if !violations.is_empty() {
             return Err(PublishError::PreflightFailed(violations));
@@ -1231,7 +1228,7 @@ impl ReleaseStore {
                     previous_max_created_at_unix = prev_max,
                     new_max_created_at_unix = signed.bundle.created_at_unix,
                     site_id = self.expected_site_id.as_deref().unwrap_or(""),
-                    "ai-publish timestamp watermark reset via --allow-timestamp-reset (R5-PUB-11)"
+                    "ai-publish timestamp watermark reset via --allow-timestamp-reset"
                 );
                 let _ = append_audit_log_entry(
                     &self.storage_dir,
@@ -1251,7 +1248,7 @@ impl ReleaseStore {
         }
         self.write_state(&state)?;
 
-        // Zero-downtime atomic ArcSwap!
+        // Select the new active release.
         self.active.store(Arc::new(Some(ActiveRelease {
             meta: meta.clone(),
             static_server,
@@ -1269,7 +1266,7 @@ impl ReleaseStore {
         Ok(meta)
     }
 
-    /// Instantly rolls back to `target_release_id` (or the immediately previous release when `None`).
+    /// Rolls back to `target_release_id` (or the previous retained release when `None`).
     ///
     /// Enforces strict canonical release-ID validation, requires `signature_verified == true`
     /// whenever `require_signature` is configured, and walks backward through `history` without
@@ -1425,7 +1422,7 @@ impl ReleaseStore {
         // persisted signature.
         if options.include_unsigned {
             return Err(PublishError::InvalidSignature(
-                "--include-unsigned requires an explicit --release-id <ID>; a bulk re-sign never adopts unsigned releases (R8-PUB-1)".to_owned(),
+                "--include-unsigned requires an explicit --release-id <ID>.".to_owned(),
             ));
         }
 
@@ -1507,7 +1504,7 @@ impl ReleaseStore {
         if let Some(existing_sig) = &meta.signature_b64 {
             let Some(verify_vk) = options.old_verifying_key.or(self.verifying_key.as_ref()) else {
                 return Err(PublishError::InvalidSignature(format!(
-                    "release '{release_id}' is already signed and requires --old-pubkey for cryptographic verification even with --include-unsigned (R5-PUB-6)"
+                    "release '{release_id}' is already signed and requires --old-pubkey for cryptographic verification even with --include-unsigned"
                 )));
             };
             let prev = SignedBundle {
@@ -1524,7 +1521,7 @@ impl ReleaseStore {
             // `signature_verified` in `release.json`, and is only re-signed when named explicitly
             // (`--release-id <ID> --include-unsigned`).
             return Err(PublishError::InvalidSignature(format!(
-                "refusing to re-sign release '{release_id}': it has no persisted Ed25519 signature to verify (R8-PUB-1); inspect its content, then name it explicitly with `--release-id {release_id} --include-unsigned`, or re-publish the site from source"
+                "refusing to re-sign release '{release_id}': it has no persisted Ed25519 signature to verify; inspect its content, then name it explicitly with `--release-id {release_id} --include-unsigned`, or re-publish the site from source"
             )));
         }
 
@@ -1550,7 +1547,7 @@ impl ReleaseStore {
                         && !self.is_legacy_v2_allowed(release_id)
                     {
                         return Err(PublishError::InvalidSignature(format!(
-                            "release '{release_id}' has no bound site_id and is not in the pre-upgrade legacy-v2 allowlist (R7-PUB-2)"
+                            "Release '{release_id}' requires an entry in the retained v2 release list."
                         )));
                     }
                     to_sign.site_id = Some(expected_site.clone());
@@ -1569,17 +1566,17 @@ impl ReleaseStore {
                                 release_id = %release_id,
                                 old_site_id = %existing,
                                 new_site_id = %expected_site,
-                                "rebinding release site_id via --rebind-site-id --from-site-id after verifying previous signature (R6-PUB-4)"
+                                "rebinding release site_id via --rebind-site-id --from-site-id"
                             );
                             to_sign.site_id = Some(expected_site.clone());
                         } else {
                             return Err(PublishError::InvalidSignature(format!(
-                                "refusing to rebind release '{release_id}': stored site_id does not match --from-site-id '{from_site_id}' (R6-PUB-4, R7-PUB-3)"
+                                "refusing to rebind release '{release_id}': stored site_id does not match --from-site-id '{from_site_id}'"
                             )));
                         }
                     } else {
                         return Err(PublishError::InvalidSignature(format!(
-                            "release '{release_id}' is bound to a different site_id than target site '{expected_site}' (R6-PUB-4, R7-PUB-3); see docs/DEPLOYMENT.md for the documented site-id migration procedure"
+                            "release '{release_id}' is bound to a different site_id than target site '{expected_site}'; see docs/DEPLOYMENT.md for the documented site-id migration procedure"
                         )));
                     }
                 }
@@ -1694,15 +1691,14 @@ impl ReleaseStore {
                     Some(actual) if actual.eq_ignore_ascii_case(expected_site) => {}
                     Some(_) => {
                         return Err(PublishError::InvalidSignature(format!(
-                            "release '{release_id}' is bound to a different site_id than target site '{expected_site}' (R3-PUB-5, R7-PUB-3); see docs/DEPLOYMENT.md if this site was intentionally renamed"
+                            "release '{release_id}' is bound to a different site_id than target site '{expected_site}'; see docs/DEPLOYMENT.md if this site was intentionally renamed"
                         )));
                     }
                     None => {
-                        // Require allowlist membership before activating an unbound legacy release
-                        // in this signed, site-bound store.
+                        // Check retained v2 release membership.
                         if !self.is_legacy_v2_allowed(release_id) {
                             return Err(PublishError::InvalidSignature(format!(
-                                "release '{release_id}' has no bound site_id and is not in the pre-upgrade legacy-v2 allowlist (R5-PUB-4)"
+                                "Release '{release_id}' requires an entry in the retained v2 release list."
                             )));
                         }
                         is_legacy_unbound_v2 = true;
@@ -1727,7 +1723,7 @@ impl ReleaseStore {
         if let (Some(vk), Some(sig_b64)) = (&self.verifying_key, required_sig_b64) {
             // Cryptographically re-verify the immutable release files on disk against the CURRENTLY
             // ACTIVE verifying key so key rotation immediately invalidates old-key releases and
-            // on-disk file tampering is rejected!
+            // on-disk file modification is rejected.
             let signed_rebuilt = SignedBundle {
                 bundle: rebuilt.clone(),
                 signature_b64: Some(sig_b64.to_owned()),
@@ -1746,15 +1742,12 @@ impl ReleaseStore {
                 warn!(
                     release_id = %release_id,
                     site = self.expected_site_id.as_deref().unwrap_or(""),
-                    "activating pre-upgrade legacy v2 signed release without bound site_id (R4-PUB-2/R5-PUB-4); run `miraserve publish resign --config <CONFIG> --site <SITE> --old-pubkey <PUBKEY> --key <SECRET_KEY>` to migrate stored releases to v3 site-bound manifests"
+                    "Retained v2 release signature verified. Migrate the release store with `miraserve publish resign`."
                 );
             }
         }
 
-        // Re-run current preflight checks on activation, rollback, disk sync, live reload
-        // (`SIGHUP`), and resign. When `startup_preflight_grace` is supplied, it applies only
-        // when it matches `(release_id, manifest_sha256)`, agrees with `release.json`, and
-        // reflects a prior scanner version or narrower `preflight-checks` set.
+        // Run the current preflight checks against the rebuilt release.
         let violations = run_preflight_checks(&rebuilt, &self.config.preflight_checks);
         if !violations.is_empty() {
             let grace_authorized = startup_preflight_grace.is_some_and(|v| {
@@ -1787,7 +1780,7 @@ impl ReleaseStore {
                 release_id = %release_id,
                 violation_count = violations.len(),
                 first_violation = %sample,
-                "active ai-publish release failed stricter post-upgrade preflight checks at startup (R6-PUB-5/R7-PUB-1); continuing to serve exact previously strictly-verified release — republish a compliant release"
+                "Stored release preflight reported violations."
             );
         }
 
@@ -2014,7 +2007,7 @@ fn load_or_init_legacy_v2_allowlist(storage_dir: &Path, allow_write: bool) -> Ha
             warn!(
                 storage = %storage_dir.display(),
                 planted_v2_count = existing_v2.len(),
-                "legacy-v2-allowlist.json is missing on a store that already contains v3 site-bound releases (R5-PUB-4); refusing to auto-seed unbound v2 releases"
+                "Restore legacy-v2-allowlist.json for this release store."
             );
         }
         existing_v2.clear();
@@ -2091,7 +2084,7 @@ fn load_persisted_replay_cache(
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "replay-cache.json exceeds maximum allowed size ({MAX_REPLAY_CACHE_BYTES} bytes, R7-PUB-4)"
+                    "replay-cache.json exceeds maximum allowed size ({MAX_REPLAY_CACHE_BYTES} bytes)"
                 ),
             ),
         });
@@ -2113,7 +2106,7 @@ fn load_persisted_replay_cache(
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "replay-cache.json exceeded maximum allowed size while reading ({MAX_REPLAY_CACHE_BYTES} bytes, R7-PUB-4)"
+                    "replay-cache.json exceeded maximum allowed size while reading ({MAX_REPLAY_CACHE_BYTES} bytes)"
                 ),
             ),
         });
@@ -2221,7 +2214,7 @@ mod replay_cache_tests {
 
     fn open_store(tag: &str) -> Result<(ReleaseStore, PathBuf), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(
-            "miraserve-r8-replay-{tag}-{}-{}",
+            "miraserve-replay-clock-{tag}-{}-{}",
             std::process::id(),
             current_unix_millis()
         ));
@@ -2252,8 +2245,8 @@ mod replay_cache_tests {
     /// A replay cache filled with `u64::MAX` expiries stops blocking publishes once one replay
     /// window has elapsed.
     #[test]
-    fn r8_pub_3_planted_far_future_entries_expire_after_one_replay_window() -> TestResult {
-        let (store, dir) = open_store("pub3")?;
+    fn distant_expiries_use_one_replay_window() -> TestResult {
+        let (store, dir) = open_store("expiry")?;
         let mut entries = serde_json::Map::new();
         for n in 0..MAX_REPLAY_CACHE_ENTRIES {
             entries.insert(
@@ -2273,12 +2266,12 @@ mod replay_cache_tests {
                 store.check_and_record_replay(probe, t0, 600),
                 ReplayCheckOutcome::CacheFault(_)
             ),
-            "a saturated cache fails closed while the planted entries are inside the window"
+            "a saturated cache fails closed while the distant-expiry entries are inside the window"
         );
         let on_disk = fs::read_to_string(dir.join("replay-cache.json"))?;
         assert!(
             !on_disk.contains(&u64::MAX.to_string()),
-            "R8-PUB-3: the cleaned cache must be written back with bounded expiries"
+            "the cleaned cache must be written back with bounded expiries"
         );
         // Still saturated just inside the window, on the same fixed deadline.
         assert!(matches!(
@@ -2290,7 +2283,7 @@ mod replay_cache_tests {
                 store.check_and_record_replay(probe, t0 + MAX_REPLAY_CACHE_TTL_SECS + 1, 600),
                 ReplayCheckOutcome::Accepted
             ),
-            "R8-PUB-3: publishing must recover one replay window after the first sighting"
+            "publishing must recover one replay window after the first sighting"
         );
 
         // A fresh process (no in-memory state) reading the cleaned file recovers as well.
@@ -2309,8 +2302,8 @@ mod replay_cache_tests {
 
     /// A backwards clock step does not shorten the expiry of an already-recorded request.
     #[test]
-    fn r8_pub_4_backwards_clock_step_does_not_reopen_the_replay_window() -> TestResult {
-        let (store, dir) = open_store("pub4")?;
+    fn backwards_clock_step_does_not_reopen_the_replay_window() -> TestResult {
+        let (store, dir) = open_store("clock-step")?;
         let t0 = 1_800_000_000_u64;
         let request = fp(7);
         assert!(matches!(
@@ -2329,7 +2322,7 @@ mod replay_cache_tests {
                 store.check_and_record_replay(request, t0 - 250, 600),
                 ReplayCheckOutcome::Replayed
             ),
-            "R8-PUB-4: the recorded request must still be recognised as a replay"
+            "the recorded request must still be recognised as a replay"
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())

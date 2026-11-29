@@ -406,7 +406,7 @@ app.example.test {
             .routes
             .iter()
             .any(|r| matches!(&r.handler, RouteHandler::ReverseProxy(_))),
-        "@internal reverse_proxy must be omitted, never turned into catch-all or http://@internal"
+        "@internal reverse_proxy must be omitted, not turned into catch-all or http://@internal"
     );
     assert!(site.routes.iter().any(|r| r.pattern == "/public/*"));
     Ok(())
@@ -415,7 +415,7 @@ app.example.test {
 /// Importer regression tests covering Nginx, Apache, Caddy, and OpenLiteSpeed.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn importers_wave2_security_downgrades_and_bind_address_preservation() -> TestResult {
+fn importers_security_downgrades_and_bind_address_preservation() -> TestResult {
     // 1. Nginx: http-level allow/deny, unexpanded `include`, `location ~ /\.git { deny all; }` on
     //    catch-all proxy, `internal`/`auth_jwt`/`access_by_lua`, bare IP `listen 127.0.0.1;`,
     //    `listen unix:...`, and catch-all `return 444`.
@@ -460,7 +460,7 @@ server {
             .map(|l| l.addr.to_string())
             .as_deref(),
         Some("127.0.0.1:443"),
-        "bare IP `listen 127.0.0.1;` must preserve loopback scope and terminate TLS on :443 (not port 80, R3-MIG-8)"
+        "bare IP `listen 127.0.0.1;` must preserve loopback scope and terminate TLS on :443 (not port 80)"
     );
     assert!(
         cfg_bare
@@ -674,7 +674,7 @@ virtualHost app.example.test {
         vec!["app.example.test".to_owned()]
     );
     assert!(rep_ols.kdl.contains("// INSECURE:"));
-    let (cfg_ols, _) = parse_kdl("ols-wave2.kdl", &rep_ols.kdl)?;
+    let (cfg_ols, _) = parse_kdl("ols-migrated.kdl", &rep_ols.kdl)?;
     assert_eq!(
         cfg_ols
             .server
@@ -696,7 +696,7 @@ virtualHost app.example.test {
 ///   port-80 redirect server, `snippets/fastcgi-php.conf`, `modules-enabled/*.conf`, stock Apache
 ///   `<Directory /> Require all denied`, `options-ssl-apache.conf`) import cleanly, and
 ///   `MigrateOptions { allow_insecure: true }` emits globally-blocked sites with warnings
-/// - Mixed loopback + public sites withhold the loopback site instead of exposing it
+/// - Mixed loopback + public sites withhold the loopback site instead of binding it publicly
 /// - Apache global `AllowOverride`/`AuthGroupFile`/blocking `RewriteRule` (`[f]`/`[r=403]`)
 ///   and `Redirect 403` / `RedirectMatch 404` emit security downgrades
 /// - Nginx `location ~ /\. { deny all; }` on prefix-proxy `/api/` emits a downgrade
@@ -706,7 +706,7 @@ virtualHost app.example.test {
 ///   is skipped, and Nginx `if (...) { return 400; }` downgrades.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn importers_round3_security_stock_configs_and_scope_isolation() -> TestResult {
+fn importers_stock_configs_and_scope_isolation() -> TestResult {
     // 1. Nginx `access_by_lua_block { ... }` must not be emitted as an open route.
     let nginx_lua = r#"
 server {
@@ -747,11 +747,11 @@ server {
     );
     assert!(
         !rep_lua.kdl.contains("@fallback"),
-        "R3-MIG-8: named @fallback location must not become /@fallback/*"
+        "named @fallback location must not become /@fallback/*"
     );
     assert!(
         !rep_lua.kdl.contains("/guarded"),
-        "R3-MIG-8: location with `if (...) return 400` must be withheld"
+        "location with `if (...) return 400` must be withheld"
     );
     assert!(rep_lua.kdl.contains("/health"));
 
@@ -922,7 +922,7 @@ server {
     let rep_mixed = migrate_str(mixed_nginx, SourceFormat::Nginx)?;
     assert!(
         !rep_mixed.kdl.contains("admin.internal"),
-        "loopback-only site must be withheld when mixed with public site (R3-MIG-4)"
+        "loopback-only site must be withheld when mixed with public site"
     );
     assert!(rep_mixed.kdl.contains("public.example.com"));
     assert!(
@@ -988,7 +988,7 @@ server {
             migrate_str(nginx_prefix_dot, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "dotfile deny on prefix-proxy site must fail closed (R3-MIG-6)"
+        "dotfile deny on prefix-proxy site must fail closed"
     );
 
     // 7. Caddy `{ default_bind 127.0.0.1 }` binds loopback `127.0.0.1:443`.
@@ -1075,9 +1075,9 @@ virtualHost mtls.example.com {
 /// versions, and SHA-256 hashes — zero fixture edits!).
 #[test]
 #[allow(clippy::too_many_lines)]
-fn importers_round5_upstream_byte_for_byte_fixtures() -> TestResult {
+fn importers_upstream_byte_for_byte_fixtures() -> TestResult {
     let tmp_base = std::env::temp_dir().join(format!(
-        "miraserve-r5-fixtures-{}-{}",
+        "miraserve-upstream-fixtures-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1130,7 +1130,7 @@ fn importers_round5_upstream_byte_for_byte_fixtures() -> TestResult {
             .listeners
             .iter()
             .any(|l| l.addr.to_string() == ":80" && l.redirect_https),
-        "stock Caddyfile `:80` must bind :80 as HTTP->HTTPS redirect (never TLS on :80): {:?}",
+        "stock Caddyfile `:80` must bind :80 as HTTP->HTTPS redirect (not TLS on :80): {:?}",
         cfg_caddy.server.listeners
     );
     assert_eq!(
@@ -1190,7 +1190,7 @@ fn importers_round5_upstream_byte_for_byte_fixtures() -> TestResult {
             miraserve_migrate::migrate_file(nginx_tree.join("nginx.conf"), SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-6: http-level allow/deny inside conf.d/acl.conf MUST fail closed when expanded"
+        "http-level allow/deny inside conf.d/acl.conf MUST fail closed when expanded"
     );
 
     // 5. Debian 12 `apache2 2.4.71-1~deb12u1` `/etc/apache2/sites-available/000-default.conf` (byte-for-byte)
@@ -1406,7 +1406,7 @@ blog.caddy-php.example.com {
 /// Importer regressions for Apache directory scoping, `--allow-insecure`, binds, includes, and LSAPI.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn importers_round4_security_regressions() -> TestResult {
+fn importers_acl_bind_and_proxy_regressions() -> TestResult {
     // 1. Apache global `<Directory /var/www/site/admin>` (subdirectory of DocumentRoot),
     //    `<DirectoryMatch>`, regex `<Directory ~ ...>`, wildcard `*`, and unmatched `<Directory>`
     //    MUST ALL fail closed!
@@ -1425,7 +1425,7 @@ fn importers_round4_security_regressions() -> TestResult {
             migrate_str(apache_subdir, SourceFormat::Apache),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R4-MIG-1: global <Directory /var/www/site/admin> MUST block vhost DocumentRoot /var/www/site"
+        "global <Directory /var/www/site/admin> MUST block vhost DocumentRoot /var/www/site"
     );
 
     for (label, bad_dir) in [
@@ -1453,7 +1453,7 @@ fn importers_round4_security_regressions() -> TestResult {
                 migrate_str(&cfg_text, SourceFormat::Apache),
                 Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
             ),
-            "R4-MIG-1 ({label}) must fail closed"
+            "({label}) must fail closed"
         );
     }
 
@@ -1530,7 +1530,7 @@ fn importers_round4_security_regressions() -> TestResult {
 
     // 3. Apache `Listen 127.0.0.1:8080` + `Listen 443` + `<VirtualHost *:8080>`
     //    resolves `*:8080` strictly to `127.0.0.1:8080` (withheld from public mixed config!).
-    let apache_r4_mig4 = r"
+    let apache_loopback_listen = r"
 Listen 127.0.0.1:8080
 Listen 443
 <VirtualHost *:8080>
@@ -1542,15 +1542,15 @@ Listen 443
     DocumentRoot /var/www/public
 </VirtualHost>
 ";
-    let rep_mig4 = migrate_str(apache_r4_mig4, SourceFormat::Apache)?;
+    let rep_loopback_listen = migrate_str(apache_loopback_listen, SourceFormat::Apache)?;
     assert!(
-        !rep_mig4.kdl.contains("internal.local"),
-        "R4-MIG-4: *:8080 bound to Listen 127.0.0.1:8080 MUST be withheld from mixed public config: {}",
-        rep_mig4.kdl
+        !rep_loopback_listen.kdl.contains("internal.local"),
+        "*:8080 bound to Listen 127.0.0.1:8080 MUST be withheld from mixed public config: {}",
+        rep_loopback_listen.kdl
     );
-    assert!(rep_mig4.kdl.contains("public.example.com"));
+    assert!(rep_loopback_listen.kdl.contains("public.example.com"));
     assert!(
-        rep_mig4
+        rep_loopback_listen
             .security_downgrades
             .iter()
             .any(|d| d.directive == "listen")
@@ -1575,7 +1575,7 @@ server {
     let rep_inc = migrate_str(nginx_evil_inc, SourceFormat::Nginx)?;
     assert!(
         !rep_inc.kdl.contains("/admin"),
-        "R4-MIG-5: /srv/acl/proxy_params must NOT be trusted by basename"
+        "/srv/acl/proxy_params must NOT be trusted by basename"
     );
     assert!(rep_inc.kdl.contains("/public"));
     assert!(
@@ -1661,7 +1661,7 @@ server {
             migrate_str(nginx_alt_dotfile, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R4-MIG-6 & R5-MIG-4: `location ~ /\\.|/(vendor|storage)/` must NOT be classified as dotfile-only and must fail closed when `root` would serve /vendor/ or /storage/"
+        "`location ~ /\\.|/(vendor|storage)/` must NOT be classified as dotfile-only and must fail closed when `root` would serve /vendor/ or /storage/"
     );
 
     let apache_waf = r"
@@ -1736,7 +1736,7 @@ server {
             .security_downgrades
             .iter()
             .any(|d| d.directive == "proxy_pass"),
-        "MIG-6: prefix-stripping proxy_pass must emit a security downgrade"
+        "prefix-stripping proxy_pass must emit a security downgrade"
     );
 
     let caddy_strip = r"
@@ -1752,7 +1752,7 @@ strip.example.com {
             .security_downgrades
             .iter()
             .any(|d| d.directive == "handle_path"),
-        "MIG-6: Caddy handle_path prefix stripping must emit a security downgrade"
+        "Caddy handle_path prefix stripping must emit a security downgrade"
     );
 
     // 7. OpenLiteSpeed `type lsapi` must fail closed by default, must not be
@@ -1779,7 +1779,7 @@ extprocessor lsphp83 {
     )?;
     assert!(
         !rep_lsapi.kdl.contains("fastcgi-pass"),
-        "R2-MIG-4: LSAPI processor must NEVER be emitted as fastcgi-pass: {}",
+        "LSAPI processor must not be emitted as fastcgi-pass: {}",
         rep_lsapi.kdl
     );
     assert!(
@@ -1787,7 +1787,7 @@ extprocessor lsphp83 {
             .security_downgrades
             .iter()
             .any(|d| d.directive == "extprocessor.lsapi"),
-        "R2-MIG-4: LSAPI processor must emit extprocessor.lsapi security downgrade"
+        "LSAPI processor must emit extprocessor.lsapi security downgrade"
     );
     assert_eq!(
         rep_lsapi.insecure_sites_emitted,
@@ -1805,7 +1805,7 @@ extprocessor lsphp83 {
 /// Importer regression suite covering PHP routes, headers, location blockers, includes, and parsing.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn importers_round5_all_findings_regressions() -> TestResult {
+fn importers_acl_scope_and_nesting_regressions() -> TestResult {
     // --- PHP sites without a *.php FastCGI route must fail closed ---
     let apache_mod_php = r"
 <VirtualHost *:80>
@@ -1888,7 +1888,7 @@ server {
             migrate_str(nginx_laravel_uploads, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-2: Laravel /uploads/.*.php deny must NOT be replaced by wordpress-hardened"
+        "Laravel /uploads/.*.php deny must NOT be replaced by wordpress-hardened"
     );
     let laravel_insecure = miraserve_migrate::migrate_str_with_options(
         nginx_laravel_uploads,
@@ -2012,7 +2012,7 @@ server {
             migrate_str(apache_separate_loc, SourceFormat::Apache),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-4: Apache separate <Location /admin> must block ProxyPass /admin"
+        "Apache separate <Location /admin> must block ProxyPass /admin"
     );
 
     let caddy_route_notlocal = r"
@@ -2029,7 +2029,7 @@ admin.example.com {
             migrate_str(caddy_route_notlocal, SourceFormat::Caddy),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-4: Caddy respond @notlocal 403 inside route /admin/* must withhold reverse_proxy"
+        "Caddy respond @notlocal 403 inside route /admin/* must withhold reverse_proxy"
     );
 
     // --- Apache `Include ports.conf` unread vs read from disk, and `<VirtualHost internal.corp:80>` ---
@@ -2045,11 +2045,11 @@ Include ports.conf
             migrate_str(apache_unread_ports, SourceFormat::Apache),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-5: unread `Include ports.conf` with wildcard `<VirtualHost *:8080>` must fail closed"
+        "unread `Include ports.conf` with wildcard `<VirtualHost *:8080>` must fail closed"
     );
 
     let tmp_ports = std::env::temp_dir().join(format!(
-        "miraserve-r5-ports-{}-{}",
+        "miraserve-apache-ports-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2070,7 +2070,7 @@ Include ports.conf
             .map(|l| l.addr.to_string())
             .collect::<Vec<_>>(),
         vec!["127.0.0.1:8080".to_owned()],
-        "R5-MIG-5: reading sibling ports.conf must keep 127.0.0.1:8080 loopback-only"
+        "reading sibling ports.conf must keep 127.0.0.1:8080 loopback-only"
     );
     let _ = std::fs::remove_dir_all(&tmp_ports);
 
@@ -2085,7 +2085,7 @@ Include ports.conf
             migrate_str(apache_host_bind, SourceFormat::Apache),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-5: `<VirtualHost internal.corp:80>` must fail closed instead of dropping bind"
+        "<VirtualHost internal.corp:80> must fail closed instead of dropping bind"
     );
 
     // --- Parsing edge cases & case-sensitive include allow-list ---
@@ -2104,7 +2104,7 @@ server {
             migrate_str(nginx_hash_in_url, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-6: `#` inside unquoted URL must NOT swallow `deny all;`"
+        "`#` inside unquoted URL must NOT swallow `deny all;`"
     );
 
     let apache_continuation_and_cond = r"
@@ -2154,7 +2154,7 @@ server {
                 migrate_str(&ols_rw, SourceFormat::OpenLiteSpeed),
                 Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
             ),
-            "R5-MIG-6: OLS rewrite flag {flag} must fail closed"
+            "OLS rewrite flag {flag} must fail closed"
         );
     }
 
@@ -2216,7 +2216,7 @@ server {
     let rep_node = migrate_str(nginx_node, SourceFormat::Nginx)?;
     assert!(
         rep_node.security_downgrades.is_empty(),
-        "R5-MIG-7: `location / {{ proxy_pass http://127.0.0.1:3000/; }}` must NOT falsely downgrade: {:?}",
+        "`location / {{ proxy_pass http://127.0.0.1:3000/; }}` must NOT falsely downgrade: {:?}",
         rep_node.security_downgrades
     );
 
@@ -2242,7 +2242,7 @@ server {
     let rep_deb_php_ht = migrate_str(nginx_deb_php_ht, SourceFormat::Nginx)?;
     assert!(
         rep_deb_php_ht.security_downgrades.is_empty(),
-        "R5-MIG-7: Debian nginx default with PHP + /.ht must import cleanly: {:?}",
+        "Debian nginx default with PHP + /.ht must import cleanly: {:?}",
         rep_deb_php_ht.security_downgrades
     );
 
@@ -2290,7 +2290,7 @@ server {
             .listeners
             .iter()
             .any(|l| l.addr.to_string() == ":8080" && l.redirect_https),
-        "R5-MIG-7: plain-HTTP `listen 8080;` must NOT terminate TLS on :8080: {:?}",
+        "plain-HTTP `listen 8080;` must NOT terminate TLS on :8080: {:?}",
         cfg_8080.server.listeners
     );
     assert!(
@@ -2314,7 +2314,7 @@ app.example.com {
     let rep_ct = migrate_str(caddy_transport, SourceFormat::Caddy)?;
     assert!(
         rep_ct.security_downgrades.is_empty(),
-        "R5-MIG-7: Caddy reverse_proxy transport http block must import cleanly: {:?}",
+        "Caddy reverse_proxy transport http block must import cleanly: {:?}",
         rep_ct.security_downgrades
     );
 
@@ -2331,7 +2331,7 @@ app.example.com {
             .security_downgrades
             .iter()
             .any(|d| d.directive == "ProxyPass"),
-        "MIG-6: Apache ProxyPass path rewrite must emit security downgrade"
+        "Apache ProxyPass path rewrite must emit security downgrade"
     );
     assert!(
         !rep_pp.kdl.contains("/api/v1/public"),
@@ -2353,7 +2353,7 @@ api.example.com {
             .security_downgrades
             .iter()
             .any(|d| d.directive == "uri"),
-        "MIG-6: Caddy `uri strip_prefix` must emit security downgrade"
+        "Caddy `uri strip_prefix` must emit security downgrade"
     );
 
     // 7. Special hosts (`.example.com`, regex, IDN, Caddy `{$DOMAIN}`, Caddy snippets) -> valid KDL!
@@ -2429,7 +2429,7 @@ context /secret {
             migrate_str(&deep_nginx, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R5-MIG-8: Nginx nesting deeper than 32 must fail closed"
+        "Nginx nesting deeper than 32 must fail closed"
     );
 
     // Apache quoted DocumentRoot with spaces preserved!
@@ -2478,7 +2478,7 @@ context /secret {
     assert_eq!(rep_perf.migrated_sites, 1);
     assert!(
         elapsed < std::time::Duration::from_secs(2),
-        "R5-MIG-8: 20k binds must complete in O(N) (<2s), took {elapsed:?}"
+        "20k binds must complete in O(N) (<2s), took {elapsed:?}"
     );
 
     Ok(())
@@ -2507,10 +2507,10 @@ fn verify_parsed_report(
 
 /// Sanitize newlines and Unicode line separators in `// INSECURE:` comment lines.
 #[test]
-fn r6_mig_1_allow_insecure_blocks_kdl_comment_injection_and_u2028() -> TestResult {
+fn kdl_comment_and_line_separator_handling() -> TestResult {
     let inj_newline = r#"
 server {
-    listen 80; server_name victim.example.com; root /var/www/victim;
+    listen 80; server_name target.example.com; root /var/www/target;
     include "/opt/x.conf
 site \"evil.example.com\" {
     route \"/*\" { reverse-proxy { upstream \"http://169.254.169.254\"; }; }
@@ -2518,11 +2518,11 @@ site \"evil.example.com\" {
 //";
 }
 "#;
-    let inj_u2028 = "server {\n    listen 80; server_name victim2.example.com; root /var/www/victim2;\n    include \"/opt/x.conf\u{2028}site \\\"evil.example.com\\\" { route \\\"/*\\\" { reverse-proxy { upstream \\\"http://169.254.169.254\\\"; }; } }\";\n}\n";
+    let inj_u2028 = "server {\n    listen 80; server_name target2.example.com; root /var/www/target2;\n    include \"/opt/x.conf\u{2028}site \\\"evil.example.com\\\" { route \\\"/*\\\" { reverse-proxy { upstream \\\"http://169.254.169.254\\\"; }; } }\";\n}\n";
 
     for (label, raw, expected_host) in [
-        ("newline", inj_newline, "victim.example.com"),
-        ("u2028", inj_u2028, "victim2.example.com"),
+        ("newline", inj_newline, "target.example.com"),
+        ("u2028", inj_u2028, "target2.example.com"),
     ] {
         let rep = miraserve_migrate::migrate_str_with_options(
             raw,
@@ -2533,12 +2533,12 @@ site \"evil.example.com\" {
             },
         )?;
         let cfg = verify_parsed_report(label, &rep)?;
-        assert_eq!(cfg.sites.len(), 1, "{label}: injected site must not exist");
+        assert_eq!(cfg.sites.len(), 1, "{label}: extra site must not exist");
         let site = cfg.sites.first().ok_or("missing site")?;
         assert_eq!(site.hosts, vec![expected_host]);
         assert!(
             !rep.kdl.contains("evil.example.com") && !rep.kdl.contains("169.254.169.254"),
-            "{label}: injected payload must never appear in KDL output:\n{}",
+            "{label}: extra directive text must not appear in KDL output:\n{}",
             rep.kdl
         );
     }
@@ -2550,7 +2550,7 @@ site \"evil.example.com\" {
 /// respect its enclosing `<FilesMatch>`/`<Location>` and fail closed on untranslatable or bare
 /// scopes.
 #[test]
-fn r6_mig_2_php_allowlist_not_widened_to_all_php_nginx_and_apache() -> TestResult {
+fn php_allowlist_not_widened_to_all_php_nginx_and_apache() -> TestResult {
     let nginx_allowlist = r"
 server {
     listen 443 ssl;
@@ -2570,11 +2570,11 @@ server {
         "exact allow-list regex should translate cleanly: {:?}",
         rep.security_downgrades
     );
-    let cfg = verify_parsed_report("r6-mig-2-nginx.kdl", &rep)?;
+    let cfg = verify_parsed_report("php-allowlist-nginx.kdl", &rep)?;
     let site = cfg.sites.first().ok_or("missing site")?;
     assert!(
         !site.routes.iter().any(|r| r.pattern == "*.php"),
-        "allow-list must NEVER be widened to `*.php`: {:?}",
+        "allow-list must not be widened to `*.php`: {:?}",
         site.routes
     );
     for allowed in ["/index.php", "/wp-login.php", "/wp-cron.php"] {
@@ -2632,7 +2632,7 @@ server {
 </VirtualHost>
 "#;
     let rep_ap = migrate_str(apache_exact_loc, SourceFormat::Apache)?;
-    let cfg_ap = verify_parsed_report("r6-mig-2-apache.kdl", &rep_ap)?;
+    let cfg_ap = verify_parsed_report("php-allowlist-apache.kdl", &rep_ap)?;
     let ap_site = cfg_ap.sites.first().ok_or("missing apache site")?;
     assert!(matches!(
         ap_site.match_route("/admin.php").map(|r| &r.handler),
@@ -2649,7 +2649,7 @@ server {
 /// emit one FastCGI route per executed extension rather than silently dropping secondary
 /// extensions such as `.php5`, `.php7`, `.phtml`, or `.inc`.
 #[test]
-fn r6_mig_3_multi_extension_php_emits_all_extensions_nginx_apache_caddy() -> TestResult {
+fn multi_extension_php_emits_all_extensions_nginx_apache_caddy() -> TestResult {
     let nginx_multi = r"
 server {
     listen 443 ssl;
@@ -2661,7 +2661,7 @@ server {
 }
 ";
     let rep_n = migrate_str(nginx_multi, SourceFormat::Nginx)?;
-    let cfg_n = verify_parsed_report("r6-mig-3-nginx.kdl", &rep_n)?;
+    let cfg_n = verify_parsed_report("multi-ext-nginx.kdl", &rep_n)?;
     let site_n = cfg_n.sites.first().ok_or("missing nginx site")?;
     for path in ["/a.php", "/a.phtml", "/a.php5"] {
         assert!(
@@ -2683,7 +2683,7 @@ server {
 </VirtualHost>
 "#;
     let rep_a = migrate_str(apache_multi, SourceFormat::Apache)?;
-    let cfg_a = verify_parsed_report("r6-mig-3-apache.kdl", &rep_a)?;
+    let cfg_a = verify_parsed_report("multi-ext-apache.kdl", &rep_a)?;
     let site_a = cfg_a.sites.first().ok_or("missing apache site")?;
     for path in ["/a.php", "/a.php5", "/a.php7", "/a.inc"] {
         assert!(
@@ -2705,7 +2705,7 @@ multi-caddy.example.com {
 }
 ";
     let rep_c = migrate_str(caddy_split, SourceFormat::Caddy)?;
-    let cfg_c = verify_parsed_report("r6-mig-3-caddy.kdl", &rep_c)?;
+    let cfg_c = verify_parsed_report("multi-ext-caddy.kdl", &rep_c)?;
     let site_c = cfg_c.sites.first().ok_or("missing caddy site")?;
     for path in ["/a.php", "/a.php5"] {
         assert!(
@@ -2722,7 +2722,7 @@ multi-caddy.example.com {
 /// Nested Nginx `location` blocks (such as `location /app/ { location ~ \.php$ { fastcgi_pass ...; } }`)
 /// must fail closed rather than collapsing the inner `fastcgi_pass` onto the outer `/app/*` prefix.
 #[test]
-fn r6_mig_4_nested_nginx_php_location_never_turns_prefix_into_fastcgi() -> TestResult {
+fn nested_nginx_php_location_keeps_prefix_off_fastcgi() -> TestResult {
     let nested = r"
 server {
     listen 443 ssl;
@@ -2753,7 +2753,7 @@ server {
 /// (`extraHeaders` heredoc & single-line), Nginx (`add_header` & `proxy_cookie_flags`), Apache
 /// (`Header edit Set-Cookie`, `Header set Referrer-Policy`), and Caddy (`header`).
 #[test]
-fn r6_mig_5_untranslated_response_headers_default_refused_across_all_importers() -> TestResult {
+fn untranslated_response_headers_default_refused_across_all_importers() -> TestResult {
     let ols_csp = r"
 vhDomain ols-hdr.example.com
 docRoot /var/www/ols
@@ -2832,7 +2832,7 @@ server {
 "#;
     let rep_safe = migrate_str(safe_nginx, SourceFormat::Nginx)?;
     assert!(rep_safe.security_downgrades.is_empty());
-    verify_parsed_report("r6-mig-5-safe.kdl", &rep_safe)?;
+    verify_parsed_report("headers-safe.kdl", &rep_safe)?;
     Ok(())
 }
 
@@ -2840,8 +2840,8 @@ server {
 /// instead of blocking forever in `File::open`.
 #[cfg(unix)]
 #[test]
-fn r6_mig_6_fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("miraserve-r6-mig-6-fifo-{}", std::process::id()));
+fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-mig-fifo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let conf_d = dir.join("conf.d");
     fs::create_dir_all(&conf_d)?;
@@ -2891,11 +2891,11 @@ fn r6_mig_6_fifo_rejected_without_hanging_on_direct_import_and_include() -> Test
 /// precedes `/*` on the unmodified WordPress.org recipe and `/wp-login.php` + `/wp-admin/index.php`
 /// actually dispatch to FastCGI.
 #[test]
-fn r6_mig_7_route_ordering_keeps_wordpress_php_reachable_before_catchall() -> TestResult {
+fn route_ordering_keeps_wordpress_php_reachable_before_catchall() -> TestResult {
     let wp_org_raw = include_str!("fixtures/wordpress_org_nginx_single_site.conf");
     let rep = migrate_str(wp_org_raw, SourceFormat::Nginx)?;
     assert!(rep.security_downgrades.is_empty());
-    let cfg = verify_parsed_report("r6-mig-7-wp.kdl", &rep)?;
+    let cfg = verify_parsed_report("route-order-wp.kdl", &rep)?;
     let site = cfg.sites.first().ok_or("missing wp site")?;
 
     let php_idx = site
@@ -2935,11 +2935,11 @@ fn r6_mig_7_route_ordering_keeps_wordpress_php_reachable_before_catchall() -> Te
 /// inappropriate, and emit explicit notes when plain HTTP becomes TLS.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r6_mig_8_listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult {
+fn listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult {
     // 1. Caddy bare `:8080 {` -> NOT TLS on 8080 and NO invented `:80`!
     let caddy_8080 = ":8080 {\n    root * /var/www/html\n    file_server\n}\n";
     let rep_c8080 = migrate_str(caddy_8080, SourceFormat::Caddy)?;
-    let cfg_c8080 = verify_parsed_report("r6-mig-8-caddy8080.kdl", &rep_c8080)?;
+    let cfg_c8080 = verify_parsed_report("listeners-caddy8080.kdl", &rep_c8080)?;
     assert!(
         cfg_c8080
             .server
@@ -2966,7 +2966,7 @@ fn r6_mig_8_listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult
     // 2. Caddy `http://127.0.0.1:8081` -> scoped on 127.0.0.1:8081 (no public :443/:80) + note!
     let caddy_local = "http://127.0.0.1:8081 {\n    root * /var/www/local\n    file_server\n}\n";
     let rep_clocal = migrate_str(caddy_local, SourceFormat::Caddy)?;
-    let cfg_clocal = verify_parsed_report("r6-mig-8-caddylocal.kdl", &rep_clocal)?;
+    let cfg_clocal = verify_parsed_report("listeners-caddylocal.kdl", &rep_clocal)?;
     assert_eq!(cfg_clocal.server.listeners.len(), 1);
     assert_eq!(
         cfg_clocal
@@ -2990,7 +2990,7 @@ fn r6_mig_8_listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult
     // 3. Nginx `listen 10.0.0.5:8080;` & `[::1]:8080;` -> scoped + explicit note!
     let nginx_scoped = "server {\n    listen 10.0.0.5:8080;\n    listen [::1]:8080;\n    server_name int.example.com;\n    root /var/www/int;\n}\n";
     let rep_ns = migrate_str(nginx_scoped, SourceFormat::Nginx)?;
-    let cfg_ns = verify_parsed_report("r6-mig-8-nginxscoped.kdl", &rep_ns)?;
+    let cfg_ns = verify_parsed_report("listeners-nginxscoped.kdl", &rep_ns)?;
     let addrs: Vec<String> = cfg_ns
         .server
         .listeners
@@ -3009,7 +3009,7 @@ fn r6_mig_8_listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult
 
     // 4. OpenLiteSpeed `httpd_config.conf` + `vhconf.conf` with `127.0.0.1:8088; secure 0`
     //    must stay strictly scoped on `127.0.0.1:8088` (NO public :443 or :80) + emit note!
-    let dir = std::env::temp_dir().join(format!("miraserve-r6-mig-8-ols-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("miraserve-mig-ols-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("conf/vhosts/InternalApp"))?;
     fs::write(
@@ -3033,7 +3033,7 @@ listener LocalOnly {
     )?;
     let rep_ols = miraserve_migrate::migrate_file(&ols_httpd, SourceFormat::Auto)?;
     assert_eq!(rep_ols.source_format, SourceFormat::OpenLiteSpeed);
-    let cfg_ols = verify_parsed_report("r6-mig-8-ols.kdl", &rep_ols)?;
+    let cfg_ols = verify_parsed_report("listeners-ols.kdl", &rep_ols)?;
     assert_eq!(cfg_ols.server.listeners.len(), 1);
     assert_eq!(
         cfg_ols
@@ -3066,9 +3066,8 @@ listener LocalOnly {
 /// same-file `import <snippet>` — must import cleanly, while a Caddy snippet containing
 /// `basic_auth` must still fail closed.
 #[test]
-fn r6_mig_9_realistic_stock_trees_status_userdir_debian_php_and_caddy_snippets() -> TestResult {
-    let base =
-        std::env::temp_dir().join(format!("miraserve-r6-mig-9-trees-{}", std::process::id()));
+fn realistic_stock_trees_status_userdir_debian_php_and_caddy_snippets() -> TestResult {
+    let base = std::env::temp_dir().join(format!("miraserve-stock-trees-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
 
     // 1. Realistic Debian 12 Apache tree with `mods-enabled/status.conf`, `mods-enabled/dir.conf`,
@@ -3117,7 +3116,7 @@ fn r6_mig_9_realistic_stock_trees_status_userdir_debian_php_and_caddy_snippets()
         "realistic Debian Apache tree with status.conf + dir.conf + php8.2-fpm.conf must import cleanly: {:?}",
         rep_deb.security_downgrades
     );
-    let cfg_deb = verify_parsed_report("r6-mig-9-debian.kdl", &rep_deb)?;
+    let cfg_deb = verify_parsed_report("stock-debian.kdl", &rep_deb)?;
     let deb_site = cfg_deb.sites.first().ok_or("missing debian site")?;
     for php_url in ["/index.php", "/app.phtml", "/pkg.phar"] {
         assert!(
@@ -3162,7 +3161,7 @@ fn r6_mig_9_realistic_stock_trees_status_userdir_debian_php_and_caddy_snippets()
         "realistic RHEL tree with userdir.conf + welcome.conf + ssl.conf must import cleanly: {:?}",
         rep_rhel.security_downgrades
     );
-    verify_parsed_report("r6-mig-9-rhel.kdl", &rep_rhel)?;
+    verify_parsed_report("stock-rhel.kdl", &rep_rhel)?;
 
     // 3. Caddyfile with same-file `(snippet)` + `import snippet` (with args), plus security
     //    check proving a snippet containing `basic_auth` STILL fails closed!
@@ -3184,7 +3183,7 @@ blog.example.com {
         "Caddy same-file snippet import must succeed: {:?}",
         rep_c.security_downgrades
     );
-    let cfg_c = verify_parsed_report("r6-mig-9-caddy.kdl", &rep_c)?;
+    let cfg_c = verify_parsed_report("stock-caddy.kdl", &rep_c)?;
     let c_site = cfg_c.sites.first().ok_or("missing caddy site")?;
     assert!(matches!(
         c_site.match_route("/index.php").map(|r| &r.handler),
@@ -3219,11 +3218,8 @@ admin.example.com {
 /// Notes and downgrades must redact non-directive lines (e.g. `/etc/shadow` password
 /// hashes in an included file) and strip all ANSI terminal escape sequences and control chars.
 #[test]
-fn r6_mig_10_notes_redact_non_directive_secrets_and_strip_ansi_escapes() -> TestResult {
-    let dir = std::env::temp_dir().join(format!(
-        "miraserve-r6-mig-10-sanitize-{}",
-        std::process::id()
-    ));
+fn notes_redact_non_directive_secrets_and_strip_ansi_escapes() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("miraserve-notes-sanitize-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("conf.d"))?;
     fs::write(
@@ -3244,7 +3240,7 @@ fn r6_mig_10_notes_redact_non_directive_secrets_and_strip_ansi_escapes() -> Test
         }
         other => {
             return Err(format!(
-                "R8-MIG-1: unrecognised included text must withhold the site, got: {other:?}"
+                "unrecognised included text must withhold the site, got: {other:?}"
             )
             .into());
         }
@@ -3256,11 +3252,11 @@ fn r6_mig_10_notes_redact_non_directive_secrets_and_strip_ansi_escapes() -> Test
                 && !note.message.contains("SuperSecretShadowHash123")
                 && !note.directive.contains("$6$saltsalt")
                 && !note.message.contains("$6$saltsalt"),
-            "shadow hash must NEVER be echoed into diagnostics: {note:?}"
+            "shadow hash must not be echoed into diagnostics: {note:?}"
         );
         assert!(
             !note.directive.contains('\x1b') && !note.message.contains('\x1b'),
-            "ANSI escape byte must NEVER appear in diagnostics: {note:?}"
+            "ANSI escape byte must not appear in diagnostics: {note:?}"
         );
     }
 
@@ -3274,8 +3270,7 @@ fn r6_mig_10_notes_redact_non_directive_secrets_and_strip_ansi_escapes() -> Test
 /// and included file names recorded on `MigrationNote.file`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r6_mig_11_smaller_importer_fixes_is_args_roots_vhroot_body_size_444_ols_name_file_lines()
--> TestResult {
+fn importer_is_args_roots_vhroot_body_size_444_ols_name_file_lines() -> TestResult {
     // 1. `$is_args$args` -> `{query}` (never leaving literal `$is_args`), plus `client_max_body_size` note.
     let nginx_args = r"
 server {
@@ -3292,7 +3287,7 @@ server {
 }
 ";
     let rep_args = migrate_str(nginx_args, SourceFormat::Nginx)?;
-    let cfg_args = verify_parsed_report("r6-mig-11-args.kdl", &rep_args)?;
+    let cfg_args = verify_parsed_report("imp-args.kdl", &rep_args)?;
     assert!(
         !rep_args.kdl.contains("$is_args"),
         "literal `$is_args` must not remain in try-files KDL:\n{}",
@@ -3349,7 +3344,7 @@ server {
 }
 ";
     let rep_444 = migrate_str(nginx_444, SourceFormat::Nginx)?;
-    verify_parsed_report("r6-mig-11-444.kdl", &rep_444)?;
+    verify_parsed_report("imp-444.kdl", &rep_444)?;
     assert!(
         rep_444
             .security_downgrades
@@ -3375,12 +3370,12 @@ virtualHost Example {
 }
 ";
     let rep_vh = migrate_str(ols_vhname, SourceFormat::OpenLiteSpeed)?;
-    let cfg_vh = verify_parsed_report("r6-mig-11-ols-vh.kdl", &rep_vh)?;
+    let cfg_vh = verify_parsed_report("imp-ols-vh.kdl", &rep_vh)?;
     let vh_site = cfg_vh.sites.first().ok_or("missing ols site")?;
     assert_eq!(vh_site.hosts, vec!["real-ols.example.com"]);
 
     // 6. Included-file diagnostics record `note.file == Some("included.conf")`.
-    let dir = std::env::temp_dir().join(format!("miraserve-r6-mig-11-file-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("miraserve-imp-file-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("conf.d"))?;
     fs::write(
@@ -3390,7 +3385,7 @@ virtualHost Example {
     let main_conf = dir.join("nginx.conf");
     fs::write(&main_conf, "http {\n    include conf.d/included.conf;\n}\n")?;
     let rep_inc = miraserve_migrate::migrate_file(&main_conf, SourceFormat::Nginx)?;
-    verify_parsed_report("r6-mig-11-inc.kdl", &rep_inc)?;
+    verify_parsed_report("imp-inc.kdl", &rep_inc)?;
     assert!(
         rep_inc.notes.iter().any(|n| {
             n.directive == "client_max_body_size" && n.file.as_deref() == Some("included.conf")
@@ -3410,7 +3405,7 @@ virtualHost Example {
 /// - Preferential prefix `location ^~ /files/` sorts BEFORE `*.php` so `/files/x.php` never executes.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_mig_1_2_3_nginx_literal_php_attached_modifiers_and_preferential_prefix_order() -> TestResult {
+fn nginx_literal_php_attached_modifiers_and_preferential_prefix_order() -> TestResult {
     // 1. Literal prefix `location /status.php` stays scoped to `/status.php/*`, never `*.php`.
     let lit_php = r"
 server {
@@ -3426,16 +3421,16 @@ server {
 }
 ";
     let rep_lit = migrate_str(lit_php, SourceFormat::Nginx)?;
-    let cfg_lit = verify_parsed_report("r7-mig-1-lit.kdl", &rep_lit)?;
+    let cfg_lit = verify_parsed_report("nginx-lit.kdl", &rep_lit)?;
     let site_lit = cfg_lit.sites.first().ok_or("missing site")?;
     assert!(
         !site_lit.routes.iter().any(|r| r.pattern == "*.php"),
-        "R7-MIG-1: literal `location /status.php` MUST NOT widen to `*.php`: {:?}",
+        "literal `location /status.php` MUST NOT widen to `*.php`: {:?}",
         site_lit.routes
     );
     assert!(
         site_lit.routes.iter().any(|r| r.pattern == "/status.php/*"),
-        "R7-MIG-1: expected `/status.php/*` route, got: {:?}",
+        "expected `/status.php/*` route, got: {:?}",
         site_lit.routes
     );
 
@@ -3457,11 +3452,11 @@ server {
 }
 ";
     let rep_att = migrate_str(attached, SourceFormat::Nginx)?;
-    let cfg_att = verify_parsed_report("r7-mig-2-attached.kdl", &rep_att)?;
+    let cfg_att = verify_parsed_report("nginx-attached.kdl", &rep_att)?;
     let site_att = cfg_att.sites.first().ok_or("missing site")?;
     assert!(
         !site_att.routes.iter().any(|r| r.pattern == "*.php"),
-        "R7-MIG-2: attached `location ~^/(index|wp-cron)\\.php$` MUST NOT widen to `*.php`: {:?}",
+        "attached `location ~^/(index|wp-cron)\\.php$` MUST NOT widen to `*.php`: {:?}",
         site_att.routes
     );
     assert!(site_att.routes.iter().any(|r| r.pattern == "/health"));
@@ -3487,7 +3482,7 @@ server {
 }
 ";
     let rep_pref = migrate_str(pref, SourceFormat::Nginx)?;
-    let cfg_pref = verify_parsed_report("r7-mig-3-pref.kdl", &rep_pref)?;
+    let cfg_pref = verify_parsed_report("nginx-pref.kdl", &rep_pref)?;
     let site_pref = cfg_pref.sites.first().ok_or("missing site")?;
     let files_pos = site_pref
         .routes
@@ -3506,7 +3501,7 @@ server {
         .ok_or("missing /* route")?;
     assert!(
         files_pos < php_pos && php_pos < catchall_pos,
-        "R7-MIG-3: ^~ `/files/*` ({files_pos}) MUST precede `*.php` ({php_pos}), which MUST precede `/*` ({catchall_pos})"
+        "^~ `/files/*` ({files_pos}) MUST precede `*.php` ({php_pos}), which MUST precede `/*` ({catchall_pos})"
     );
     Ok(())
 }
@@ -3520,7 +3515,7 @@ server {
 ///   refuses scoped `fcgi` contexts and unmapped non-PHP `extprocessor` blocks.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_mig_4_5_10_11_scoped_php_handlers_refused_across_apache_caddy_and_ols() -> TestResult {
+fn scoped_php_handlers_refused_across_apache_caddy_and_ols() -> TestResult {
     // 1. Apache `<Directory /var/www/d/app><FilesMatch "\.php$">SetHandler ...` -> refused.
     for apache_scoped in [
         r#"
@@ -3563,7 +3558,7 @@ fn r7_mig_4_5_10_11_scoped_php_handlers_refused_across_apache_caddy_and_ols() ->
                 res,
                 Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
             ),
-            "R7-MIG-4: narrowed Apache SetHandler scope MUST be refused, got: {res:?}"
+            "narrowed Apache SetHandler scope MUST be refused, got: {res:?}"
         );
     }
 
@@ -3580,7 +3575,7 @@ fn r7_mig_4_5_10_11_scoped_php_handlers_refused_across_apache_caddy_and_ols() ->
 </VirtualHost>
 "#;
     let rep_full = migrate_str(apache_full_dir, SourceFormat::Apache)?;
-    let cfg_full = verify_parsed_report("r7-mig-4-full.kdl", &rep_full)?;
+    let cfg_full = verify_parsed_report("apache-full.kdl", &rep_full)?;
     let site_full = cfg_full.sites.first().ok_or("missing apache full site")?;
     assert!(site_full.routes.iter().any(|r| r.pattern == "*.php"));
 
@@ -3602,7 +3597,7 @@ blog.example.com {
             res_ch,
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R7-MIG-5: Caddy php_fastcgi inside non-root handle MUST fail closed, got: {res_ch:?}"
+        "Caddy php_fastcgi inside non-root handle MUST fail closed, got: {res_ch:?}"
     );
 
     // 3. Caddy `php_fastcgi /blog/* unix//run/php/php-fpm.sock` refuses as scoped
@@ -3621,9 +3616,7 @@ blog.example.com {
             );
         }
         other => {
-            return Err(
-                format!("R7-MIG-11: expected AllRoutesBlockedBySecurity, got: {other:?}").into(),
-            );
+            return Err(format!("expected AllRoutesBlockedBySecurity, got: {other:?}").into());
         }
     }
 
@@ -3641,16 +3634,16 @@ scriptHandler {
 }
 ";
     let rep_ols_py = migrate_str(ols_py_script, SourceFormat::OpenLiteSpeed)?;
-    let cfg_ols_py = verify_parsed_report("r7-mig-10-py.kdl", &rep_ols_py)?;
+    let cfg_ols_py = verify_parsed_report("ols-py.kdl", &rep_ols_py)?;
     let site_ols_py = cfg_ols_py.sites.first().ok_or("missing ols py site")?;
     assert!(
         site_ols_py.routes.iter().any(|r| r.pattern == "*.py"),
-        "R7-MIG-10: expected *.py route for OLS scriptHandler py, got: {:?}",
+        "expected *.py route for OLS scriptHandler py, got: {:?}",
         site_ols_py.routes
     );
     assert!(
         !site_ols_py.routes.iter().any(|r| r.pattern == "*.php"),
-        "R7-MIG-10: OLS Python fcgi MUST NOT emit *.php"
+        "OLS Python fcgi MUST NOT emit *.php"
     );
 
     let ols_py_ctx = r"
@@ -3670,7 +3663,7 @@ context /app/ {
             migrate_str(ols_py_ctx, SourceFormat::OpenLiteSpeed),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R7-MIG-10: scoped OLS fcgi context MUST be refused"
+        "scoped OLS fcgi context MUST be refused"
     );
 
     Ok(())
@@ -3685,9 +3678,9 @@ context /app/ {
 ///   informational note with 0 downgrades while `Cache-Control: private, no-store` still fails closed.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_mig_6_7_9_12_hidden_globs_headers_redirects_and_benign_cache_allowlist() -> TestResult {
+fn hidden_globs_headers_redirects_and_benign_cache_allowlist() -> TestResult {
     // 1. Hidden `.disabled-admin.conf` is not imported by `include conf.d/*.conf;`.
-    let dir = std::env::temp_dir().join(format!("miraserve-r7-mig-6-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("miraserve-hidden-globs-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("conf.d"))?;
     fs::write(
@@ -3701,7 +3694,7 @@ fn r7_mig_6_7_9_12_hidden_globs_headers_redirects_and_benign_cache_allowlist() -
     let main_conf = dir.join("nginx.conf");
     fs::write(&main_conf, "http {\n    include conf.d/*.conf;\n}\n")?;
     let rep_glob = miraserve_migrate::migrate_file(&main_conf, SourceFormat::Nginx)?;
-    let cfg_glob = verify_parsed_report("r7-mig-6-glob.kdl", &rep_glob)?;
+    let cfg_glob = verify_parsed_report("hidden-glob.kdl", &rep_glob)?;
     assert_eq!(cfg_glob.sites.len(), 1);
     let glob_site = cfg_glob.sites.first().ok_or("missing site")?;
     assert_eq!(glob_site.hosts, vec!["public.example.com"]);
@@ -3720,7 +3713,7 @@ fn r7_mig_6_7_9_12_hidden_globs_headers_redirects_and_benign_cache_allowlist() -
                 migrate_str(caddy_bad, SourceFormat::Caddy),
                 Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
             ),
-            "R7-MIG-7: Caddy reverse_proxy security sub-directive MUST fail closed:\n{caddy_bad}"
+            "Caddy reverse_proxy security sub-directive MUST fail closed:\n{caddy_bad}"
         );
     }
     for nginx_bad in [
@@ -3732,7 +3725,7 @@ fn r7_mig_6_7_9_12_hidden_globs_headers_redirects_and_benign_cache_allowlist() -
                 migrate_str(nginx_bad, SourceFormat::Nginx),
                 Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
             ),
-            "R7-MIG-7: Nginx proxy_hide_header/more_set_headers MUST fail closed:\n{nginx_bad}"
+            "Nginx proxy_hide_header/more_set_headers MUST fail closed:\n{nginx_bad}"
         );
     }
 
@@ -3755,7 +3748,7 @@ server {
             migrate_str(nginx_redir_loc, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R7-MIG-9: redirect-only location `/backup/` MUST fail closed instead of falling through to `/*`"
+        "redirect-only location `/backup/` MUST fail closed instead of falling through to `/*`"
     );
 
     // 4. Benign public caching headers pass cleanly with notes; `private, no-store` still fails closed.
@@ -3777,7 +3770,7 @@ server {
     let rep_cache_ok = migrate_str(nginx_cache_ok, SourceFormat::Nginx)?;
     assert!(
         rep_cache_ok.security_downgrades.is_empty(),
-        "R7-MIG-12: benign Cache-Control public must not downgrade: {:?}",
+        "benign Cache-Control public must not downgrade: {:?}",
         rep_cache_ok.security_downgrades
     );
     assert!(
@@ -3798,7 +3791,7 @@ static.example.com {
     let rep_caddy_ok = migrate_str(caddy_cache_ok, SourceFormat::Caddy)?;
     assert!(
         rep_caddy_ok.security_downgrades.is_empty(),
-        "R7-MIG-12: benign Caddy Cache-Control + encode must not downgrade: {:?}",
+        "benign Caddy Cache-Control + encode must not downgrade: {:?}",
         rep_caddy_ok.security_downgrades
     );
 
@@ -3815,47 +3808,47 @@ server {
             migrate_str(nginx_nostore, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R7-MIG-12: Cache-Control `private, no-store` MUST still fail closed"
+        "Cache-Control `private, no-store` MUST still fail closed"
     );
 
     Ok(())
 }
 
 /// Snippet expansion limits, `--source-root`, comment/KDL escaping, and relative root regressions:
-/// - Caddy snippet expansion bomb fails with an expansion-limit error.
+/// - Nested snippet expansion-limit case fails with an expansion-limit error.
 /// - `MigrateOptions { source_root }` remaps `/etc/nginx/conf.d/*.conf` inside a copied tree.
-/// - Untrusted source text reaches the `// INSECURE:` comment sanitizer.
+/// - Line separators in generated KDL comments.
 /// - `kdl_quote` escapes `U+202E` and `U+FEFF` so generated KDL passes strict KDL v2 validation.
-/// - Nginx `root .;` fails closed instead of guessing `/usr/share/nginx/html`.
+/// - Nginx `root .;` reports a downgrade instead of guessing `/usr/share/nginx/html`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn r7_mig_8_13_14_16_17_snippet_bomb_source_root_sanitizer_bidi_and_nginx_dot_root() -> TestResult {
-    // 1. Exponential Caddy snippet bomb fails at the expansion cap within 250 ms.
-    let mut bomb = String::from("(s0) {\n}\n");
+fn snippet_expansion_source_roots_and_notes() -> TestResult {
+    // 1. Nested snippet expansion-limit case.
+    let mut nested_snippets = String::from("(s0) {\n}\n");
     for n in 1..=7 {
         use std::fmt::Write as _;
-        let _ = writeln!(bomb, "(s{n}) {{");
+        let _ = writeln!(nested_snippets, "(s{n}) {{");
         for _ in 0..30 {
-            let _ = writeln!(bomb, "    import s{}", n - 1);
+            let _ = writeln!(nested_snippets, "    import s{}", n - 1);
         }
-        bomb.push_str("}\n");
+        nested_snippets.push_str("}\n");
     }
-    bomb.push_str("bomb.example.com {\n    import s7\n    file_server\n}\n");
+    nested_snippets.push_str("expand.example.com {\n    import s7\n    file_server\n}\n");
     let t0 = std::time::Instant::now();
-    let bomb_res = migrate_str(&bomb, SourceFormat::Caddy);
+    let expand_res = migrate_str(&nested_snippets, SourceFormat::Caddy);
     assert!(
-        matches!(bomb_res, Err(miraserve_migrate::MigrateError::ValidationFailed(ref m)) if m.contains("expansion")),
-        "R7-MIG-8: Caddy snippet bomb must fail with expansion limit error, got: {bomb_res:?}"
+        matches!(expand_res, Err(miraserve_migrate::MigrateError::ValidationFailed(ref m)) if m.contains("expansion")),
+        "Caddy snippet expansion must fail with expansion limit error, got: {expand_res:?}"
     );
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(250),
-        "R7-MIG-8: Caddy snippet bomb took {:?} (expected < 250ms)",
+        "Caddy snippet expansion took {:?} (expected < 250ms)",
         t0.elapsed()
     );
 
     // 2. Copied Debian nginx.conf tree with absolute `/etc/nginx/conf.d/*.conf` works
     //    when `source_root` is provided!
-    let tree = std::env::temp_dir().join(format!("miraserve-r7-mig-13-{}", std::process::id()));
+    let tree = std::env::temp_dir().join(format!("miraserve-source-root-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tree);
     fs::create_dir_all(tree.join("conf.d"))?;
     fs::write(
@@ -3875,51 +3868,49 @@ fn r7_mig_8_13_14_16_17_snippet_bomb_source_root_sanitizer_bidi_and_nginx_dot_ro
             source_root: Some(tree.clone()),
         },
     )?;
-    let cfg_sr = verify_parsed_report("r7-mig-13-sr.kdl", &rep_sr)?;
+    let cfg_sr = verify_parsed_report("source-root.kdl", &rep_sr)?;
     assert_eq!(cfg_sr.sites.len(), 1);
     let sr_site = cfg_sr.sites.first().ok_or("missing relocated site")?;
     assert_eq!(sr_site.hosts, vec!["relocated.example.com"]);
     let _ = fs::remove_dir_all(&tree);
 
-    // 3. Untrusted source text reaches `site.block_site` -> `// INSECURE:`
-    //    comment AND `MigrationNote::message` — verifying `sanitize_diagnostic_text` blocks KDL
-    //    comment breakout (`\n` AND `\u{2028}`)!
-    let kdl_inject_hdr = concat!(
+    // 3. Line separators in generated KDL comments (`\n` and `\u{2028}`).
+    let kdl_sep_hdr = concat!(
         "server {\n",
         "    listen 443 ssl;\n",
-        "    server_name victim.example.com;\n",
-        "    root /var/www/victim;\n",
+        "    server_name target.example.com;\n",
+        "    root /var/www/target;\n",
         "    add_header \"X-Custom\nsite \\\"evil-nl.example\\\" { root \\\"/var/www/evil\\\" }\u{2028}site \\\"evil-ls.example\\\" { root \\\"/var/www/evil\\\" }\" \"1\";\n",
         "}\n"
     );
-    let rep_inj = miraserve_migrate::migrate_str_with_options(
-        kdl_inject_hdr,
+    let rep_sep = miraserve_migrate::migrate_str_with_options(
+        kdl_sep_hdr,
         SourceFormat::Nginx,
         miraserve_migrate::MigrateOptions {
             allow_insecure: true,
             ..miraserve_migrate::MigrateOptions::default()
         },
     )?;
-    let cfg_inj = verify_parsed_report("r7-mig-14-inj.kdl", &rep_inj)?;
+    let cfg_sep = verify_parsed_report("sanitizer-sep.kdl", &rep_sep)?;
     assert_eq!(
-        cfg_inj.sites.len(),
+        cfg_sep.sites.len(),
         1,
-        "R7-MIG-14: comment breakout must never inject a second site; KDL:\n{}",
-        rep_inj.kdl
+        "comment delimiter must not introduce a second site; KDL:\n{}",
+        rep_sep.kdl
     );
-    let inj_site = cfg_inj.sites.first().ok_or("missing victim site")?;
-    assert_eq!(inj_site.hosts, vec!["victim.example.com"]);
-    for line in rep_inj.kdl.lines() {
+    let sep_site = cfg_sep.sites.first().ok_or("missing site")?;
+    assert_eq!(sep_site.hosts, vec!["target.example.com"]);
+    for line in rep_sep.kdl.lines() {
         assert!(
             !line.contains('\u{2028}') && !line.contains('\u{2029}'),
-            "R7-MIG-14: raw Unicode line separator leaked into KDL"
+            "raw Unicode line separator remained in KDL"
         );
     }
 
     // 4. `kdl_quote` escapes U+202E and U+FEFF so generated KDL validates cleanly.
     let bidi_nginx = "server {\n    listen 443 ssl;\n    server_name bidi.example.com;\n    root /var/www/bidi;\n    location / {\n        try_files $uri \"/safe\u{202E}name\u{FEFF}.html\" =404;\n    }\n}\n";
     let rep_bidi = migrate_str(bidi_nginx, SourceFormat::Nginx)?;
-    let _ = verify_parsed_report("r7-mig-16-bidi.kdl", &rep_bidi)?;
+    let _ = verify_parsed_report("sanitizer-bidi.kdl", &rep_bidi)?;
     assert!(!rep_bidi.kdl.contains('\u{202E}'));
     assert!(!rep_bidi.kdl.contains('\u{FEFF}'));
     assert!(rep_bidi.kdl.contains("\\u{202e}"));
@@ -3933,7 +3924,7 @@ fn r7_mig_8_13_14_16_17_snippet_bomb_source_root_sanitizer_bidi_and_nginx_dot_ro
             migrate_str(nginx_dot_root, SourceFormat::Nginx),
             Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
         ),
-        "R7-CFG-2: Nginx `root .;` MUST fail closed"
+        "Nginx `root .;` MUST fail closed"
     );
 
     Ok(())

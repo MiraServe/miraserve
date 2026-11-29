@@ -91,7 +91,7 @@ All changes to `vendor/h2/`, `vendor/h2.patch`, `vendor/README.md`,
 5. Regenerate the workspace root `Cargo.lock` and confirm only the `h2` entry
    changed (unless an intentional transitive update was reviewed).
 6. Run all gates:
-   - `scripts/verify-vendor-h2.sh` (requires only POSIX base utilities `sh`, `awk`, `cat`, `cmp`, `cp`, `diff`, `dirname`, `find`, `grep`, `ls`, `mkdir`, `pwd`, `rm`, `sed`, `sort`, `wc`, plus `mktemp`, `curl`, `tar`, `patch`, and `sha256sum` or `shasum`; no `cargo`, no `python`; enforces a strict canonical unified diff and `## Patch New-File Allow-List`, rejects regular files with filesystem link count `!= 1`, checks every manifest producer exit status, and compares what Git records — regular files and directories including the root directory, file executable bit, and exact byte contents — under physical path containment)
+   - `scripts/verify-vendor-h2.sh` (requires only POSIX base utilities `sh`, `awk`, `cat`, `cmp`, `cp`, `diff`, `dirname`, `find`, `grep`, `ls`, `mkdir`, `pwd`, `rm`, `sed`, `sort`, `wc`, plus `mktemp`, `curl`, `tar`, `patch`, and `sha256sum` or `shasum`; no `cargo`, no `python`; enforces a strict canonical unified diff and `## Patch New-File Allow-List`, rejects regular files with filesystem link count `!= 1`, checks every manifest producer exit status, and compares the reconstructed and vendored trees, including their root directories, entry types, executable bits and file contents, under physical path containment)
    - `scripts/test-verify-vendor-h2.sh` (negative and positive tamper checks)
    - `scripts/verify-h2-graph.sh`
    - `scripts/audit-vendor-h2.sh`
@@ -113,7 +113,7 @@ appears in the crates.io sparse index (`https://index.crates.io/2/h2`):
    would delay a security release, switch directly to the fixed crates.io
    release with:
    ```sh
-   ./scripts/h2-use-registry.sh <fixed-version>
+   ./scripts/h2-use-registry.sh "${H2_VERSION_TO_USE:?set H2_VERSION_TO_USE to the target version}"
    ```
    This edits root `Cargo.toml` (removing `[patch.crates-io]`), updates root
    `Cargo.lock`, updates `vendor/h2-audit/Cargo.toml` + `Cargo.lock`, and

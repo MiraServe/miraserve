@@ -231,7 +231,7 @@ pub fn is_resource_io_error(err: &std::io::Error) -> bool {
 enum GrantState {
     /// Path existed when grants were finalized; on Linux `fd` is the opened `O_PATH` descriptor
     /// from which `identity` was `fstat`-ed and from which EVERY worker thread installs its
-    /// Landlock rule (zero pathname reopening).
+    /// Landlock rule (uses pinned descriptors without reopening by path).
     Installed {
         #[cfg(unix)]
         identity: (u64, u64),
@@ -242,8 +242,7 @@ enum GrantState {
         #[cfg(target_os = "linux")]
         file_type: rustix::fs::FileType,
     },
-    /// Path did not exist at startup so Landlock omitted it; it cannot cover paths that appear
-    /// later unless another installed ancestor covers them.
+    /// No startup grant descriptor was installed for this path.
     AbsentAtStartup,
     /// The path exists (or could not be proven absent) but opening, inspecting or validating it
     /// failed — e.g. `EMFILE`, `EACCES`, `ELOOP`, an I/O error, or a `read-tree`/`socket-tree`
@@ -1142,8 +1141,8 @@ impl SandboxPolicy {
     /// [`Self::read_write_paths`] or [`Self::socket_paths`] and after startup has created the
     /// configured writable directories.
     ///
-    /// - A grant whose descriptor was already opened and validated keeps that exact handle, so a
-    ///   path component changing afterwards can never redirect the worker's rule.
+    /// - A grant that is already `Installed` keeps its finalized state; on Linux, worker threads
+    ///   install Landlock rules from its opened descriptor.
     /// - A grant that was absent (or failed) is opened now; a `read-tree`/`socket-tree` that
     ///   first appears here passes the same forbidden-tree check on the opened object.
     /// - Only a genuinely absent entry (`ENOENT`) may remain absent; every other open, inspect or
@@ -2698,7 +2697,7 @@ fn is_forbidden_explicit_dir(
             miraserve_config::is_forbidden_dir_path(&path.to_string_lossy(), false, &[])
         }
         ExplicitDirRole::AcmeState => {
-            // ACME state legitimately lives in `/var/lib/miraserve/acme`,
+            // ACME state lives in `/var/lib/miraserve/acme`,
             // `/opt/homebrew/var/lib/miraserve/acme`, or a custom directory, but must NEVER be
             // `/`, a single-segment top-level directory, `/etc`, `/root`, `/proc`, `/sys`, `/dev`,
             // `/boot`, or a broad shared root like `/var/lib`.
@@ -2889,7 +2888,7 @@ pub fn verify_privilege_state_with_expected(
         let (Some(actual_user), Some(actual_group)) = (user_id, group_id) else {
             return Err(SandboxError::PrivilegeDrop(
                 "unable to determine current process UID/GID while sandbox.user/group is configured \
-                 (refusing to start unverified, R2-SBX-3)"
+                 (refusing to start unverified)"
                     .to_owned(),
             ));
         };
@@ -3233,12 +3232,11 @@ pub fn find_unsafe_docroots(
 /// Checks whether any configured HTTP document root overlaps an active CLI log file or rotating
 /// log directory.
 ///
-/// Refuses BOTH:
-/// - Any log file (`--log-file` or `--access-log`) whose canonical location lies inside a served
-///   document root (so startup never opens a log file inside a served directory, and reloads can
-///   never expose an existing log file).
-/// - Any rotating log's parent directory overlapping a served document root (so an existing
-///   Landlock RW grant for log rotation can never satisfy a newly reloaded docroot's read access).
+/// Reports a violation for:
+/// - Any log file in `log_file_paths` whose normalized path equals or lies under a configured
+///   document root.
+/// - Any parent directory of a path in `rotating_log_paths` that overlaps a configured document
+///   root.
 #[must_use]
 pub fn find_docroot_log_overlaps(
     config: &Config,
@@ -3370,7 +3368,7 @@ pub fn find_unsafe_docroots_with_secret_files(
 ) -> Vec<String> {
     let mut violations = Vec::new();
     // Both the directory of the path as written and the directory of the real file (when the
-    // configuration file name is a link): either one inside a served root exposes the file.
+    // configuration file name is a link): either one inside a served root is rejected.
     let mut cfg_dirs: Vec<PathBuf> = config_path
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
@@ -3488,7 +3486,7 @@ pub fn find_unsafe_docroots_with_secret_files(
                 &config.server.allow_docroots,
             ) {
                 violations.push(format!(
-                    "{label} '{}' resolves to forbidden directory '{}' (R7-SBX-2)",
+                    "{label} '{}' resolves to forbidden directory '{}'",
                     rp.display(),
                     canon.display()
                 ));
@@ -3500,7 +3498,7 @@ pub fn find_unsafe_docroots_with_secret_files(
             && paths_overlap_canonical(&rp, acme)
         {
             violations.push(format!(
-                "{label} '{}' overlaps effective ACME state directory '{}' and would expose ACME account/certificate private keys (R7-SBX-1)",
+                "{label} '{}' overlaps effective ACME state directory '{}'",
                 rp.display(),
                 acme.display()
             ));
@@ -3514,7 +3512,7 @@ pub fn find_unsafe_docroots_with_secret_files(
             .filter(|cfg_dir| *cfg_dir == &rp_norm || cfg_dir.starts_with(&rp_norm))
         {
             violations.push(format!(
-                "{label} '{}' contains the configuration directory '{}' and would expose the config file over HTTP (R7-CFG-1)",
+                "{label} '{}' contains the configuration directory '{}'",
                 rp.display(),
                 cfg_dir.display()
             ));
@@ -3524,7 +3522,7 @@ pub fn find_unsafe_docroots_with_secret_files(
         for store in &publish_stores {
             if paths_overlap_canonical(&rp, store) {
                 violations.push(format!(
-                    "{label} '{}' overlaps ai-publish.storage '{}' and would expose publish metadata/releases",
+                    "{label} '{}' overlaps ai-publish.storage '{}'",
                     rp.display(),
                     store.display()
                 ));
@@ -3535,7 +3533,7 @@ pub fn find_unsafe_docroots_with_secret_files(
         for (secret_label, secret_norm) in &key_or_sock_paths {
             if secret_norm == &rp_norm || secret_norm.starts_with(&rp_norm) {
                 violations.push(format!(
-                    "{label} '{}' contains {secret_label} '{}' and would expose private key or signing socket material over HTTP",
+                    "{label} '{}' contains {secret_label} '{}'",
                     rp.display(),
                     secret_norm.display()
                 ));
@@ -3732,8 +3730,8 @@ fn detect_current_uid_gid() -> (Option<u32>, Option<u32>) {
     }
 }
 
-/// Applies Linux Landlock LSM confinement to the **calling thread** (safe to invoke from
-/// Tokio's `Builder::on_thread_start` so every worker thread is individually confined).
+/// Applies Landlock to the calling thread. Invoke it from `Builder::on_thread_start` to apply
+/// the policy to each worker thread.
 ///
 /// On non-Linux hosts, returns `Ok(EnforcementStatus::UnsupportedPlatform)` or
 /// `Ok(EnforcementStatus::Disabled)`.
@@ -4352,8 +4350,8 @@ fn format_openat2_refused_advisory_with_static_work(
                  to this thread, so the host kernel is older than Linux 5.6): {impact}; upgrade \
                  the host kernel to Linux 5.6+ (5.12+ for inline worker lookups) — regenerating \
                  the systemd unit cannot help; additionally, do NOT remove RestrictSUIDSGID=yes \
-                 while {disabled_by} is in effect, because the unit without that line would have \
-                 NO set-ID protection — re-enable seccomp \"strict\" or \"standard\" (and remove \
+                 while {disabled_by} is in effect. Keep RestrictSUIDSGID=yes when in-process \
+                 seccomp is off; re-enable seccomp \"strict\" or \"standard\" (and remove \
                  --no-sandbox) before ever allowing openat2"
             ));
         }
@@ -4369,8 +4367,8 @@ fn format_openat2_refused_advisory_with_static_work(
         };
         return Some(format!(
             "openat2 is refused in this process ({err}; {cause}): {impact}; do NOT remove \
-             RestrictSUIDSGID=yes while {disabled_by} is in effect, because the unit without that \
-             line would have NO set-ID protection — re-enable seccomp \"strict\" or \"standard\" \
+             RestrictSUIDSGID=yes while {disabled_by} is in effect. Keep RestrictSUIDSGID=yes \
+             when in-process seccomp is off; re-enable seccomp \"strict\" or \"standard\" \
              (and remove --no-sandbox) before allowing openat2 in systemd or an outer container \
              seccomp profile (or upgrade to Linux 5.6+ if the kernel lacks openat2)"
         ));
@@ -4457,7 +4455,7 @@ pub fn apply_sandbox(policy: &SandboxPolicy) -> Result<SandboxReport, SandboxErr
     if policy.landlock {
         for fb in &policy.exact_file_fallbacks {
             notes.push(format!(
-                "Landlock granted exact-file access to '{}' (parent directory could not be safely widened); \
+                "Landlock granted exact-file access to '{}'; \
                  atomic-rename updates before SIGHUP reload require moving this file into a dedicated subdirectory (e.g. /etc/miraserve/conf/) or restarting",
                 fb.display()
             ));
@@ -4903,7 +4901,7 @@ mod linux {
         }
         if !missing_writable.is_empty() {
             return Err(SandboxError::Landlock(format!(
-                "required read-write Landlock directory does not exist at thread start: {} (R2-SBX-1)",
+                "required read-write Landlock directory does not exist at thread start: {}",
                 missing_writable.join(", ")
             )));
         }
@@ -5068,17 +5066,13 @@ mod linux {
             RulesetStatus::FullyEnforced => Ok(EnforcementStatus::Enforced),
             RulesetStatus::PartiallyEnforced => {
                 notes.push(
-                    "Landlock partially enforced: this kernel is older than Landlock ABI 5 (Linux 6.10). \
-                     On ABI 1 (Linux 5.13-5.18), cross-directory rename/link is denied (ABI 2 added Refer \
-                     to allow it) and file truncation is not restricted; on ABI 2 (Linux 5.19-6.1), file \
-                     truncation is not restricted; on ABI 3-4 (Linux 6.2-6.9), all file \
-                     read/write/truncate/execute rules are enforced and only device ioctl (ABI 5) is not"
+                    "Landlock partially enforced. Use Landlock ABI 5 or later for the full target policy."
                         .to_owned(),
                 );
                 Ok(EnforcementStatus::PartiallyEnforced)
             }
             RulesetStatus::NotEnforced => Err(SandboxError::Landlock(
-                "kernel does not support Landlock LSM while sandbox.landlock=true (disable via 'landlock false' or --no-sandbox to run unconfined)".to_owned(),
+                "Run this configuration on a Linux kernel with Landlock enabled.".to_owned(),
             )),
         }
     }
@@ -5144,7 +5138,7 @@ mod linux {
     fn compile_seccomp_bpf_host(mode: SeccompMode) -> Result<BpfProgram, SandboxError> {
         let Ok(arch) = TargetArch::try_from(std::env::consts::ARCH) else {
             return Err(SandboxError::Seccomp(format!(
-                "seccomp-bpf target architecture '{}' is not supported (set seccomp \"off\" to bypass)",
+                "Choose a supported seccomp-bpf target architecture. Current target: '{}'.",
                 std::env::consts::ARCH
             )));
         };
@@ -5477,7 +5471,7 @@ mod tree_validation_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let base = std::fs::canonicalize(std::env::temp_dir())?.join(format!(
-            "miraserve-r11-{tag}-{}-{nanos}",
+            "miraserve-sbx-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&base)?;
@@ -5975,11 +5969,11 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
         assert!(
             old_kernel.contains("regenerating the systemd unit cannot help")
                 && !old_kernel.contains("--allow-openat2")
-                && !old_kernel.contains("NO set-ID protection"),
+                && !old_kernel.contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off"),
             "pre-5.6 kernel notice must not recommend regenerating unit: {old_kernel}"
         );
 
-        // ENOSYS + Seccomp=0 with disabled policy must emit BOTH pre-5.6 AND NO set-ID warning.
+        // ENOSYS + Seccomp=0 with disabled policy must emit both pre-5.6 and Keep RestrictSUIDSGID=yes notices.
         for (label, cfg, ctx) in [
             (
                 "check seccomp off",
@@ -6008,7 +6002,7 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
             .ok_or("expected combined pre-5.6 + disabled-seccomp advisory")?;
             assert!(
                 msg.contains("regenerating the systemd unit cannot help")
-                    && msg.contains("NO set-ID protection")
+                    && msg.contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off")
                     && msg.contains("do NOT remove RestrictSUIDSGID=yes")
                     && !msg.contains("--allow-openat2"),
                 "{label}: ENOSYS+Seccomp=0 with disabled policy must include both warnings: {msg}"
@@ -6060,7 +6054,8 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
         .ok_or("expected advisory for embedder-disabled policy")?;
         assert!(
             embedder_disabled.contains("the installed sandbox policy (seccomp disabled)")
-                && embedder_disabled.contains("NO set-ID protection")
+                && embedder_disabled
+                    .contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off")
                 && !embedder_disabled.contains("--allow-openat2"),
             "embedder disabled report must override strict config: {embedder_disabled}"
         );
@@ -6076,7 +6071,8 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
         .ok_or("expected advisory for embedder-enforced policy")?;
         assert!(
             embedder_enforced.contains("--allow-openat2")
-                && !embedder_enforced.contains("NO set-ID protection"),
+                && !embedder_enforced
+                    .contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off"),
             "embedder enforced report must override off config: {embedder_enforced}"
         );
 
@@ -6103,10 +6099,10 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
             )
             .ok_or("expected disabled-seccomp advisory")?;
             assert!(
-                msg.contains("NO set-ID protection")
+                msg.contains("Keep RestrictSUIDSGID=yes when in-process seccomp is off")
                     && msg.contains("do NOT remove RestrictSUIDSGID=yes")
                     && !msg.contains("--allow-openat2"),
-                "{label}: advisory must warn of NO set-ID protection without steering into --allow-openat2: {msg}"
+                "{label}: advisory must keep RestrictSUIDSGID=yes without steering into --allow-openat2: {msg}"
             );
         }
         Ok(())
@@ -6116,7 +6112,7 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
     /// tenant sites (whose `routes` retain `RouteHandler::Static` declarations while their roots
     /// were cleared) without altering independent `workers` and `file-cache` advisory conditions.
     #[test]
-    fn p1_3_advisory_ignores_quarantined_static_tenant_and_uses_effective_inventory()
+    fn advisory_ignores_quarantined_static_tenant_and_uses_effective_inventory()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
             config_has_static_work, config_needs_openat2,
@@ -6143,7 +6139,7 @@ site "tenant-static.test" {
     }
 }
 "#;
-        let (mut cfg, _) = miraserve_config::parse_kdl("p13-quarantine.kdl", kdl)?;
+        let (mut cfg, _) = miraserve_config::parse_kdl("quarantine-advisory.kdl", kdl)?;
         assert!(
             config_has_static_work(&cfg),
             "unquarantined static tenant must count as static work"
@@ -6836,7 +6832,7 @@ site "app.example.com" {
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn writable_policy_grants_reports_pinned_object_and_never_omits_absent_candidates()
+    fn writable_policy_grants_reports_pinned_object_and_absent_candidates()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
 
@@ -6849,7 +6845,7 @@ site "app.example.com" {
         ));
         if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy()) {
             eprintln!(
-                "skipping writable_policy_grants_reports_pinned_object_and_never_omits_absent_candidates: temp path '{}' rejected by sandbox tree validator ({reason})",
+                "skipping writable_policy_grants_reports_pinned_object_and_absent_candidates: temp path '{}' rejected by sandbox tree validator ({reason})",
                 base.display()
             );
             return Ok(());
@@ -6957,7 +6953,7 @@ site "app.example.com" {{
                         path != &canon_b
                     }
                 }),
-                "Linux must never report swapped target dir_b: {after_grants:?}"
+                "Linux must not report swapped target dir_b: {after_grants:?}"
             );
             // Deleting `dir_a` itself makes the pinned fd unlinked -> must fail closed.
             std::fs::remove_dir(&dir_a)?;
@@ -7963,7 +7959,7 @@ site "rlog.example.test" {{
                     .iter()
                     .all(|e| !e.message.contains("no socket rule installed")
                         && !e.message.contains("no Landlock rule installed")),
-                "rotating-log parent must emit shadow WARN, never skip WARN"
+                "rotating-log parent must emit shadow WARN, not skip WARN"
             );
 
             let _ = std::fs::remove_dir_all(&base);
@@ -9728,7 +9724,7 @@ site "emfile.example.test" {{
         std::fs::create_dir_all(&decoy)?;
         std::fs::write(docroot.join("index.html"), "DOCROOT-OK")?;
         std::fs::write(slot.join("ok.txt"), "DIR-A-OK")?;
-        std::fs::write(decoy.join("marker.txt"), "DIR-B-ATTACKER")?;
+        std::fs::write(decoy.join("marker.txt"), "DIR-B-MARKER")?;
 
         let md_a = std::fs::metadata(&slot)?;
         let md_b = std::fs::metadata(&decoy)?;
@@ -9762,14 +9758,14 @@ site "swap-logpin.example.test" {{
         std::fs::rename(&slot, &aside)?;
         std::fs::rename(&decoy, &slot)?;
 
-        // Control: by-name `open_grant(&slot, false)` lands on decoy dir B.
+        // Compare the control directory identity with fixture B.
         let by_name_state = crate::open_grant(&slot, false);
         match &by_name_state {
             crate::GrantState::Installed { identity, .. } => assert_eq!(*identity, id_b),
             other => return Err(format!("expected Installed control state, got {other:?}").into()),
         }
 
-        // Fixed derivation: `grant_state_from_pinned_dir(&pinned)` stays pinned to dir A!
+        // Compare the pinned directory identity with fixture A.
         let pin_derived_state = crate::grant_state_from_pinned_dir(&pinned);
         match &pin_derived_state {
             crate::GrantState::Installed {
@@ -9811,7 +9807,7 @@ site "swap-logpin.example.test" {{
         let by_name_dev_ino = (u64::from(by_name_st.st_dev), u64::from(by_name_st.st_ino));
         assert_eq!(
             by_name_dev_ino, id_b,
-            "control: by-name open_grant during swap installs attacker dir B even with verify_pinned_writable_dirs active"
+            "Compare the control directory identity with fixture B."
         );
 
         policy.pinned_read_write_dirs.push(pinned);
@@ -9854,10 +9850,11 @@ site "swap-logpin.example.test" {{
                         "control expected enforcing Landlock, got {status:?}"
                     ));
                 }
-                let leaked = std::fs::read_to_string(bd.join("marker.txt"))
-                    .map_err(|e| format!("control expected by-name grant to expose dir B: {e}"))?;
-                if leaked != "DIR-B-ATTACKER" {
-                    return Err(format!("unexpected control marker body: {leaked:?}"));
+                let marker_body = std::fs::read_to_string(bd.join("marker.txt")).map_err(|e| {
+                    format!("Compare the control directory identity with fixture B: {e}")
+                })?;
+                if marker_body != "DIR-B-MARKER" {
+                    return Err(format!("unexpected control marker body: {marker_body:?}"));
                 }
                 Ok(())
             })
@@ -9875,7 +9872,8 @@ site "swap-logpin.example.test" {{
                     .map_err(|e| format!("apply_landlock: {e}"))?;
                 if !matches!(
                     status,
-                    crate::EnforcementStatus::Enforced | crate::EnforcementStatus::PartiallyEnforced
+                    crate::EnforcementStatus::Enforced
+                        | crate::EnforcementStatus::PartiallyEnforced
                 ) {
                     return Err(format!("expected enforcing Landlock, got {status:?}"));
                 }
@@ -9887,8 +9885,7 @@ site "swap-logpin.example.test" {{
                 }
                 let created = s.join("rotated.log");
                 std::fs::write(&created, b"OK").map_err(|e| format!("write dir A failed: {e}"))?;
-                std::fs::remove_file(&created)
-                    .map_err(|e| format!("remove dir A failed: {e}"))?;
+                std::fs::remove_file(&created).map_err(|e| format!("remove dir A failed: {e}"))?;
                 std::fs::read_to_string(dr.join("index.html"))
                     .map_err(|e| format!("read docroot failed: {e}"))?;
                 // Negative control: dir B (`decoy`) must be DENIED under enforcing Landlock.
@@ -9897,7 +9894,7 @@ site "swap-logpin.example.test" {{
                     .map(|e| e.kind())
                     != Some(ErrorKind::PermissionDenied)
                 {
-                    return Err("attacker dir B (`decoy/marker.txt`) must be denied under enforcing Landlock".to_owned());
+                    return Err("Unexpected access result for fixture B.".to_owned());
                 }
                 Ok(())
             })
@@ -9927,7 +9924,7 @@ site "swap-logpin.example.test" {{
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn fix1_second_bind_absent_or_regular_file_preserves_pin_and_blocks_by_name_retry()
+    fn second_bind_absent_or_regular_file_preserves_pin_and_blocks_by_name_retry()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::ErrorKind;
         use std::os::unix::fs::MetadataExt as _;
@@ -9935,7 +9932,7 @@ site "swap-logpin.example.test" {{
         use rustix::fs::{FileType, fstat};
 
         for mode in ["absent", "regular-file"] {
-            let base = short_socket_test_dir(if mode == "absent" { "f1a" } else { "f1f" })?;
+            let base = short_socket_test_dir(if mode == "absent" { "abs" } else { "reg" })?;
             if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy())
             {
                 let _ = std::fs::remove_dir_all(&base);
@@ -9951,7 +9948,7 @@ site "swap-logpin.example.test" {{
             std::fs::create_dir_all(&decoy)?;
             std::fs::write(docroot.join("index.html"), "DOCROOT-OK")?;
             std::fs::write(log_dir.join("ok.txt"), "DIR-A-OK")?;
-            std::fs::write(decoy.join("marker.txt"), "DIR-B-ATTACKER")?;
+            std::fs::write(decoy.join("marker.txt"), "DIR-B-MARKER")?;
 
             let md_a = std::fs::metadata(&log_dir)?;
             let md_b = std::fs::metadata(&decoy)?;
@@ -9969,14 +9966,14 @@ server {{
         socket-tree "{log_dir}"
     }}
 }}
-site "fix1.example.test" {{
+site "logpin-rebind.example.test" {{
     root "{docroot}"
 }}
 "#,
                 log_dir = kdl_escape_test_path(&log_dir),
                 docroot = kdl_escape_test_path(&docroot),
             );
-            let (cfg, _) = miraserve_config::parse_kdl("fix1.kdl", &kdl)?;
+            let (cfg, _) = miraserve_config::parse_kdl("logpin-rebind.kdl", &kdl)?;
             let mut policy = crate::SandboxPolicy::from_config_with_file(&cfg, None, None);
 
             // First bind pins directory A and ties socket-class `grant_states[log_dir]` to A.
@@ -10022,7 +10019,7 @@ site "fix1.example.test" {{
             assert_eq!(
                 policy.granted_identity(&log_dir),
                 Some(id_a),
-                "mode {mode}: grant_states[log_dir] must stay tied to pin A (never AbsentAtStartup or file {regular_file_id:?})"
+                "mode {mode}: grant_states[log_dir] must stay tied to pin A (not AbsentAtStartup or file {regular_file_id:?})"
             );
 
             // Put decoy dir B at `log_dir` and finalize: keeps pin A, never opens dir B.
@@ -10034,7 +10031,7 @@ site "fix1.example.test" {{
             assert_eq!(
                 policy.granted_identity(&log_dir),
                 Some(id_a),
-                "mode {mode}: finalize_grants must never open decoy dir B while pin A is retained"
+                "mode {mode}: finalize_grants must not open decoy dir B while pin A is retained"
             );
 
             // While dir B sits at `log_dir`, assembly fails closed via `verify_pinned_writable_dirs`.
@@ -10087,7 +10084,7 @@ site "fix1.example.test" {{
                     Ok(())
                 })
                 .join()
-                .map_err(|_| "fix1 enforcement thread panicked")??;
+                .map_err(|_| "logpin-rebind enforcement thread panicked")??;
             }
 
             // An unpinned absent parent records `pinned == None` and `AbsentAtStartup`.
@@ -10122,7 +10119,7 @@ site "fix1.example.test" {{
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn fix2_duplicate_uses_explicit_min_fd_zero_under_seccomp_abi_check()
+    fn duplicate_uses_explicit_min_fd_zero_under_seccomp_abi_check()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::ErrorKind;
         use std::os::fd::{AsFd as _, AsRawFd as _};
@@ -10132,8 +10129,8 @@ site "fix1.example.test" {{
         use rustix::fs::{OFlags, fstat};
         use rustix::io::{FdFlags, fcntl_getfd};
 
-        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_FIX2_CHILD";
-        const BASE_ENV: &str = "MIRASERVE_LOGPIN_FIX2_BASE";
+        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_DUP_CHILD";
+        const BASE_ENV: &str = "MIRASERVE_LOGPIN_DUP_BASE";
 
         if let Ok(scenario) = std::env::var(CHILD_ENV) {
             assert_eq!(scenario, "min-zero");
@@ -10152,14 +10149,14 @@ server {{
         socket-tree "{log_dir}"
     }}
 }}
-site "fix2.example.test" {{
+site "logpin-min0.example.test" {{
     root "{docroot}"
 }}
 "#,
                 log_dir = kdl_escape_test_path(&log_dir),
                 docroot = kdl_escape_test_path(&docroot),
             );
-            let (cfg, _) = miraserve_config::parse_kdl("fix2.kdl", &kdl)?;
+            let (cfg, _) = miraserve_config::parse_kdl("logpin-min0.kdl", &kdl)?;
             let mut policy = crate::SandboxPolicy::from_config_with_file(&cfg, None, None);
             let log_md = std::fs::metadata(&log_dir)?;
             let expected_id = (log_md.dev(), log_md.ino());
@@ -10217,7 +10214,7 @@ site "fix2.example.test" {{
                     });
                     handle
                         .join()
-                        .map_err(|_| "fix2 bind thread panicked".to_owned())?
+                        .map_err(|_| "logpin-min0 bind thread panicked".to_owned())?
                 },
             );
 
@@ -10263,7 +10260,7 @@ site "fix2.example.test" {{
             return Ok(());
         }
 
-        let base = short_socket_test_dir("f2m")?;
+        let base = short_socket_test_dir("min")?;
         if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy()) {
             let _ = std::fs::remove_dir_all(&base);
             return Err(format!("temp path '{}' rejected: {reason}", base.display()).into());
@@ -10273,7 +10270,7 @@ site "fix2.example.test" {{
         std::fs::write(base.join("www").join("index.html"), "DOCROOT-OK")?;
 
         let res = run_unit_test_child(
-            "landlock_enforcement_tests::fix2_duplicate_uses_explicit_min_fd_zero_under_seccomp_abi_check",
+            "landlock_enforcement_tests::duplicate_uses_explicit_min_fd_zero_under_seccomp_abi_check",
             CHILD_ENV,
             "min-zero",
             BASE_ENV,
@@ -10295,7 +10292,7 @@ site "fix2.example.test" {{
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn fix3_disjoint_rotating_log_calls_by_name_open_and_never_dups()
+    fn disjoint_rotating_log_calls_by_name_open_without_duping()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::MetadataExt as _;
@@ -10304,8 +10301,8 @@ site "fix2.example.test" {{
         use rustix::fs::OFlags;
         use rustix::io::{FdFlags, fcntl_getfd};
 
-        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_FIX3_CHILD";
-        const BASE_ENV: &str = "MIRASERVE_LOGPIN_FIX3_BASE";
+        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_DISJOINT_CHILD";
+        const BASE_ENV: &str = "MIRASERVE_LOGPIN_DISJOINT_BASE";
 
         if let Ok(scenario) = std::env::var(CHILD_ENV) {
             let base = PathBuf::from(std::env::var(BASE_ENV)?);
@@ -10325,14 +10322,14 @@ server {{
         socket-tree "{socks_dir}"
     }}
 }}
-site "fix3.example.test" {{
+site "logpin-disjoint.example.test" {{
     root "{docroot}"
 }}
 "#,
                 socks_dir = kdl_escape_test_path(&socks_dir),
                 docroot = kdl_escape_test_path(&docroot),
             );
-            let (cfg, _) = miraserve_config::parse_kdl("fix3.kdl", &kdl)?;
+            let (cfg, _) = miraserve_config::parse_kdl("logpin-disjoint.kdl", &kdl)?;
             let log_md = std::fs::metadata(&log_dir)?;
             let expected_log_id = (log_md.dev(), log_md.ino());
 
@@ -10357,7 +10354,7 @@ site "fix3.example.test" {{
                         });
                         handle
                             .join()
-                            .map_err(|_| "fix3 no-dup thread panicked".to_owned())?
+                            .map_err(|_| "logpin-disjoint no-dup thread panicked".to_owned())?
                     });
                     res.map_err(|e| {
                         format!("disjoint rotating log must NOT call F_DUPFD_CLOEXEC: {e}")
@@ -10407,7 +10404,7 @@ site "fix3.example.test" {{
                             });
                             handle
                                 .join()
-                                .map_err(|_| "fix3 by-name thread panicked".to_owned())?
+                                .map_err(|_| "logpin-disjoint by-name thread panicked".to_owned())?
                         });
                     let binding = bind_res.map_err(|e| {
                         format!(
@@ -10423,13 +10420,13 @@ site "fix3.example.test" {{
                         "disjoint rotating log MUST execute by-name open_grant (expected EPERM failure); got failures={failures:?}"
                     );
                 }
-                other => return Err(format!("unknown fix3 scenario: {other}").into()),
+                other => return Err(format!("unknown logpin-disjoint scenario: {other}").into()),
             }
             return Ok(());
         }
 
         for scenario in ["no-dup", "uses-by-name-open"] {
-            let base = short_socket_test_dir(if scenario == "no-dup" { "f3n" } else { "f3o" })?;
+            let base = short_socket_test_dir(if scenario == "no-dup" { "dup" } else { "opn" })?;
             if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy())
             {
                 let _ = std::fs::remove_dir_all(&base);
@@ -10441,7 +10438,7 @@ site "fix3.example.test" {{
             std::fs::write(base.join("www").join("index.html"), "DOCROOT-OK")?;
 
             let res = run_unit_test_child(
-                "landlock_enforcement_tests::fix3_disjoint_rotating_log_calls_by_name_open_and_never_dups",
+                "landlock_enforcement_tests::disjoint_rotating_log_calls_by_name_open_without_duping",
                 CHILD_ENV,
                 scenario,
                 BASE_ENV,
@@ -10467,7 +10464,7 @@ site "fix3.example.test" {{
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn fix4_duplicate_failure_keeps_released_contract_and_finalization_derives_from_pin()
+    fn duplicate_failure_keeps_released_contract_and_finalization_derives_from_pin()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::ErrorKind;
         use std::os::fd::AsRawFd as _;
@@ -10477,8 +10474,8 @@ site "fix3.example.test" {{
         use rustix::fs::{FileType, OFlags, fstat};
         use rustix::io::{FdFlags, fcntl_getfd};
 
-        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_FIX4_CHILD";
-        const BASE_ENV: &str = "MIRASERVE_LOGPIN_FIX4_BASE";
+        const CHILD_ENV: &str = "MIRASERVE_LOGPIN_DUPFAIL_CHILD";
+        const BASE_ENV: &str = "MIRASERVE_LOGPIN_DUPFAIL_BASE";
 
         if let Ok(scenario) = std::env::var(CHILD_ENV) {
             assert_eq!(scenario, "dup-emfile-and-retry");
@@ -10505,14 +10502,14 @@ server {{
         socket-tree "{log_dir}"
     }}
 }}
-site "fix4.example.test" {{
+site "logpin-emfile.example.test" {{
     root "{docroot}"
 }}
 "#,
                 log_dir = kdl_escape_test_path(&log_dir),
                 docroot = kdl_escape_test_path(&docroot),
             );
-            let (cfg, _) = miraserve_config::parse_kdl("fix4.kdl", &kdl)?;
+            let (cfg, _) = miraserve_config::parse_kdl("logpin-emfile.kdl", &kdl)?;
             let mut policy = crate::SandboxPolicy::from_config_with_file(&cfg, None, None);
 
             // Phase 1: Pin succeeds via `open_dir_no_follow`, then `F_DUPFD_CLOEXEC` returns EMFILE (24).
@@ -10526,7 +10523,7 @@ site "fix4.example.test" {{
                 });
                 handle
                     .join()
-                    .map_err(|_| "fix4 bind thread panicked".to_owned())?
+                    .map_err(|_| "logpin-emfile bind thread panicked".to_owned())?
             });
 
             let binding = bind_res.map_err(|e| {
@@ -10574,7 +10571,7 @@ site "fix4.example.test" {{
                 });
                 handle
                     .join()
-                    .map_err(|_| "fix4 finalize thread panicked".to_owned())?
+                    .map_err(|_| "logpin-emfile finalize thread panicked".to_owned())?
             });
             fin_res.map_err(|e| {
                 format!(
@@ -10586,7 +10583,7 @@ site "fix4.example.test" {{
             assert_eq!(
                 policy.granted_identity(&log_dir),
                 Some(id_a),
-                "finalize_grants retry must install dir A from retained pin, never decoy dir B ({id_b:?})"
+                "finalize_grants retry must install dir A from retained pin, not decoy dir B ({id_b:?})"
             );
 
             // While dir B is still at `log_dir`, assembly fails closed via `verify_pinned_writable_dirs`.
@@ -10644,12 +10641,12 @@ site "fix4.example.test" {{
                     Ok(())
                 })
                 .join()
-                .map_err(|_| "fix4 enforcement thread panicked")??;
+                .map_err(|_| "logpin-emfile enforcement thread panicked")??;
             }
             return Ok(());
         }
 
-        let base = short_socket_test_dir("f4e")?;
+        let base = short_socket_test_dir("err")?;
         if let Some(reason) = miraserve_config::sandbox_tree_rejection(&base.to_string_lossy()) {
             let _ = std::fs::remove_dir_all(&base);
             return Err(format!("temp path '{}' rejected: {reason}", base.display()).into());
@@ -10659,10 +10656,10 @@ site "fix4.example.test" {{
         std::fs::create_dir_all(base.join("decoy"))?;
         std::fs::write(base.join("www").join("index.html"), "DOCROOT-OK")?;
         std::fs::write(base.join("logs").join("ok.txt"), "DIR-A-OK")?;
-        std::fs::write(base.join("decoy").join("marker.txt"), "DIR-B-ATTACKER")?;
+        std::fs::write(base.join("decoy").join("marker.txt"), "DIR-B-MARKER")?;
 
         let res = run_unit_test_child(
-            "landlock_enforcement_tests::fix4_duplicate_failure_keeps_released_contract_and_finalization_derives_from_pin",
+            "landlock_enforcement_tests::duplicate_failure_keeps_released_contract_and_finalization_derives_from_pin",
             CHILD_ENV,
             "dup-emfile-and-retry",
             BASE_ENV,

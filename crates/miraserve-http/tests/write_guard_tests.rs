@@ -153,7 +153,7 @@ macro_rules! dual_runtime_test {
     };
 }
 
-async fn r8_http_1_steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl() {
+async fn steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl() {
     // 60 kB every 400 ms = 150 kB/s, 1.5x the minimum, but each gap is twice `WRITE_IDLE`.
     let io = guarded(vec![Phase {
         lasts: FOREVER,
@@ -163,14 +163,14 @@ async fn r8_http_1_steady_reader_above_min_rate_survives_long_gaps_between_kerne
     let (lived, err) = pump(io, Duration::from_secs(3)).await;
     assert!(
         err.is_none(),
-        "R8-HTTP-1: a reader at 1.5x min-response-rate-bps must not be cut, but was after {lived:?}: {err:?}"
+        "a reader at 1.5x min-response-rate-bps must not be cut, but was after {lived:?}: {err:?}"
     );
 }
 
 dual_runtime_test!(
-    r8_http_1_steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes,
-    r8_http_1_steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_multi_thread,
-    r8_http_1_steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl
+    steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes,
+    steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_multi_thread,
+    steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl
 );
 
 /// A receiver reopens its window in steps, so even a steady reader is
@@ -191,12 +191,11 @@ async fn timer_lateness() -> Duration {
     worst
 }
 
-async fn review12_steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl()
- {
+async fn steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl() {
     let lateness = timer_lateness().await;
     if lateness > Duration::from_millis(15) {
         eprintln!(
-            "skipped: timers run {lateness:?} late, so the reader cannot hold the minimum rate this test needs"
+            "skipped: timers run {lateness:?} late, so the reader does not hold the minimum rate this test needs"
         );
         return;
     }
@@ -219,13 +218,13 @@ async fn review12_steady_reader_at_the_minimum_rate_survives_lumps_larger_than_t
 }
 
 dual_runtime_test!(
-    review12_steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance,
-    review12_steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_multi_thread,
-    review12_steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl
+    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance,
+    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_multi_thread,
+    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl
 );
 
 /// The same lumps at half the size (53 kB/s, about half the minimum rate) must still be cut.
-async fn review12_reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_impl()
+async fn reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_impl()
 -> Result<(), String> {
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![Phase {
@@ -252,14 +251,13 @@ async fn review12_reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel
 }
 
 dual_runtime_test!(
-    review12_reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance,
-    review12_reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_multi_thread,
-    review12_reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_impl,
+    reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance,
+    reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_multi_thread,
+    reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_impl,
     -> Result<(), String>
 );
 
-async fn r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl()
--> Result<(), String> {
+async fn reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl() -> Result<(), String> {
     // One burst, then nothing. Expected cut: WRITE_IDLE + SEND_BUFFER / MIN_RATE = 0.84 s.
     let io = guarded(vec![Phase {
         lasts: Duration::from_millis(50),
@@ -267,7 +265,7 @@ async fn r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl
         burst: 60_000,
     }]);
     let (lived, err) = pump(io, Duration::from_secs(5)).await;
-    let err = err.ok_or_else(|| "R8-HTTP-1: a reader that stops reading must be cut".to_owned())?;
+    let err = err.ok_or_else(|| "a reader that stops reading must be cut".to_owned())?;
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(
         lived >= Duration::from_millis(600) && lived <= Duration::from_secs(3),
@@ -277,14 +275,14 @@ async fn r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl
 }
 
 dual_runtime_test!(
-    r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer,
-    r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer_multi_thread,
-    r8_http_1_reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl,
+    reader_that_stops_is_cut_after_idle_plus_one_send_buffer,
+    reader_that_stops_is_cut_after_idle_plus_one_send_buffer_multi_thread,
+    reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl,
     -> Result<(), String>
 );
 
-async fn r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_impl()
--> Result<(), String> {
+async fn reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_impl() -> Result<(), String>
+{
     // 20 kB every 400 ms = 50 kB/s, half the minimum. Every gap is inside the idle limit, so
     // only the rate rule can end this, and it must: the allowance (one 64 kB buffer plus
     // WRITE_IDLE worth of data, 20 kB) is used up after about 1.7 s of a 50 kB/s shortfall. If
@@ -295,8 +293,7 @@ async fn r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_on
         burst: 20_000,
     }]);
     let (lived, err) = pump(io, Duration::from_secs(8)).await;
-    let err =
-        err.ok_or_else(|| "R8-HTTP-1: a reader at half the minimum rate must be cut".to_owned())?;
+    let err = err.ok_or_else(|| "a reader at half the minimum rate must be cut".to_owned())?;
     assert!(
         err.to_string().contains("min-response-rate-bps"),
         "the rate rule must be what cuts it: {err}"
@@ -309,16 +306,16 @@ async fn r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_on
 }
 
 dual_runtime_test!(
-    r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_once,
-    r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_multi_thread,
-    r8_http_1_reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_impl,
+    reader_below_min_rate_is_cut_and_allowance_is_granted_only_once,
+    reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_multi_thread,
+    reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_impl,
     -> Result<(), String>
 );
 
 /// A fast start buys silence, but only up to the capped lead (1 MiB): at 1 MB/s minimum a
 /// client that took 6 MB in 2 s and then trickles one byte at a time is cut about 1 s into the
 /// trickle (1 MiB / 1 MB/s), not after the 4 s its full lead would have bought.
-async fn r8_http_1_fast_start_buys_at_most_the_capped_lead_impl() -> Result<(), String> {
+async fn fast_start_buys_at_most_the_capped_lead_impl() -> Result<(), String> {
     let fast = Duration::from_secs(2);
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![
@@ -353,16 +350,16 @@ async fn r8_http_1_fast_start_buys_at_most_the_capped_lead_impl() -> Result<(), 
 }
 
 dual_runtime_test!(
-    r8_http_1_fast_start_buys_at_most_the_capped_lead,
-    r8_http_1_fast_start_buys_at_most_the_capped_lead_multi_thread,
-    r8_http_1_fast_start_buys_at_most_the_capped_lead_impl,
+    fast_start_buys_at_most_the_capped_lead,
+    fast_start_buys_at_most_the_capped_lead_multi_thread,
+    fast_start_buys_at_most_the_capped_lead_impl,
     -> Result<(), String>
 );
 
 /// A reader that banks a burst ahead of `MIN_RATE_BPS` and then pauses longer than `WRITE_IDLE`
 /// between bursts while staying above the minimum rate must not be cut: minimum 100 kB/s, initial
 /// 400 kB burst, then 300 kB every 2 s (10x `WRITE_IDLE`) for 9 s.
-async fn review_round6_reader_spending_its_lead_through_long_silences_is_not_cut_impl() {
+async fn reader_spending_its_lead_through_long_silences_is_not_cut_impl() {
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![
             Phase {
@@ -389,12 +386,12 @@ async fn review_round6_reader_spending_its_lead_through_long_silences_is_not_cut
 }
 
 dual_runtime_test!(
-    review_round6_reader_spending_its_lead_through_long_silences_is_not_cut,
-    review_round6_reader_spending_its_lead_through_long_silences_is_not_cut_multi_thread,
-    review_round6_reader_spending_its_lead_through_long_silences_is_not_cut_impl
+    reader_spending_its_lead_through_long_silences_is_not_cut,
+    reader_spending_its_lead_through_long_silences_is_not_cut_multi_thread,
+    reader_spending_its_lead_through_long_silences_is_not_cut_impl
 );
 
-async fn r8_http_1_real_tcp_socket_reports_a_send_buffer_allowance_impl() -> io::Result<()> {
+async fn real_tcp_socket_reports_a_send_buffer_allowance_impl() -> io::Result<()> {
     // Check the listener constructor's allowance against the live socket send-buffer size.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -411,9 +408,9 @@ async fn r8_http_1_real_tcp_socket_reports_a_send_buffer_allowance_impl() -> io:
 }
 
 dual_runtime_test!(
-    r8_http_1_real_tcp_socket_reports_a_send_buffer_allowance,
-    r8_http_1_real_tcp_socket_reports_a_send_buffer_allowance_multi_thread,
-    r8_http_1_real_tcp_socket_reports_a_send_buffer_allowance_impl,
+    real_tcp_socket_reports_a_send_buffer_allowance,
+    real_tcp_socket_reports_a_send_buffer_allowance_multi_thread,
+    real_tcp_socket_reports_a_send_buffer_allowance_impl,
     -> io::Result<()>
 );
 
@@ -453,7 +450,7 @@ async fn real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_impl() -> Resu
         .await;
         let lived = started.elapsed();
         let err = outcome.map_err(|_| {
-            "a reader that never reads must be cut well inside 20 s, whatever the send buffer"
+            "a reader that does not read must be cut well inside 20 s, whatever the send buffer"
                 .to_owned()
         })?;
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
@@ -480,7 +477,7 @@ dual_runtime_test!(
 /// `response-write-idle` is larger. Minimum 1 MB/s, idle 2 s (2 MB): a client that takes 5 MB in
 /// one second and then stops is cut after about 2 s + (64 kB + 1 MiB) / 1 MB/s = 3.1 s of
 /// silence, not after the 4 s an uncapped 2 MB lead would buy.
-async fn review_4e_silence_credit_is_capped_at_one_mib_impl() -> Result<(), String> {
+async fn silence_credit_is_capped_at_one_mib_impl() -> Result<(), String> {
     let fast = Duration::from_secs(1);
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![Phase {
@@ -505,9 +502,9 @@ async fn review_4e_silence_credit_is_capped_at_one_mib_impl() -> Result<(), Stri
 }
 
 dual_runtime_test!(
-    review_4e_silence_credit_is_capped_at_one_mib,
-    review_4e_silence_credit_is_capped_at_one_mib_multi_thread,
-    review_4e_silence_credit_is_capped_at_one_mib_impl,
+    silence_credit_is_capped_at_one_mib,
+    silence_credit_is_capped_at_one_mib_multi_thread,
+    silence_credit_is_capped_at_one_mib_impl,
     -> Result<(), String>
 );
 
@@ -515,7 +512,7 @@ dual_runtime_test!(
 /// connection puts 400 kB into the client's buffers at once; the client reads at 150 kB/s, so
 /// the window first reopens after 2.5 s, far beyond the base allowance (0.2 s + 64 kB at
 /// 100 kB/s = 0.84 s) but within the burst's lead. It must not be cut.
-async fn review_4e_burst_before_the_first_blocked_write_counts_as_lead_impl() {
+async fn burst_before_the_first_blocked_write_counts_as_lead_impl() {
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![
             Phase {
@@ -608,9 +605,9 @@ async fn record_write_progress_skips_clock_when_idle_flush_or_zero_min_rate_and_
 }
 
 dual_runtime_test!(
-    review_4e_burst_before_the_first_blocked_write_counts_as_lead,
-    review_4e_burst_before_the_first_blocked_write_counts_as_lead_multi_thread,
-    review_4e_burst_before_the_first_blocked_write_counts_as_lead_impl
+    burst_before_the_first_blocked_write_counts_as_lead,
+    burst_before_the_first_blocked_write_counts_as_lead_multi_thread,
+    burst_before_the_first_blocked_write_counts_as_lead_impl
 );
 
 /// Recording writer used to assert `WriteGuardedIo` forwards `poll_write_vectored` and

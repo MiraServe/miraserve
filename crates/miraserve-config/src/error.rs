@@ -76,7 +76,7 @@ pub fn compute_location(source: &str, span: SourceSpan) -> SourceLocation {
     }
 }
 
-/// Clamps a [`SourceSpan`] to lie safely within `source_len`.
+/// Clamps a [`SourceSpan`] within `source_len`.
 #[must_use]
 pub fn clamp_span(span: SourceSpan, source_len: usize) -> SourceSpan {
     let start = span.offset().min(source_len);

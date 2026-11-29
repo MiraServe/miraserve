@@ -80,7 +80,7 @@ impl TempDir {
             .map_or(0, |d| u64::from(d.subsec_nanos()) & 0xffff);
         loop {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("ms-s5-{tag}-{pid}-{salt:x}-{seq}"));
+            let path = root.join(format!("ms-sd-{tag}-{pid}-{salt:x}-{seq}"));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -259,10 +259,10 @@ async fn tenant_site_using_server_pair_serves_under_split_daemon_startup_and_rel
 
     let provider = build_crypto_provider(true);
     let (srv_ck, srv_pem) = generate_dev_certificate(
-        &["srv.s5.test".to_owned(), "ten.s5.test".to_owned()],
+        &["srv.split.test".to_owned(), "ten.split.test".to_owned()],
         &provider,
     )?;
-    let (ord_ck, ord_pem) = generate_dev_certificate(&["ord.s5.test".to_owned()], &provider)?;
+    let (ord_ck, ord_pem) = generate_dev_certificate(&["ord.split.test".to_owned()], &provider)?;
     let srv_cert = certs.join("server.pem");
     let srv_key = vault.join("server.key");
     let ord_cert = certs.join("ord.pem");
@@ -281,7 +281,7 @@ async fn tenant_site_using_server_pair_serves_under_split_daemon_startup_and_rel
     let keyd_sock = base.join("keyd.sock");
     let mut kstore = KeydKeyStore::new();
     kstore.insert_certified_key("srv", Vec::new(), true, srv_ck)?;
-    kstore.insert_certified_key("ord", vec!["ord.s5.test".to_owned()], false, ord_ck)?;
+    kstore.insert_certified_key("ord", vec!["ord.split.test".to_owned()], false, ord_ck)?;
     let keyd = KeydServer::start(KeydEndpoint::Unix(keyd_sock.clone()), kstore, false).await?;
 
     let cfg_path = base.join("miraserve.kdl");
@@ -298,13 +298,13 @@ async fn tenant_site_using_server_pair_serves_under_split_daemon_startup_and_rel
         key "{}"
     }}
 }}
-site "srv.s5.test" {{ root "{}"; headers {{ set "X-Gen" "{gen_hdr}" }} }}
-site "ord.s5.test" {{
+site "srv.split.test" {{ root "{}"; headers {{ set "X-Gen" "{gen_hdr}" }} }}
+site "ord.split.test" {{
     root "{}"
     tls {{ cert "{}"; key "{}" }}
     headers {{ set "X-Gen" "{gen_hdr}" }}
 }}
-site "ten.s5.test" {{
+site "ten.split.test" {{
     owner-dir "{}"
     root "{}"
     headers {{ set "X-Gen" "{gen_hdr}" }}
@@ -340,13 +340,13 @@ site "ten.s5.test" {{
         .ok_or("missing HTTPS listener")?
         .local_addr;
 
-    let (st, body, der, gen_hdr) = https_get(addr, "ten.s5.test", "/", &connector).await?;
+    let (st, body, der, gen_hdr) = https_get(addr, "ten.split.test", "/", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "tenant-server-pair-v1");
     assert_eq!(der, srv_der);
     assert_eq!(gen_hdr.as_deref(), Some("g1"));
 
-    let (st, body, der, gen_hdr) = https_get(addr, "ord.s5.test", "/", &connector).await?;
+    let (st, body, der, gen_hdr) = https_get(addr, "ord.split.test", "/", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "ord-body");
     assert_eq!(der, ord_der);
@@ -358,7 +358,7 @@ site "ten.s5.test" {{
     write_cfg("g2")?;
     let _gen = server.reload_from_file(&cfg_path)?;
 
-    let (st, body, der, gen_hdr) = https_get(addr, "ten.s5.test", "/", &connector).await?;
+    let (st, body, der, gen_hdr) = https_get(addr, "ten.split.test", "/", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "tenant-server-pair-v2");
     assert_eq!(der, srv_der);
@@ -383,7 +383,7 @@ async fn reload_mode_transition_refused_before_candidate_compilation() -> TestRe
     fs::write(srv_root.join("index.html"), "mode-ok")?;
 
     let provider = build_crypto_provider(true);
-    let (srv_ck, srv_pem) = generate_dev_certificate(&["mode.s5.test".to_owned()], &provider)?;
+    let (srv_ck, srv_pem) = generate_dev_certificate(&["mode.split.test".to_owned()], &provider)?;
     let srv_cert = certs.join("server.pem");
     let srv_key = vault.join("server.key");
     fs::write(&srv_cert, &srv_pem.cert_pem)?;
@@ -406,7 +406,7 @@ async fn reload_mode_transition_refused_before_candidate_compilation() -> TestRe
         key "{}"
     }}
 }}
-site "mode.s5.test" {{ root "{}" }}
+site "mode.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&keyd_sock),
         kdl_escape_path(&srv_cert),
@@ -440,7 +440,7 @@ site "mode.s5.test" {{ root "{}" }}
         key "{}"
     }}
 }}
-site "mode.s5.test" {{ root "{}" }}
+site "mode.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&srv_cert),
         kdl_escape_path(&vault.join("nonexistent-would-fail-compile.key")),
@@ -462,7 +462,7 @@ site "mode.s5.test" {{ root "{}" }}
             .into());
         }
     }
-    let (st, body, _, _) = https_get(addr, "mode.s5.test", "/", &connector).await?;
+    let (st, body, _, _) = https_get(addr, "mode.split.test", "/", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "mode-ok");
     server.shutdown().await;
@@ -477,7 +477,7 @@ site "mode.s5.test" {{ root "{}" }}
         key "{}"
     }}
 }}
-site "mode.s5.test" {{ root "{}" }}
+site "mode.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&srv_cert),
         kdl_escape_path(&srv_key),
@@ -514,7 +514,7 @@ site "mode.s5.test" {{ root "{}" }}
             );
         }
     }
-    let (st, body, _, _) = https_get(addr2, "mode.s5.test", "/", &connector).await?;
+    let (st, body, _, _) = https_get(addr2, "mode.split.test", "/", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "mode-ok");
     server2.shutdown().await;
@@ -549,7 +549,7 @@ async fn split_daemon_preserves_conservative_credential_protection_and_acme_rese
     fs::write(&outside_404, "OUTSIDE-CUSTOM-404-BODY")?;
 
     let provider = build_crypto_provider(true);
-    let (srv_ck, srv_pem) = generate_dev_certificate(&["cons.s5.test".to_owned()], &provider)?;
+    let (srv_ck, srv_pem) = generate_dev_certificate(&["cons.split.test".to_owned()], &provider)?;
     let srv_cert = certs.join("server.pem");
     let reserved_token = "SplitKeyReservedToken12345";
     let srv_key = vault.join(reserved_token);
@@ -593,7 +593,7 @@ async fn split_daemon_preserves_conservative_credential_protection_and_acme_rese
     > {
         Request::builder()
             .uri(uri)
-            .header(HOST, "cons.s5.test")
+            .header(HOST, "cons.split.test")
             .body(
                 Empty::<Bytes>::new()
                     .map_err(|never| match never {})
@@ -613,7 +613,7 @@ async fn split_daemon_preserves_conservative_credential_protection_and_acme_rese
         key "{}"
     }}
 }}
-site "cons.s5.test" {{
+site "cons.split.test" {{
     root "{}"
     error-pages {{ page 404 "{}" }}
 }}
@@ -663,7 +663,7 @@ site "cons.s5.test" {{
         key "{}"
     }}
 }}
-site "cons.s5.test" {{
+site "cons.split.test" {{
     root "{}"
     basic-auth "{}" realm="Aliased"
     error-pages {{ page 404 "{}" }}
@@ -711,7 +711,7 @@ site "cons.s5.test" {{
         key "{}"
     }}
 }}
-site "cons.s5.test" {{
+site "cons.split.test" {{
     root "{}"
     error-pages {{ page 404 "{}" }}
 }}
@@ -757,7 +757,7 @@ site "cons.s5.test" {{
         key "{}"
     }}
 }}
-site "cons.s5.test" {{
+site "cons.split.test" {{
     root "{}"
     error-pages {{ page 404 "{}" }}
 }}
@@ -808,7 +808,7 @@ site "cons.s5.test" {{
         key "{}"
     }}
 }}
-site "cons.s5.test" {{ root "{}" }}
+site "cons.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&acme_wr),
         kdl_escape_path(&base.join("keyd.sock")),
@@ -886,7 +886,7 @@ site "cons.s5.test" {{ root "{}" }}
         key "{}"
     }}
 }}
-site "cons.s5.test" {{ root "{}" }}
+site "cons.split.test" {{ root "{}" }}
 "#,
             kdl_escape_path(&keyd_sock),
             kdl_escape_path(&srv_cert),
@@ -910,11 +910,11 @@ site "cons.s5.test" {{ root "{}" }}
         .ok_or("missing HTTPS listener")?
         .local_addr;
 
-    let (st, body, _, _) = https_get(addr, "cons.s5.test", "/single.txt", &connector).await?;
+    let (st, body, _, _) = https_get(addr, "cons.split.test", "/single.txt", &connector).await?;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "single-ok");
 
-    let (st, _, _, _) = https_get(addr, "cons.s5.test", "/linked.txt", &connector).await?;
+    let (st, _, _, _) = https_get(addr, "cons.split.test", "/linked.txt", &connector).await?;
     assert_eq!(
         st,
         StatusCode::NOT_FOUND,
@@ -938,7 +938,7 @@ fn split_daemon_logs_truthful_warning_once_and_preserves_genuine_unidentified_wa
         fs::create_dir_all(d)?;
     }
     let provider = build_crypto_provider(true);
-    let (_, srv_pem) = generate_dev_certificate(&["warn.s5.test".to_owned()], &provider)?;
+    let (_, srv_pem) = generate_dev_certificate(&["warn.split.test".to_owned()], &provider)?;
     let srv_cert = certs.join("server.pem");
     let srv_key = vault.join("server.key");
     fs::write(&srv_cert, &srv_pem.cert_pem)?;
@@ -958,7 +958,7 @@ fn split_daemon_logs_truthful_warning_once_and_preserves_genuine_unidentified_wa
         key "{}"
     }}
 }}
-site "warn.s5.test" {{ root "{}" }}
+site "warn.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&base.join("keyd.sock")),
         kdl_escape_path(&srv_cert),
@@ -1026,7 +1026,7 @@ site "warn.s5.test" {{ root "{}" }}
         key "{}"
     }}
 }}
-site "warn.s5.test" {{ root "{}" }}
+site "warn.split.test" {{ root "{}" }}
 "#,
         kdl_escape_path(&srv_cert),
         kdl_escape_path(&srv_key),
@@ -1047,7 +1047,7 @@ site "warn.s5.test" {{ root "{}" }}
     );
     assert!(
         !msgs3.iter().any(|m| m.contains("split-daemon")),
-        "in-process mode must never log the split-daemon warning: {msgs3:?}"
+        "in-process mode must not log the split-daemon warning: {msgs3:?}"
     );
     Ok(())
 }
@@ -1065,7 +1065,7 @@ async fn keyd_failure_remains_closed_on_startup_and_reload() -> TestResult {
     fs::write(srv_root.join("index.html"), "kfail-ok")?;
 
     let provider = build_crypto_provider(true);
-    let (srv_ck, srv_pem) = generate_dev_certificate(&["kf.s5.test".to_owned()], &provider)?;
+    let (srv_ck, srv_pem) = generate_dev_certificate(&["kf.split.test".to_owned()], &provider)?;
     let srv_cert = certs.join("server.pem");
     let srv_key = vault.join("server.key");
     fs::write(&srv_cert, &srv_pem.cert_pem)?;
@@ -1085,7 +1085,7 @@ async fn keyd_failure_remains_closed_on_startup_and_reload() -> TestResult {
         key "{}"
     }}
 }}
-site "kf.s5.test" {{ root "{}" }}
+site "kf.split.test" {{ root "{}" }}
 "#,
             kdl_escape_path(&dead_sock),
             kdl_escape_path(&srv_cert),
@@ -1148,7 +1148,7 @@ site "kf.s5.test" {{ root "{}" }}
         key "{}"
     }}
 }}
-site "kf.s5.test" {{ root "{}" }}
+site "kf.split.test" {{ root "{}" }}
 "#,
             kdl_escape_path(&live_sock),
             kdl_escape_path(&srv_cert),

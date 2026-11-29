@@ -1,6 +1,6 @@
 //! Full-stack Milestone 3 end-to-end test over live PQC TLS 1.3 (`X25519MLKEM768`):
 //! 1. Atomic AI site publishing (`/_miraserve/publish` MCP JSON-RPC + Ed25519 signature +
-//!    pre-flight secret/XSS checks + zero-downtime live swap + instant rollback)
+//!    pre-flight secret/inline-script checks + live swap + rollback to a retained release)
 //! 2. RFC 9421 / Web Bot Auth cryptographic agent verification, unverified AI UA blocking,
 //!    and automatic `text/markdown` + `llms.txt` negotiation
 //! 3. MCP Security Gateway: RFC 9728 OAuth Protected Resource Metadata, `tools/list` RBAC
@@ -357,19 +357,19 @@ site "ai.example.test" {{
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     // An unsigned or invalid JWT returns 401.
-    let forged_jwt = "Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJkZXBsb3ktYWdlbnQifQ.sig";
-    let forged_resp = future_tx
+    let invalid_jwt = "Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJkZXBsb3ktYWdlbnQifQ.sig";
+    let invalid_resp = future_tx
         .send_request(
             Request::builder()
                 .method(Method::POST)
                 .uri("/_miraserve/publish")
                 .header(HOST, "future.example.test")
-                .header(AUTHORIZATION, forged_jwt)
+                .header(AUTHORIZATION, invalid_jwt)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from_static(b"{}")))?,
         )
         .await?;
-    assert_eq!(forged_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(invalid_resp.status(), StatusCode::UNAUTHORIZED);
 
     let now_for_jwt = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -389,7 +389,7 @@ site "ai.example.test" {{
     let v1_files = BTreeMap::from([
         (
             "index.html".to_owned(),
-            "<!doctype html><html><body><h1>MiraServe Future V1</h1><p>Zero-trust edge.</p></body></html>".to_owned(),
+            "<!doctype html><html><body><h1>MiraServe Future V1</h1><p>Published test page.</p></body></html>".to_owned(),
         ),
         (
             "llms.txt".to_owned(),
@@ -803,7 +803,7 @@ site "ai.example.test" {{
     assert_eq!(
         mcp_hits.load(Ordering::Acquire),
         2,
-        "denied MCP tool must NEVER hit upstream server"
+        "denied MCP tool must not hit upstream server"
     );
 
     // A JSON-RPC batch returns 400.
@@ -851,7 +851,7 @@ site "ai.example.test" {{
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn live_mtls_publish_verifies_tls_peer_and_rejects_header_spoof() -> TestResult {
+async fn live_mtls_publish_uses_tls_peer_identity() -> TestResult {
     let tmp = TempDir::new("mtls")?;
     let storage_dir = tmp.path.join("releases");
     let pubkey_path = tmp.path.join("deploy.pub");
@@ -941,21 +941,21 @@ site "mtls.example.test" {{
     no_auth_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let (mut unauth_tx, unauth_conn) =
         connect_https(https_addr, "mtls.example.test", Arc::new(no_auth_tls)).await?;
-    let spoof_resp = unauth_tx
+    let header_only_resp = unauth_tx
         .send_request(
             Request::builder()
                 .method(Method::POST)
                 .uri("/_miraserve/publish")
                 .header(HOST, "mtls.example.test")
-                .header("x-ssl-client-s-dn", "CN=spoofed-admin")
+                .header("x-ssl-client-s-dn", "CN=header-only-admin")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(rpc_bytes.clone())))?,
         )
         .await?;
     assert_eq!(
-        spoof_resp.status(),
+        header_only_resp.status(),
         StatusCode::UNAUTHORIZED,
-        "spoofed X-SSL-Client-S-DN without TLS client cert MUST fail closed with 401"
+        "X-SSL-Client-S-DN header without TLS client cert must return 401"
     );
     unauth_conn.abort();
 
@@ -1177,7 +1177,7 @@ site "site-b.example.test" {{
             assert_eq!(
                 resp.status(),
                 StatusCode::UNAUTHORIZED,
-                "Client A cert must NEVER authorize Site B publish/rollback!"
+                "Client A cert must not authorize Site B publish/rollback"
             );
         }
         cross_conn.abort();
@@ -1250,7 +1250,7 @@ site "site-b.example.test" {{
         String::from_utf8(still_v2.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(still_v2_body.contains("Site B V2"));
 
-    // Legitimate Client B CAN roll Site B back to V1!
+    // Authorized Client B rolls Site B back to V1.
     let ok_rb = b_tx
         .send_request(
             Request::builder()
@@ -1448,8 +1448,8 @@ site "bot-reload.example.test" {{
 /// header on wildcard (`*.example.test`) or single-site `localhost` fallback!
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn live_publish_wildcard_host_cannot_spoof_jwt_audience() -> TestResult {
-    let tmp = TempDir::new("pub-aud-r3")?;
+async fn live_wildcard_site_uses_configured_jwt_audience() -> TestResult {
+    let tmp = TempDir::new("pub-aud-wildcard")?;
     let storage_dir = tmp.path.join("releases");
     let pubkey_path = tmp.path.join("deploy.pub");
     let deploy_key = Ed25519SigningKey::generate()?;
@@ -1540,7 +1540,7 @@ site "*.example.test" {{
     assert_eq!(
         r_staging.status(),
         StatusCode::UNAUTHORIZED,
-        "reflected wildcard Host must NOT satisfy JWT aud on *.example.test (R3-PUB-4)"
+        "reflected wildcard Host must NOT satisfy JWT aud on *.example.test"
     );
 
     // 2. Token issued for `localhost` sent with `Host: localhost` (single-site fallback) MUST fail (401)!
@@ -1564,7 +1564,7 @@ site "*.example.test" {{
     assert_eq!(
         r_local.status(),
         StatusCode::UNAUTHORIZED,
-        "single-site localhost Host fallback must NOT satisfy JWT aud (R3-PUB-4)"
+        "single-site localhost Host fallback must NOT satisfy JWT aud"
     );
 
     // 3. Token issued for canonical configured site identifier `*.example.test` SUCCEEDS (200)!
@@ -1596,17 +1596,17 @@ site "*.example.test" {{
 /// client certificates:
 /// - A client cert with embedded comma `CN="laptop, CN=deploy-bot"` issued by the SAME `client-ca`
 ///   is REJECTED (`403 Forbidden`) on both `site_publish` and `site_rollback`!
-/// - A legitimate client cert with full DN `O=Corp, CN=deploy-bot` SUCCEEDS (`200 OK`) on both
+/// - An authorized client cert with full DN `O=Corp, CN=deploy-bot` SUCCEEDS (`200 OK`) on both
 ///   `site_publish` and `site_rollback`!
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn live_mtls_publish_enforces_rfc4514_full_dn_and_blocks_comma_spoof() -> TestResult {
+async fn live_mtls_publish_matches_the_full_subject_dn() -> TestResult {
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
     };
     use rustls::pki_types::PrivateKeyDer;
 
-    let tmp = TempDir::new("mtls-r5-dn")?;
+    let tmp = TempDir::new("mtls-dn")?;
     let storage_dir = tmp.path.join("releases");
     let pubkey_path = tmp.path.join("deploy.pub");
     let ca_path = tmp.path.join("client-ca.pem");
@@ -1627,15 +1627,15 @@ async fn live_mtls_publish_enforces_rfc4514_full_dn_and_blocks_comma_spoof() -> 
     fs::write(&ca_path, ca_cert.pem().as_bytes())?;
 
     // Issue a client certificate with an embedded comma in the CN.
-    let mut spoof_params = CertificateParams::new(Vec::new())?;
-    let mut spoof_dn = DistinguishedName::new();
-    spoof_dn.push(DnType::OrganizationName, "Corp");
-    spoof_dn.push(DnType::CommonName, "laptop, CN=deploy-bot");
-    spoof_params.distinguished_name = spoof_dn;
-    let spoof_key = KeyPair::generate()?;
-    let spoof_cert = spoof_params.signed_by(&spoof_key, &ca_issuer)?;
+    let mut mismatch_params = CertificateParams::new(Vec::new())?;
+    let mut mismatch_dn = DistinguishedName::new();
+    mismatch_dn.push(DnType::OrganizationName, "Corp");
+    mismatch_dn.push(DnType::CommonName, "laptop, CN=deploy-bot");
+    mismatch_params.distinguished_name = mismatch_dn;
+    let mismatch_key = KeyPair::generate()?;
+    let mismatch_cert = mismatch_params.signed_by(&mismatch_key, &ca_issuer)?;
 
-    // Mint legitimate client cert under the SAME CA: O = "Corp", CN = "deploy-bot"
+    // Issue authorized client cert under the same CA: O = "Corp", CN = "deploy-bot"
     let mut legit_params = CertificateParams::new(Vec::new())?;
     let mut legit_dn = DistinguishedName::new();
     legit_dn.push(DnType::OrganizationName, "Corp");
@@ -1673,7 +1673,7 @@ site "dn-test.example.test" {{
         pubkey_path.to_string_lossy().replace('\\', "/"),
     );
 
-    let (cfg, _) = parse_kdl("mtls-r5-dn.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("mtls-dn.kdl", &kdl)?;
     let server = MiraServeServer::start(
         Arc::new(ConfigStore::new(cfg)),
         ServerOptions {
@@ -1742,7 +1742,7 @@ site "dn-test.example.test" {{
         "params": { "name": "site_rollback", "arguments": {} }
     }))?;
 
-    // 1. Legitimate `O=Corp, CN=deploy-bot` publishes V1 and V2 cleanly!
+    // 1. Authorized `O=Corp, CN=deploy-bot` publishes V1 and V2 cleanly.
     let legit_tls = make_mtls_client(&legit_cert.pem(), &legit_key.serialize_pem())?;
     let (mut legit_tx, legit_conn) =
         connect_https(https_addr, "dn-test.example.test", legit_tls).await?;
@@ -1768,10 +1768,10 @@ site "dn-test.example.test" {{
     }
 
     // The nonmatching DN receives 403 for publish and rollback.
-    let spoof_tls = make_mtls_client(&spoof_cert.pem(), &spoof_key.serialize_pem())?;
-    let (mut spoof_tx, spoof_conn) =
-        connect_https(https_addr, "dn-test.example.test", spoof_tls).await?;
-    let spoof_pub = spoof_tx
+    let mismatch_tls = make_mtls_client(&mismatch_cert.pem(), &mismatch_key.serialize_pem())?;
+    let (mut mismatch_tx, mismatch_conn) =
+        connect_https(https_addr, "dn-test.example.test", mismatch_tls).await?;
+    let mismatch_pub = mismatch_tx
         .send_request(
             Request::builder()
                 .method(Method::POST)
@@ -1779,17 +1779,17 @@ site "dn-test.example.test" {{
                 .header(HOST, "dn-test.example.test")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(make_publish_rpc(
-                    "<h1>PWNED</h1>",
+                    "<h1>UNAUTHORIZED</h1>",
                     now_unix - 1,
                 )?)))?,
         )
         .await?;
     assert_eq!(
-        spoof_pub.status(),
+        mismatch_pub.status(),
         StatusCode::FORBIDDEN,
-        "comma-spoofed CN must be rejected with 403 on site_publish (R5-PUB-2)"
+        "comma-containing CN must be rejected with 403 on site_publish"
     );
-    let spoof_rb = spoof_tx
+    let mismatch_rb = mismatch_tx
         .send_request(
             Request::builder()
                 .method(Method::POST)
@@ -1800,13 +1800,13 @@ site "dn-test.example.test" {{
         )
         .await?;
     assert_eq!(
-        spoof_rb.status(),
+        mismatch_rb.status(),
         StatusCode::FORBIDDEN,
-        "comma-spoofed CN must be rejected with 403 on site_rollback (R5-PUB-2)"
+        "comma-containing CN must be rejected with 403 on site_rollback"
     );
-    spoof_conn.abort();
+    mismatch_conn.abort();
 
-    // 3. Legitimate `O=Corp, CN=deploy-bot` rolls back V2 -> V1 cleanly (200 OK)!
+    // 3. Authorized `O=Corp, CN=deploy-bot` rolls back V2 -> V1 cleanly (200 OK).
     let legit_rb = legit_tx
         .send_request(
             Request::builder()
@@ -1842,9 +1842,8 @@ site "dn-test.example.test" {{
 ///    compliant history entry.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn r7_sbx_1_and_r7_pub_1_live_reload_enforces_acme_overlap_symlink_and_strict_preflight()
--> TestResult {
-    let tmp = TempDir::new("r7-reload-parity")?;
+async fn live_reload_enforces_acme_overlap_symlink_and_strict_preflight() -> TestResult {
+    let tmp = TempDir::new("reload-parity")?;
     let www_dir = tmp.path.join("www");
     let acme_dir = tmp.path.join("acme-state");
     let pub_storage = tmp.path.join("pub-store");
@@ -1867,7 +1866,7 @@ async fn r7_sbx_1_and_r7_pub_1_live_reload_enforces_acme_overlap_symlink_and_str
         .map_or(0, |d| d.as_secs());
     let pub_cfg = miraserve_config::AiPublishConfig {
         storage: pub_storage.to_string_lossy().into_owned(),
-        site_id: Some("pub-r7.example.test".to_owned()),
+        site_id: Some("pub-reload.example.test".to_owned()),
         keep_versions: 5,
         require_signature: Some(miraserve_config::SignatureRequirement {
             algorithm: miraserve_config::SignatureAlgorithm::Ed25519,
@@ -1884,7 +1883,7 @@ async fn r7_sbx_1_and_r7_pub_1_live_reload_enforces_acme_overlap_symlink_and_str
     };
     let initial_store = miraserve_publish::ReleaseStore::open_for_site(
         pub_cfg,
-        Some("pub-r7.example.test".to_owned()),
+        Some("pub-reload.example.test".to_owned()),
     )?;
     let good_bundle = SiteBundle {
         files: BTreeMap::from([(
@@ -1893,7 +1892,7 @@ async fn r7_sbx_1_and_r7_pub_1_live_reload_enforces_acme_overlap_symlink_and_str
         )]),
         note: Some("good".to_owned()),
         created_at_unix: now_unix.saturating_sub(10),
-        site_id: Some("pub-r7.example.test".to_owned()),
+        site_id: Some("pub-reload.example.test".to_owned()),
     };
     let good_rel = initial_store.publish(&SignedBundle::sign(good_bundle, &deploy_key))?;
 
@@ -1904,13 +1903,13 @@ async fn r7_sbx_1_and_r7_pub_1_live_reload_enforces_acme_overlap_symlink_and_str
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h1"
 }}
-site "static-r7.example.test" {{
+site "static-reload.example.test" {{
     root "{}"
 }}
-site "pub-r7.example.test" {{
+site "pub-reload.example.test" {{
     ai-publish {{
         storage "{}"
-        site-id "pub-r7.example.test"
+        site-id "pub-reload.example.test"
         require-signature "ed25519:{}"
         preflight-checks "no-secrets" "no-inline-scripts"
     }}
@@ -1923,7 +1922,7 @@ site "pub-r7.example.test" {{
     };
 
     let initial_kdl = make_kdl(&www_dir);
-    let (cfg, _) = parse_kdl("r7-initial.kdl", &initial_kdl)?;
+    let (cfg, _) = parse_kdl("reload-initial.kdl", &initial_kdl)?;
     let server = MiraServeServer::start(
         Arc::new(ConfigStore::new(cfg)),
         ServerOptions {
@@ -1958,15 +1957,15 @@ site "pub-r7.example.test" {{
 
     // 1. Live reload pointing static site root at `--acme-dir` MUST BE REFUSED!
     let acme_overlap_kdl = make_kdl(&acme_dir);
-    let reload_acme = server.reload_from_str("r7-acme-overlap.kdl", &acme_overlap_kdl);
+    let reload_acme = server.reload_from_str("reload-acme-overlap.kdl", &acme_overlap_kdl);
     assert!(
         reload_acme.is_err(),
-        "R7-SBX-1: reload overlapping effective --acme-dir MUST fail, got: {reload_acme:?}"
+        "reload overlapping effective --acme-dir MUST fail, got: {reload_acme:?}"
     );
     // Live server MUST continue serving original safe root, NOT ACME private keys!
     let (mut st_tx, st_conn) = connect_https(
         https_addr,
-        "static-r7.example.test",
+        "static-reload.example.test",
         Arc::clone(&client_tls),
     )
     .await?;
@@ -1974,14 +1973,14 @@ site "pub-r7.example.test" {{
         .send_request(
             Request::builder()
                 .uri("/secret.bundle.pem")
-                .header(HOST, "static-r7.example.test")
+                .header(HOST, "static-reload.example.test")
                 .body(Full::new(Bytes::new()))?,
         )
         .await?;
     assert_eq!(
         leak_probe.status(),
         StatusCode::NOT_FOUND,
-        "R7-SBX-1: ACME key must never be served after rejected reload"
+        "ACME key must not be served after rejected reload"
     );
     st_conn.abort();
 
@@ -1991,17 +1990,17 @@ site "pub-r7.example.test" {{
         let etc_link = tmp.path.join("etc-link");
         std::os::unix::fs::symlink("/etc", &etc_link)?;
         let sym_kdl = make_kdl(&etc_link);
-        let reload_sym = server.reload_from_str("r7-sym-etc.kdl", &sym_kdl);
+        let reload_sym = server.reload_from_str("reload-sym-etc.kdl", &sym_kdl);
         assert!(
             reload_sym.is_err(),
-            "R7-SBX-2: reload with symlink docroot -> /etc MUST fail, got: {reload_sym:?}"
+            "reload with symlink docroot -> /etc MUST fail, got: {reload_sym:?}"
         );
     }
 
     // Prepare a signed release that fails the configured preflight checks.
     let ext_cfg = miraserve_config::AiPublishConfig {
         storage: ext_storage.to_string_lossy().into_owned(),
-        site_id: Some("pub-r7.example.test".to_owned()),
+        site_id: Some("pub-reload.example.test".to_owned()),
         keep_versions: 3,
         require_signature: Some(miraserve_config::SignatureRequirement {
             algorithm: miraserve_config::SignatureAlgorithm::Ed25519,
@@ -2015,7 +2014,7 @@ site "pub-r7.example.test" {{
     };
     let ext_store = miraserve_publish::ReleaseStore::open_for_site(
         ext_cfg,
-        Some("pub-r7.example.test".to_owned()),
+        Some("pub-reload.example.test".to_owned()),
     )?;
     let evil_bundle = SiteBundle {
         files: BTreeMap::from([(
@@ -2024,7 +2023,7 @@ site "pub-r7.example.test" {{
         )]),
         note: Some("evil".to_owned()),
         created_at_unix: now_unix.saturating_sub(5),
-        site_id: Some("pub-r7.example.test".to_owned()),
+        site_id: Some("pub-reload.example.test".to_owned()),
     };
     let evil_rel = ext_store.publish(&SignedBundle::sign(evil_bundle, &deploy_key))?;
     let src = ext_storage.join("releases").join(&evil_rel.release_id);
@@ -2034,7 +2033,7 @@ site "pub-r7.example.test" {{
     std::fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
 
     // Select the test release and record scanner version 1 in the fixture.
-    let forged_active = json!({
+    let modified_active = json!({
         "active_release_id": evil_rel.release_id,
         "history": [good_rel.release_id, evil_rel.release_id],
         "max_created_at_unix": now_unix.saturating_sub(5),
@@ -2047,18 +2046,18 @@ site "pub-r7.example.test" {{
     });
     std::fs::write(
         pub_storage.join("active.json"),
-        serde_json::to_vec_pretty(&forged_active)?,
+        serde_json::to_vec_pretty(&modified_active)?,
     )?;
 
     // Reload and check the served release.
-    let _reload_gen = server.reload_from_str("r7-reload-pub.kdl", &initial_kdl)?;
+    let _reload_gen = server.reload_from_str("reload-pub.kdl", &initial_kdl)?;
     let (mut pub_tx, pub_conn) =
-        connect_https(https_addr, "pub-r7.example.test", client_tls).await?;
+        connect_https(https_addr, "pub-reload.example.test", client_tls).await?;
     let pub_resp = pub_tx
         .send_request(
             Request::builder()
                 .uri("/")
-                .header(HOST, "pub-r7.example.test")
+                .header(HOST, "pub-reload.example.test")
                 .body(Full::new(Bytes::new()))?,
         )
         .await?;
@@ -2066,7 +2065,7 @@ site "pub-r7.example.test" {{
     let pub_body = String::from_utf8(pub_resp.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         pub_body.contains("Compliant Release") && !pub_body.contains("alert(1)"),
-        "R7-PUB-1: live reload must reject planted preflight violation and serve compliant fallback, got: {pub_body}"
+        "live reload must reject stored preflight violation and serve compliant fallback, got: {pub_body}"
     );
 
     pub_conn.abort();

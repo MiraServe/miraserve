@@ -1349,7 +1349,7 @@ async fn run_burst_scenario(vectored: bool, max_write_chunk: usize) -> TestResul
             }
         }
 
-        assert!(saw_end_stream, "stream {sid} never received END_STREAM");
+        assert!(saw_end_stream, "stream {sid} did not receive END_STREAM");
         assert_eq!(
             payload_bytes,
             stream_pattern(sid, expected_len),
@@ -2132,7 +2132,7 @@ async fn rst_stream_before_selection_and_after_buffered_impl() -> TestResult {
         ));
         tokio::time::timeout(Duration::from_secs(5), seen_s1.notified())
             .await
-            .map_err(|_| "stream 1 never reached service")?;
+            .map_err(|_| "stream 1 did not reach service")?;
         ctrl.push_client(&encode_rst_stream(1, 0x8)); // CANCEL
         tokio::time::sleep(Duration::from_millis(25)).await;
         gate_before.add_permits(1);
@@ -2217,7 +2217,7 @@ async fn rst_stream_before_selection_and_after_buffered_impl() -> TestResult {
         assert_eq!(
             s5_payload,
             stream_pattern(5, 2_048),
-            "committed 2,048 B of stream 5 must stay intact and cancelled second chunk must never be sent (vectored={vectored})"
+            "committed 2,048 B of stream 5 must stay intact and cancelled second chunk must not be sent (vectored={vectored})"
         );
         let raw_b = ctrl.written_snapshot();
         let (_, consumed_b) = parse_frames(&raw_b);

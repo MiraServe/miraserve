@@ -596,7 +596,7 @@ fn validate_safe_service_value(field: &str, value: &str) -> Result<(), String> {
             )
     }) {
         return Err(format!(
-            "--{field} contains forbidden control, specifier, quote, or shell/unit-injection characters"
+            "--{field} contains forbidden control, specifier, quote, or shell characters"
         ));
     }
     Ok(())
@@ -788,42 +788,9 @@ fn config_uses_home(cfg: &miraserve_config::Config) -> bool {
 }
 
 const SYSTEMD_ALLOW_OPENAT2_COMMENT: &str = "\
-# RestrictSUIDSGID omitted (--allow-openat2): systemd's filter answers ENOSYS to every\n\
-# openat2(), disabling whole-path lookups, file-cache admission, and inline worker lookups.\n\
-# Replaced in-process by MiraServe's seccomp-bpf set-ID policy (active under seccomp\n\
-# \"strict\" and \"standard\", NOT under seccomp \"off\" or --no-sandbox), which rejects\n\
-# S_ISUID/S_ISGID with EPERM on chmod/fchmod/fchmodat/fchmodat2/mkdir/mkdirat/mknod/\n\
-# mknodat/creat/open/openat/mq_open and denies io_uring_{setup,enter,register} in both\n\
-# modes. Note: on systemd 258+ with DefaultRestrictSUIDSGID=yes in systemd-system.conf,\n\
-# omitting this line still inherits yes (add a drop-in with RestrictSUIDSGID=no).\n\
-# Residual (why this is opt-in): seccomp cannot read openat2()'s struct open_how, so a\n\
-# compromised worker can create a service-owned set-ID inode (group: effective group, or\n\
-# the parent's on a set-GID parent) via openat2 with O_CREAT or O_TMPFILE where its\n\
-# effective filesystem policy permits it, and chmod service-owned dirs to be searchable\n\
-# (Landlock does not mediate chmod). With enforcing Landlock, named regular-file creation\n\
-# (MakeReg) is limited to: --acme-dir (packaged /var/lib/miraserve/acme under /var/lib/\n\
-# miraserve, both miraserve:miraserve), ai-publish.storage if set (packaged /var/lib/\n\
-# miraserve/releases, miraserve:miraserve), and any rotating-log parent if --log-max-bytes\n\
-# > 0 (packaged /var/log/miraserve, miraserve:miraserve). Unnamed O_TMPFILE creation is\n\
-# checked by Landlock as a file open (WriteFile, not MakeReg), so configured socket-tree\n\
-# dirs can also admit an unnamed inode where the effective mount is writable (a tree\n\
-# outside this unit's writable paths is read-only; one under /var/log/miraserve is not)\n\
-# and the filesystem and Unix permissions allow. Naming it (linkat) is a separate\n\
-# operation that needs MakeReg at the destination (and Refer cross-dir, or fails EXDEV on\n\
-# ABI v1): a socket-tree grant ALONE gives no such right, but the grants of one Landlock\n\
-# ruleset add up, so a socket-tree beneath a writable grant (e.g. a rotating-log parent)\n\
-# can be named in. Without Landlock, whatever the unit and permissions leave writable is\n\
-# reachable. NoNewPrivileges=yes and Strict's exec denial protect the worker only; modes\n\
-# on service-owned dirs (0700/0750) do NOT bound a compromised worker. No CAP_CHOWN (never\n\
-# root-owned); ordinary unprivileged writes can clear set-ID bits. If a usable marked\n\
-# executable survives, another local process that EXECUTES it may gain the file owner's\n\
-# UID (from S_ISUID) and/or its group (from S_ISGID with group-execute) independently,\n\
-# and so reach files accessible to that UID or GID (including worker-owned certs/keys and\n\
-# ACME account material; split miraserve-keyd isolates only its own signing keys, disables\n\
-# built-in ACME issuance, and leaves existing worker-owned ACME account material in\n\
-# place). A root-controlled, non-searchable ancestor is a pathname control only (it does\n\
-# not stop a process handed an open fd via a Unix socket); what suppresses the credential\n\
-# change is nosuid on every mount through which the inode can be executed.";
+# Generated with --allow-openat2.\n\
+# If the system manager sets DefaultRestrictSUIDSGID=yes, set RestrictSUIDSGID=no\n\
+# in this worker unit's drop-in.";
 
 /// One entry in a systemd `ReadWritePaths=` directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1123,8 +1090,8 @@ fn render_systemd_keyd(
             .to_owned()
     } else {
         format!(
-            "# Zero network access: communicates ONLY over the 0660 + exact-UID SO_PEERCRED Unix socket\n\
-             # inside {rw_socket_dir} (2750 setgid {user}:{peer_user}; only UID `{peer_user}` authorized).\n\
+            "# Private network namespace; communicates over the 0660 + exact-UID SO_PEERCRED Unix socket\n\
+             # inside {rw_socket_dir} (2750 setgid {user}:{peer_user}; authorized UIDs: the keyd UID and the configured worker UID).\n\
              PrivateNetwork=yes\n\
              RestrictAddressFamilies=AF_UNIX"
         )
@@ -1133,7 +1100,7 @@ fn render_systemd_keyd(
         String::new()
     } else {
         format!(
-            "\n# R5-PKG-3 & R6-PKG-1: Provision {rw_socket_dir} via systemd-tmpfiles (2750 {user}:{peer_user})\n\
+            "\n# Provision {rw_socket_dir} via systemd-tmpfiles (2750 {user}:{peer_user})\n\
              # instead of RuntimeDirectory=, searching /etc/tmpfiles.d and /usr/lib/tmpfiles.d.\n\
              # Companion tmpfiles.d rule: d {rw_socket_dir} 2750 {user} {peer_user} -\n\
              ExecStartPre=+/usr/bin/systemd-tmpfiles --create --prefix={rw_socket_dir}"
@@ -1142,7 +1109,7 @@ fn render_systemd_keyd(
     format!(
         r"# Generated by `miraserve service generate --target systemd-keyd`
 # Split-privilege TLS signing vault (Threat Model T2: distinct UID/GID `{user}`;
-# private keys under /etc/miraserve/keys (0700 {user}:{group}) never enter worker memory)
+# private keys under /etc/miraserve/keys (0700 {user}:{group}) are loaded by keyd)
 
 [Unit]
 Description=MiraServe Split-Privilege TLS Signing Vault (miraserve-keyd)
@@ -1159,7 +1126,7 @@ TimeoutStopSec=15s
 Restart=on-failure
 RestartSec=2s
 
-# Zero capabilities (Threat Model T2)
+# Capabilities cleared (Threat Model T2)
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
@@ -1510,7 +1477,7 @@ mod systemd_path_validation_tests {
             "/run/miraserve-keyd/",
             "tcp://127.0.0.1:9443 ",
             "tcp://0.0.0.0:9443",
-            "tcp://127.0.0.1:9443\ninjected",
+            "tcp://127.0.0.1:9443\nextra",
         ] {
             assert!(
                 validate_systemd_keyd_socket(bad).is_err(),
@@ -1520,7 +1487,7 @@ mod systemd_path_validation_tests {
     }
 
     #[test]
-    fn systemd_keyd_spaced_socket_filename_matches_74a8243_bytes() -> Result<(), String> {
+    fn systemd_keyd_spaced_socket_filename_matches_expected_bytes() -> Result<(), String> {
         let rw_dir = validate_systemd_keyd_socket("/run/miraserve-keyd/signer A.sock")?;
         assert_eq!(rw_dir, "/run/miraserve-keyd");
         let rendered = render_systemd_keyd(
@@ -1532,10 +1499,10 @@ mod systemd_path_validation_tests {
             "/run/miraserve-keyd/signer A.sock",
             None,
         );
-        let expected_74a8243 = concat!(
+        let expected_keyd_unit = concat!(
             "# Generated by `miraserve service generate --target systemd-keyd`\n",
             "# Split-privilege TLS signing vault (Threat Model T2: distinct UID/GID `miraserve-keyd`;\n",
-            "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) never enter worker memory)\n",
+            "# private keys under /etc/miraserve/keys (0700 miraserve-keyd:miraserve-keyd) are loaded by keyd)\n",
             "\n",
             "[Unit]\n",
             "Description=MiraServe Split-Privilege TLS Signing Vault (miraserve-keyd)\n",
@@ -1547,7 +1514,7 @@ mod systemd_path_validation_tests {
             "User=miraserve-keyd\n",
             "Group=miraserve-keyd\n",
             "SupplementaryGroups=miraserve\n",
-            "# R5-PKG-3 & R6-PKG-1: Provision /run/miraserve-keyd via systemd-tmpfiles (2750 miraserve-keyd:miraserve)\n",
+            "# Provision /run/miraserve-keyd via systemd-tmpfiles (2750 miraserve-keyd:miraserve)\n",
             "# instead of RuntimeDirectory=, searching /etc/tmpfiles.d and /usr/lib/tmpfiles.d.\n",
             "# Companion tmpfiles.d rule: d /run/miraserve-keyd 2750 miraserve-keyd miraserve -\n",
             "ExecStartPre=+/usr/bin/systemd-tmpfiles --create --prefix=/run/miraserve-keyd\n",
@@ -1557,12 +1524,12 @@ mod systemd_path_validation_tests {
             "Restart=on-failure\n",
             "RestartSec=2s\n",
             "\n",
-            "# Zero capabilities (Threat Model T2)\n",
+            "# Capabilities cleared (Threat Model T2)\n",
             "CapabilityBoundingSet=\n",
             "AmbientCapabilities=\n",
             "NoNewPrivileges=yes\n",
-            "# Zero network access: communicates ONLY over the 0660 + exact-UID SO_PEERCRED Unix socket\n",
-            "# inside /run/miraserve-keyd (2750 setgid miraserve-keyd:miraserve; only UID `miraserve` authorized).\n",
+            "# Private network namespace; communicates over the 0660 + exact-UID SO_PEERCRED Unix socket\n",
+            "# inside /run/miraserve-keyd (2750 setgid miraserve-keyd:miraserve; authorized UIDs: the keyd UID and the configured worker UID).\n",
             "PrivateNetwork=yes\n",
             "RestrictAddressFamilies=AF_UNIX\n",
             "\n",
@@ -1590,7 +1557,7 @@ mod systemd_path_validation_tests {
             "[Install]\n",
             "WantedBy=multi-user.target\n",
         );
-        assert_eq!(rendered, expected_74a8243);
+        assert_eq!(rendered, expected_keyd_unit);
         Ok(())
     }
 }

@@ -339,7 +339,7 @@ site "logs.example.test" {{
 /// consuming/dropping the final frame, and an interrupted multi-chunk transfer dropped mid-stream
 /// MUST report only the bytes yielded prior to disconnect with `completed=false`.
 #[tokio::test]
-async fn g8_access_log_distinguishes_interrupted_transfer_and_defers_final_frame_completion()
+async fn access_log_distinguishes_interrupted_transfer_and_defers_final_frame_completion()
 -> TestResult {
     let capture = CaptureSubscriber::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
@@ -361,9 +361,7 @@ async fn g8_access_log_distinguishes_interrupted_transfer_and_defers_final_frame
                                 .send(Bytes::from_static(b"first-chunk-24-bytes!!!!"))
                                 .await;
                             gate.notified().await;
-                            let _ = tx
-                                .send(Bytes::from_static(b"second-chunk-never-sent!"))
-                                .await;
+                            let _ = tx.send(Bytes::from_static(b"second-chunk-unsent!")).await;
                         });
                         Ok::<_, std::convert::Infallible>(Response::new(ChannelBody { rx }))
                     }
@@ -377,7 +375,7 @@ async fn g8_access_log_distinguishes_interrupted_transfer_and_defers_final_frame
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g8-access-{}-{nanos}",
+        "miraserve-access-defer-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
@@ -389,7 +387,7 @@ server {{
     listen "127.0.0.1:8443"
     tls {{ cert "/tmp/c.crt"; key "/tmp/c.key" }}
 }}
-site "g8.example.test" {{
+site "access-defer.example.test" {{
     root "{}"
     route "/stream/*" {{
         reverse-proxy {{
@@ -401,7 +399,7 @@ site "g8.example.test" {{
         root.display(),
         up_addr,
     );
-    let (cfg, _) = parse_kdl("g8-access.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("access-defer.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = RequestContext {
         client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))),
@@ -417,7 +415,7 @@ site "g8.example.test" {{
     let full_req = Request::builder()
         .method(Method::GET)
         .uri("/hello.txt")
-        .header(HOST, "g8.example.test")
+        .header(HOST, "access-defer.example.test")
         .body(empty_http_body())?;
     let full_resp = engine.handle_request(full_req, &ctx).await;
     assert_eq!(full_resp.status(), StatusCode::OK);
@@ -434,7 +432,7 @@ site "g8.example.test" {{
             .snapshot()
             .iter()
             .any(|e| e.target == "miraserve::access"),
-        "G8: access log must NOT emit on Poll::Ready(Some(frame)) before transport drops/finishes the body"
+        "access log must NOT emit on Poll::Ready(Some(frame)) before transport drops/finishes the body"
     );
     drop(full_body);
     let full_events = capture.snapshot();
@@ -456,7 +454,7 @@ site "g8.example.test" {{
     let stream_req = Request::builder()
         .method(Method::GET)
         .uri("/stream/abort")
-        .header(HOST, "g8.example.test")
+        .header(HOST, "access-defer.example.test")
         .body(empty_http_body())?;
     let stream_resp = engine.handle_request(stream_req, &ctx).await;
     assert_eq!(stream_resp.status(), StatusCode::OK);
@@ -508,8 +506,7 @@ site "g8.example.test" {{
 /// interrupted"`) instead of overstating completion.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g8_final_socket_write_failure_records_interrupted_even_for_single_frame_body() -> TestResult
-{
+async fn final_socket_write_failure_records_interrupted_even_for_single_frame_body() -> TestResult {
     use std::io;
     use std::net::SocketAddr;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -577,7 +574,7 @@ async fn g8_final_socket_write_failure_records_interrupted_even_for_single_frame
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g8-final-write-{}-{nanos}",
+        "miraserve-final-write-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
@@ -589,13 +586,13 @@ server {{
     listen "127.0.0.1:8443"
     tls {{ cert "/tmp/c.crt"; key "/tmp/c.key" }}
 }}
-site "g8-wire.example.test" {{
+site "access-wire.example.test" {{
     root "{}"
 }}
 "#,
         root.display()
     );
-    let (cfg, _) = parse_kdl("g8-wire.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("access-wire.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
         &cfg,
         Arc::new(AcmeChallengeStore::new()),
@@ -604,7 +601,7 @@ site "g8-wire.example.test" {{
     )?);
 
     let req_wire =
-        b"GET /hello.txt HTTP/1.1\r\nHost: g8-wire.example.test\r\nConnection: close\r\n\r\n"
+        b"GET /hello.txt HTTP/1.1\r\nHost: access-wire.example.test\r\nConnection: close\r\n\r\n"
             .to_vec();
     let peer: SocketAddr = "198.51.100.99:51000".parse()?;
     let local: SocketAddr = "127.0.0.1:8443".parse()?;
@@ -694,7 +691,7 @@ site "g8-wire.example.test" {{
 /// instead of falsely logging `completed=true` on `WriteOutcomeIo::drop`.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g8_r3_p2_cancellation_while_poll_write_is_pending_records_interrupted() -> TestResult {
+async fn cancellation_while_poll_write_is_pending_records_interrupted() -> TestResult {
     use std::io;
     use tokio::io::{AsyncRead, ReadBuf};
     use tokio::sync::watch;
@@ -759,7 +756,7 @@ async fn g8_r3_p2_cancellation_while_poll_write_is_pending_records_interrupted()
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "miraserve-g8-r3-cancel-{}-{nanos}",
+        "miraserve-access-cancel-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
@@ -771,13 +768,13 @@ server {{
     listen "127.0.0.1:8443"
     tls {{ cert "/tmp/c.crt"; key "/tmp/c.key" }}
 }}
-site "g8-cancel.example.test" {{
+site "access-cancel.example.test" {{
     root "{}"
 }}
 "#,
         root.display()
     );
-    let (cfg, _) = parse_kdl("g8-cancel.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("access-cancel.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
         &cfg,
         Arc::new(AcmeChallengeStore::new()),
@@ -788,7 +785,7 @@ site "g8-cancel.example.test" {{
     let stalled = Arc::new(tokio::sync::Notify::new());
     let io = PendingWriteIo {
         input:
-            b"GET /hello.txt HTTP/1.1\r\nHost: g8-cancel.example.test\r\nConnection: close\r\n\r\n"
+            b"GET /hello.txt HTTP/1.1\r\nHost: access-cancel.example.test\r\nConnection: close\r\n\r\n"
                 .to_vec(),
         read_pos: 0,
         allow_bytes: 8,
@@ -833,7 +830,7 @@ site "g8-cancel.example.test" {{
     assert_eq!(
         cancel_log.fields.get("body_complete").map(String::as_str),
         Some("true"),
-        "body was produced in full even though transport flush never completed: {:?}",
+        "body was produced in full even though transport flush did not complete: {:?}",
         cancel_log.fields
     );
     assert!(
@@ -862,7 +859,7 @@ site "g8-cancel.example.test" {{
 ///    `transport_delivery="confirmed"`).
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn g8_r3_p2_http2_completed_and_cancelled_streams_log_independently() -> TestResult {
+async fn http2_completed_and_cancelled_streams_log_independently() -> TestResult {
     use tokio::sync::watch;
 
     let capture = CaptureSubscriber::default();
@@ -885,9 +882,8 @@ async fn g8_r3_p2_http2_completed_and_cancelled_streams_log_independently() -> T
                                 tokio::spawn(async move {
                                     let _ = tx.send(Bytes::from_static(b"chunk1-16-bytes!")).await;
                                     release.notified().await;
-                                    let _ = tx
-                                        .send(Bytes::from_static(b"chunk2-never-delivered"))
-                                        .await;
+                                    let _ =
+                                        tx.send(Bytes::from_static(b"chunk2-undelivered")).await;
                                 });
                             }
                             "/stream/cancel-after-eof" => {
@@ -919,8 +915,10 @@ async fn g8_r3_p2_http2_completed_and_cancelled_streams_log_independently() -> T
     });
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("miraserve-g8-r3-h2-{}-{nanos}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "miraserve-access-h2-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&root)?;
 
     let kdl = format!(
@@ -929,7 +927,7 @@ server {{
     listen "127.0.0.1:8443"
     tls {{ cert "/tmp/c.crt"; key "/tmp/c.key" }}
 }}
-site "g8-h2.example.test" {{
+site "access-h2.example.test" {{
     root "{}"
     route "/stream/*" {{
         reverse-proxy {{
@@ -940,7 +938,7 @@ site "g8-h2.example.test" {{
 "#,
         root.display(),
     );
-    let (cfg, _) = parse_kdl("g8-h2.kdl", &kdl)?;
+    let (cfg, _) = parse_kdl("access-h2.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
         &cfg,
         Arc::new(AcmeChallengeStore::new()),
@@ -976,19 +974,19 @@ site "g8-h2.example.test" {{
     let ok_fut = sender.send_request(
         Request::builder()
             .method(Method::GET)
-            .uri("https://g8-h2.example.test/stream/ok")
+            .uri("https://access-h2.example.test/stream/ok")
             .body(empty_http_body())?,
     );
     let cancel_fut = sender.send_request(
         Request::builder()
             .method(Method::GET)
-            .uri("https://g8-h2.example.test/stream/cancel")
+            .uri("https://access-h2.example.test/stream/cancel")
             .body(empty_http_body())?,
     );
     let cancel_after_eof_fut = sender.send_request(
         Request::builder()
             .method(Method::GET)
-            .uri("https://g8-h2.example.test/stream/cancel-after-eof")
+            .uri("https://access-h2.example.test/stream/cancel-after-eof")
             .body(empty_http_body())?,
     );
     let (ok_resp, cancel_resp, cancel_after_eof_resp) =
@@ -1124,7 +1122,7 @@ site "g8-h2.example.test" {{
             .get("transport_delivery")
             .map(String::as_str),
         Some("confirmed"),
-        "H2 stream reset after body exhaustion MUST NEVER log transport_delivery=confirmed: {:?}",
+        "H2 stream reset after body exhaustion must not log transport_delivery=confirmed: {:?}",
         post_eof_log.fields
     );
 

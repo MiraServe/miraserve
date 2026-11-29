@@ -40,9 +40,7 @@ pub const MAX_CONCURRENT_ARI_QUERIES: usize = 8;
 /// Maximum duration permitted for ACME challenge/certificate polling.
 const ACME_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Minimum interval enforced between consecutive ACME certificate orders for the same domain
-/// so a broken ARI response, fast host clock, or failed disk persist can NEVER burn CA duplicate-
-/// certificate rate limits in a tight loop.
+/// Minimum interval enforced between consecutive ACME certificate orders for the same domain.
 const MIN_DOMAIN_ORDER_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Minimum ARI cooldown applied after a successful issuance (`max(Retry-After, 3h)`).
@@ -380,14 +378,14 @@ impl AcmeManager {
                     info!(
                         from = %v1_account.display(),
                         to = %account_dst.display(),
-                        "migrated ACME account credentials into email-scoped path (R7-ACME-1)"
+                        "migrated ACME account credentials into email-scoped path"
                     );
                 }
                 if is_real_dir(&v1_certs) && migrate_certs_dir(&v1_certs, &certs_dst) {
                     info!(
                         from = %v1_certs.display(),
                         to = %certs_dst.display(),
-                        "migrated ACME certificates into directory-scoped cache (R7-ACME-1)"
+                        "migrated ACME certificates into directory-scoped cache"
                     );
                 }
                 let _ = fs::remove_dir(&v1_dir);
@@ -424,13 +422,13 @@ impl AcmeManager {
         {
             info!(
                 directory = %target_dir_url,
-                "migrated legacy ACME account.json into directory-scoped state (R7-ACME-1)"
+                "migrated legacy ACME account.json into directory-scoped state"
             );
         }
         if has_legacy_certs && migrate_certs_dir(&legacy_certs, &certs_dst) {
             info!(
                 directory = %target_dir_url,
-                "migrated legacy ACME certs/ directory into directory-scoped cache (R7-ACME-1)"
+                "Updated the directory-scoped ACME certificate cache."
             );
         }
         true
@@ -517,7 +515,7 @@ impl AcmeManager {
             } else {
                 warn!(
                     domain,
-                    "ACME CA does not advertise a 'shortlived' profile; falling back to default certificate lifetime (R2-ACME-5)"
+                    "ACME CA does not advertise a 'shortlived' profile; falling back to default certificate lifetime"
                 );
             }
         }
@@ -534,8 +532,7 @@ impl AcmeManager {
             AcmeChallenge::Http01 => ChallengeType::Http01,
             AcmeChallenge::Dns01 => {
                 return Err(TlsError::Acme(
-                    "DNS-01 ACME provider hooks are not yet configured; use tls-alpn-01 or http-01"
-                        .to_owned(),
+                    "Use tls-alpn-01 or http-01 for ACME challenges.".to_owned(),
                 ));
             }
         };
@@ -1216,7 +1213,7 @@ impl AcmeManager {
                 if d.starts_with("*.") {
                     warn!(
                         domain = %d,
-                        "skipping wildcard host in ACME supervisor (HTTP-01 / TLS-ALPN-01 cannot issue wildcards; R2-ACME-5)"
+                        "skipping wildcard host in ACME supervisor (HTTP-01 / TLS-ALPN-01 cannot issue wildcards)"
                     );
                     continue;
                 }
@@ -1629,8 +1626,8 @@ fn parse_cert_ari_id(pem_bytes: &[u8]) -> Option<CertificateIdentifier<'static>>
     Some(id.into_owned())
 }
 
-/// Creates a collision-free filesystem stem by appending a truncated SHA-256 digest of the
-/// lowercased domain name (preventing `*.example.com` vs `_example.com` collisions).
+/// Builds the filename stem from a sanitized domain prefix and a truncated SHA-256 digest of the
+/// lowercase domain.
 fn sanitize_domain_filename(domain: &str) -> String {
     let lower = domain.to_ascii_lowercase();
     let safe_prefix: String = lower
@@ -2016,7 +2013,7 @@ fn check_private_dir_ownership_and_mode(
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "cannot verify ownership of private state path '{}': effective UID is unknown",
+                "private state path '{}': effective UID is unknown",
                 dir.display()
             ),
         ));
@@ -2214,7 +2211,7 @@ mod tests {
     /// Ownership verification fails closed when the effective UID is
     /// unknown (`None`) and enforce strict leaf/ancestor rules independently of procfs.
     #[test]
-    fn r7_acme_ownership_check_fails_closed_on_unknown_uid() {
+    fn acme_ownership_check_fails_closed_on_unknown_uid() {
         let p = Path::new("/var/lib/miraserve/acme");
         assert!(check_private_dir_ownership_and_mode(0, 0o755, None, false, p).is_err());
         assert!(check_private_dir_ownership_and_mode(1000, 0o700, None, true, p).is_err());

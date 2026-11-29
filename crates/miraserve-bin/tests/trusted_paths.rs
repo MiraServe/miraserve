@@ -94,7 +94,7 @@ fn flag_trusted_paths_without_fs_is_usage_error() -> TestResult {
 }
 
 #[test]
-fn check_help_lists_trusted_paths_scope_assumptions_and_limits() -> TestResult {
+fn check_help_describes_trusted_paths_flag() -> TestResult {
     let out = Command::new(miraserve_bin())
         .args(["check", "--help"])
         .output()?;
@@ -107,38 +107,28 @@ fn check_help_lists_trusted_paths_scope_assumptions_and_limits() -> TestResult {
     let end = rest.find("  --acme-dir").unwrap_or(rest.len());
     let flag_help = rest.get(..end).unwrap_or(rest);
     let norm = flag_help.split_whitespace().collect::<Vec<_>>().join(" ");
-    for req in [
-        "--trusted-paths",
-        "--fs",
-        "W034",
-        "Linux-only",
-        "its only warning code is `W034`; it also prints notes",
-        "Walks the directories on the way to covered configured paths and stops at the first component it reports or does not find:",
-        "socket-tree",
-        "fastcgi-pass",
-        "keyd-socket",
-        "path of the endpoint the server connects to",
-        "ACME",
-        "rotating log",
-        "Also inspects the configured `ai-publish.storage` directory for each site that specifies one",
-        "stops at the store directory—files and directories below it, service write access, and the integrity of published content are outside this check",
-        "Other configured paths are not looked at yet.",
-        "For each path it considers untrusted or cannot verify, it reports `W034` giving the component (when reported), its owner and mode (when known), and the reason.",
-        "A warning means the check found something to fix on that path, or could not verify it; the reason in the warning says which, and the usual fixes are to correct the ownership, mode or type of the named component, or to move the path.",
-        "No warning is not a guarantee.",
-        "/tmp",
-        "/home",
-        "idmap",
-        "stacking",
-        "encryption",
-        "writable view",
-        "Run as the service account or as root with `server.sandbox.user` set; when no service account is configured, the check trusts the account that runs it (only root when run as root), so run it as the service account.",
-        "with the flag, the listed path classes are walked and `W034` can be reported while existing `--fs` probes still run; `W034` counts as a warning for `--strict` unless allowed with `--allow-warning W034`",
-        "unresponsive",
-        "atime",
-    ] {
-        assert!(norm.contains(req), "missing '{req}' in help:\n{norm}");
-    }
+    let expected = concat!(
+        "--trusted-paths ",
+        "Opt-in Linux-only check (requires `--fs`) that walks `server.sandbox` `socket-tree` roots, ",
+        "exact `fastcgi-pass` Unix sockets, `server.tls.keyd-socket` (Unix endpoint), ",
+        "the ACME directory when `--acme-dir` or `server.tls.acme` is configured (default `.miraserve-acme`), ",
+        "rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`), ",
+        "and each site's configured `ai-publish.storage` directory (stopping at the store directory itself). ",
+        "Reports `W034` for the first trust or inspection problem encountered on a path ",
+        "(including a missing publish-store directory), with component, owner, and mode when supplied; ",
+        "an absent exact socket beneath a trusted existing parent can produce an informational note—run ",
+        "the check again after its producer creates the socket. ",
+        "Run as the service account, or as root with `server.sandbox.user` set, against the same root ",
+        "and mount namespace the service uses, using a dedicated service account and ordinary local ",
+        "filesystems with identity UID mapping; keep mounts unchanged during the check, inspect ",
+        "alternate writable views separately, and verify service-user write access to the publish store ",
+        "and the ownership and permissions of its contents. ",
+        "`W034` counts as a warning for `--strict` unless allowed with `--allow-warning W034`, ",
+        "and existing `--fs` probes run as usual. ",
+        "The additional trusted-path walk reads metadata on configured paths (reading a symbolic link can update its access time) ",
+        "and reads system files for UID mapping, symlink protection, and `server.sandbox.user` lookup",
+    );
+    assert_eq!(norm, expected);
     let lower = norm.to_ascii_lowercase();
     for forbidden in [
         "never",
@@ -153,28 +143,17 @@ fn check_help_lists_trusted_paths_scope_assumptions_and_limits() -> TestResult {
         "race-free",
         "secure layout",
         "changes nothing",
-        "looks at each directory on the way",
-        "else not verified",
-        "otherwise results are reported as not verified",
-        "six kinds",
-        "resolve against the config dir first",
-        "an existing socket at an exact endpoint is accepted",
-        "in a sticky directory owned by root",
-        "owned by another account, group/other-writable",
-        "when the configuration names a service account different",
-        "may be able to replace that path while the server starts",
-        "reports `w034` only",
+        "outside this check",
+        "not looked at yet",
+        "guarantee",
+        "safe",
+        "secure",
     ] {
         assert!(
             !lower.contains(forbidden),
             "forbidden '{forbidden}' in help:\n{norm}"
         );
     }
-    assert_eq!(
-        lower.matches("guarantee").count(),
-        1,
-        "only the not-a-guarantee sentence may mention guarantee:\n{norm}"
-    );
     Ok(())
 }
 
@@ -196,7 +175,7 @@ fn non_linux_trusted_paths_prints_plain_note_and_zero_w034() -> TestResult {
             kdl_escape_path(&root),
         ),
     )?;
-    let note_line = "note: --trusted-paths is Linux-only; no paths were verified\n";
+    let note_line = "note: Run `--fs --trusted-paths` on Linux.\n";
 
     let text = Command::new(miraserve_bin())
         .args(["check", "--fs", "--strict", "--trusted-paths"])
@@ -231,9 +210,7 @@ fn non_linux_trusted_paths_prints_plain_note_and_zero_w034() -> TestResult {
     );
     assert_eq!(
         val.get("notes"),
-        Some(&serde_json::json!([
-            "--trusted-paths is Linux-only; no paths were verified"
-        ]))
+        Some(&serde_json::json!(["Run `--fs --trusted-paths` on Linux."]))
     );
 
     // `--writable-set` keeps stdout machine-readable and prints the note on stderr.
@@ -268,9 +245,7 @@ fn non_linux_trusted_paths_prints_plain_note_and_zero_w034() -> TestResult {
     let bad_val: serde_json::Value = serde_json::from_slice(&bad_json.stdout)?;
     assert_eq!(
         bad_val.get("notes"),
-        Some(&serde_json::json!([
-            "--trusted-paths is Linux-only; no paths were verified"
-        ]))
+        Some(&serde_json::json!(["Run `--fs --trusted-paths` on Linux."]))
     );
 
     let _ = fs::remove_dir_all(&base);
@@ -287,12 +262,10 @@ mod linux_tests {
 
     use super::*;
 
-    const NARROWED_NOTE_LITERAL: &str = "trusted-paths (narrowed): does not yet inspect config file, \
-        read-tree, site/route roots, owner-dir, TLS certs/keys/CAs, keyd-auth-secret-file, \
-        acme-webroot, basic-auth, bot-auth, ai-publish keys, error-pages, \
-        upstream-tls, mcp-gateway, wasm-plugin, or non-rotating log paths";
+    const NARROWED_NOTE_LITERAL: &str =
+        "trusted-paths: selected socket, ACME, rotating-log and publish-store paths";
 
-    const TREE_WR_LITERAL: &str = "group or other writable (other accounts with search permission may be able to create or replace sockets)";
+    const TREE_WR_LITERAL: &str = "group or other writable";
 
     fn fs_magic_of(path: &str) -> Result<u32, std::io::Error> {
         let fd = rustix::fs::openat(
@@ -883,9 +856,8 @@ mod linux_tests {
             Some(
                 format!(
                     "ACME directory '{}': first untrusted component '{}' \
-                     (uid {euid}, mode 1777): missing component 'absent_acme' under a parent where \
-                     another account could create it, and if it is created later the permissions it \
-                     would inherit are not verified",
+                     (uid {euid}, mode 1777): missing component 'absent_acme' under a writable \
+                     parent, and check the owner and mode after creation",
                     missing_direct.display(),
                     sticky.display()
                 )
@@ -901,9 +873,8 @@ mod linux_tests {
             Some(
                 format!(
                     "rotating --log-file parent directory '{}': first untrusted component '{}' \
-                     (uid {euid}, mode 1777): missing component 'absent_mid' under a parent where \
-                     another account could create it, and if it is created later the permissions it \
-                     would inherit are not verified",
+                     (uid {euid}, mode 1777): missing component 'absent_mid' under a writable \
+                     parent, and check the owner and mode after creation",
                     missing_deep_dir.display(),
                     sticky.display()
                 )
@@ -1208,13 +1179,13 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_p2_verified_prefix_newline_sanitization_and_invalid_kdl_note() -> TestResult {
+    fn linux_verified_prefix_newline_sanitization_and_invalid_kdl_note() -> TestResult {
         if !require_local_root_fs(
-            "linux_p2_verified_prefix_newline_sanitization_and_invalid_kdl_note",
+            "linux_verified_prefix_newline_sanitization_and_invalid_kdl_note",
         )? {
             return Ok(());
         }
-        let base = make_temp_base("p2-notes")?;
+        let base = make_temp_base("prefix-notes")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let euid = rustix::process::geteuid().as_raw();
         let docroot = base.join("www");
@@ -1226,12 +1197,12 @@ mod linux_tests {
         }
         set_mode(&nl_dir, 0o775)?;
 
-        let cfg = base.join("p2.kdl");
+        let cfg = base.join("prefix.kdl");
         fs::write(
             &cfg,
             format!(
                 "server {{ listen \":443\"; tls {{ cert \"{}\"; key \"{}\" }} }}\n\
-                 site \"p2.example\" {{\n\
+                 site \"prefix.example\" {{\n\
                      root \"{}\"\n\
                      route \"*.php\" {{ fastcgi-pass \"unix:{}/pool.sock\" }}\n\
                  }}\n",
@@ -1250,7 +1221,7 @@ mod linux_tests {
             note_at(&ok_val, 2),
             Some(
                 format!(
-                    "trusted-paths: site 'p2.example' FastCGI Unix socket '{}/pool.sock': \
+                    "trusted-paths: site 'prefix.example' FastCGI Unix socket '{}/pool.sock': \
                      inspected existing prefix '{}' (stopped at 'pool.sock', not found by this lookup)",
                     trusted_parent.display(),
                     trusted_parent.display()
@@ -1294,7 +1265,7 @@ mod linux_tests {
         assert_eq!(
             bval.get("notes"),
             Some(&serde_json::json!([
-                "trusted-paths: configuration could not be loaded or is invalid; no paths were verified"
+                "Correct the configuration and rerun `--fs --trusted-paths`."
             ]))
         );
         let missing_cfg = base.join("does_not_exist.kdl");
@@ -1303,7 +1274,7 @@ mod linux_tests {
         assert_eq!(
             mval.get("notes"),
             Some(&serde_json::json!([
-                "trusted-paths: configuration could not be loaded or is invalid; no paths were verified"
+                "Correct the configuration and rerun `--fs --trusted-paths`."
             ]))
         );
 
@@ -1447,8 +1418,8 @@ mod linux_tests {
             Some(
                 format!(
                     "site 's0.example' FastCGI Unix socket '{}/p.sock': first untrusted component \
-                     '/proc' (uid 0, mode 0555): could not be verified on this filesystem \
-                     (filesystem 0x9fa0)",
+                     '/proc' (uid 0, mode 0555): inspect ownership and mode on the service \
+                     filesystem (filesystem 0x9fa0)",
                     proc_link.display()
                 )
                 .as_str()
@@ -1947,11 +1918,11 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_p1_1_keyd_leading_space_walks_trimmed_endpoint() -> TestResult {
+    fn linux_keyd_leading_space_walks_trimmed_endpoint() -> TestResult {
         // Since 0.1.8, leading or trailing whitespace in KDL `server.tls.keyd-socket` is
         // rejected at configuration load with E202 before `--trusted-paths` runs (runs on
         // all Linux filesystems, including overlayfs).
-        let base = make_temp_base("p1-keyd-space")?;
+        let base = make_temp_base("keyd-space")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let good_cwd = base.join("good_cwd");
@@ -2022,7 +1993,7 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_p1_3_overlayfs_root_reported_not_verified() -> TestResult {
+    fn linux_overlayfs_root_reports_w034() -> TestResult {
         let fd = rustix::fs::openat(
             rustix::fs::CWD,
             "/",
@@ -2034,11 +2005,11 @@ mod linux_tests {
         let magic = sf.f_type as u32;
         if magic != 0x794C_7630 {
             eprintln!(
-                "skipping linux_p1_3_overlayfs_root_reported_not_verified: / is 0x{magic:x}, not overlayfs"
+                "skipping linux_overlayfs_root_reports_w034: / is 0x{magic:x}, not overlayfs"
             );
             return Ok(());
         }
-        let base = make_temp_base("p1-overlay")?;
+        let base = make_temp_base("overlay")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let socks = base.join("socks");
@@ -2067,7 +2038,8 @@ mod linux_tests {
             Some(
                 format!(
                     "site 'ovl.example' FastCGI Unix socket '{}': first untrusted component '/' \
-                     (uid 0, mode 0755): could not be verified on this filesystem (filesystem 0x794c7630)",
+                     (uid 0, mode 0755): inspect ownership and mode on the service filesystem \
+                     (filesystem 0x794c7630)",
                     sock.display()
                 )
                 .as_str()
@@ -2078,8 +2050,8 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_p1_4_relative_paths_reported_not_verified() -> TestResult {
-        let base = make_temp_base("p1-rel")?;
+    fn linux_relative_paths_request_an_absolute_path() -> TestResult {
+        let base = make_temp_base("rel")?;
         let docroot = base.join("www");
         let good_cwd = base.join("good_cwd");
         let good_acme = good_cwd.join(".miraserve-acme");
@@ -2124,24 +2096,21 @@ mod linux_tests {
             ws.first().and_then(|w| jstr(w, "message")),
             Some(
                 "site 'rel.example' FastCGI Unix socket 'sockets/pool.sock': first untrusted \
-                 component 'sockets/pool.sock' (uid unknown, mode unknown): not verified: \
-                 relative path depends on the working directory of the server"
+                 component 'sockets/pool.sock' (uid unknown, mode unknown): use an absolute path"
             )
         );
         assert_eq!(
             ws.get(1).and_then(|w| jstr(w, "message")),
             Some(
                 "ACME directory '.miraserve-acme': first untrusted component '.miraserve-acme' \
-                 (uid unknown, mode unknown): not verified: relative path depends on the \
-                 working directory of the server"
+                 (uid unknown, mode unknown): use an absolute path"
             )
         );
         assert_eq!(
             ws.get(2).and_then(|w| jstr(w, "message")),
             Some(
                 "rotating --log-file parent directory 'app.log': first untrusted component \
-                 'app.log' (uid unknown, mode unknown): not verified: relative path depends on \
-                 the working directory of the server"
+                 'app.log' (uid unknown, mode unknown): use an absolute path"
             )
         );
 
@@ -2151,12 +2120,11 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_p1_5_wrong_leaf_types_reported_and_0660_socket_accepted() -> TestResult {
-        if !require_local_root_fs("linux_p1_5_wrong_leaf_types_reported_and_0660_socket_accepted")?
-        {
+    fn linux_wrong_leaf_types_reported_and_0660_socket_accepted() -> TestResult {
+        if !require_local_root_fs("linux_wrong_leaf_types_reported_and_0660_socket_accepted")? {
             return Ok(());
         }
-        let base = make_temp_base("p1-leaves")?;
+        let base = make_temp_base("leaves")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let euid = rustix::process::geteuid().as_raw();
         let docroot = base.join("www");
@@ -2303,8 +2271,8 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_p1_5_acme_dotdot_and_owner_rules() -> TestResult {
-        let base = make_temp_base("p1-acme")?;
+    fn linux_acme_dotdot_and_owner_rules() -> TestResult {
+        let base = make_temp_base("acme-owner")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let a_dir = base.join("a");
@@ -2368,7 +2336,7 @@ mod linux_tests {
         // 2. Root-owned 0700 ACME dir MUST fail when service uid is 1000 (or unknown),
         //    and uid-1000-owned 0700 ACME dir MUST pass when service uid is 1000!
         if rustix::process::geteuid().is_root()
-            && require_local_root_fs("linux_p1_5_acme_dotdot_and_owner_rules(owner)")?
+            && require_local_root_fs("linux_acme_dotdot_and_owner_rules(owner)")?
         {
             let root_cfg = base.join("acme_u1000.kdl");
             fs::write(
@@ -2430,7 +2398,7 @@ mod linux_tests {
                 Some(
                     format!(
                         "ACME directory '{}': first untrusted component '{}' \
-                         (uid 0, mode 0700): not verified: service uid is unknown; cannot verify ACME directory owner",
+                         (uid 0, mode 0700): service uid is unknown. Run as the configured service account",
                         state_dir.display(),
                         state_dir.display()
                     )
@@ -2468,23 +2436,23 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_p1_6_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails() -> TestResult {
+    fn linux_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails() -> TestResult {
         use rustix::fs::{AtFlags, CWD, Gid, Uid, chown, chownat};
         use std::os::unix::fs::symlink;
 
         if !rustix::process::geteuid().is_root() {
             eprintln!(
-                "skipping linux_p1_6_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails: requires root"
+                "skipping linux_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails: requires root"
             );
             return Ok(());
         }
         if !require_local_root_fs(
-            "linux_p1_6_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails",
+            "linux_sticky_symlink_uses_service_uid_and_unknown_service_uid_fails",
         )? {
             return Ok(());
         }
 
-        let base = make_temp_base("p1-sticky-sym")?;
+        let base = make_temp_base("sticky-sym")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let sock_dir = base.join("socks");
@@ -2592,7 +2560,7 @@ mod linux_tests {
                 format!(
                     "site 'u.example' FastCGI Unix socket '{}': first untrusted component '{}' \
                      (uid 0, mode 0777): symbolic link whose own parent or target chain is untrusted \
-                     (not verified: service uid is unknown in sticky world-writable directory)",
+                     (service uid is unknown for this sticky directory)",
                     root_sym_in_root.display(),
                     root_sym_in_root.display()
                 )
@@ -2607,7 +2575,7 @@ mod linux_tests {
     #[test]
     #[ignore = "requires non-root (euid != 0) and an accepted local POSIX filesystem at / and /tmp; run with --ignored as uid 1000 in a tmpfs chroot or on a local-fs host"]
     #[allow(clippy::too_many_lines)]
-    fn linux_c1_service_uid_mismatch_uses_configured_uid_and_reports_not_verified() -> TestResult {
+    fn linux_service_uid_mismatch_reports_w034() -> TestResult {
         let euid = rustix::process::geteuid().as_raw();
         assert_ne!(
             euid, 0,
@@ -2616,7 +2584,7 @@ mod linux_tests {
         assert_local_root_fs()?;
 
         let other_uid = if euid == 1000 { 1001 } else { 1000 };
-        let base = make_temp_base("c1-mismatch")?;
+        let base = make_temp_base("uid-mismatch")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let pool_dir = base.join("pool");
@@ -2628,7 +2596,7 @@ mod linux_tests {
         let _listener = UnixListener::bind(&sock)?;
         set_mode(&sock, 0o660)?;
 
-        let cfg = base.join("c1.kdl");
+        let cfg = base.join("uid-mismatch.kdl");
         fs::write(
             &cfg,
             format!(
@@ -2637,10 +2605,10 @@ mod linux_tests {
                      tls {{ cert \"{}\"; key \"{}\" }}\n\
                      sandbox {{ user \"{other_uid}\" }}\n\
                  }}\n\
-                 site \"c1.example\" {{\n\
+                 site \"uid-mismatch.example\" {{\n\
                      root \"{}\"\n\
                      route \"/owned/*\" {{ fastcgi-pass \"unix:{}\" }}\n\
-                     route \"/root/*\" {{ fastcgi-pass \"unix:/ms-tp-c1-nonexistent.sock\" }}\n\
+                     route \"/root/*\" {{ fastcgi-pass \"unix:/ms-tp-uid-mismatch-nonexistent.sock\" }}\n\
                  }}\n",
                 kdl_escape_path(&cert),
                 kdl_escape_path(&key),
@@ -2654,7 +2622,7 @@ mod linux_tests {
         assert_eq!(
             ws.len(),
             3,
-            "expected owner-not-trusted + two per-path not-verified W034s: {ws:#?}"
+            "expected owner-not-trusted and two per-path mismatch W034 warnings: {ws:#?}"
         );
         assert_eq!(
             code,
@@ -2685,7 +2653,7 @@ mod linux_tests {
             ws.first().and_then(|w| jstr(w, "message")),
             Some(
                 format!(
-                    "site 'c1.example' FastCGI Unix socket '{}': first untrusted component '{}' \
+                    "site 'uid-mismatch.example' FastCGI Unix socket '{}': first untrusted component '{}' \
                      (uid {euid}, mode 0750): owner not trusted",
                     sock.display(),
                     base.display()
@@ -2701,7 +2669,7 @@ mod linux_tests {
             ws.get(1).and_then(|w| jstr(w, "message")),
             Some(
                 format!(
-                    "site 'c1.example' FastCGI Unix socket '{}': not verified: checked as uid {euid} \
+                    "site 'uid-mismatch.example' FastCGI Unix socket '{}': checked as uid {euid} \
                      but the configured service account is uid {other_uid}",
                     sock.display(),
                 )
@@ -2716,8 +2684,8 @@ mod linux_tests {
             ws.get(2).and_then(|w| jstr(w, "message")),
             Some(
                 format!(
-                    "site 'c1.example' FastCGI Unix socket '/ms-tp-c1-nonexistent.sock': \
-                     not verified: checked as uid {euid} but the configured service account is uid \
+                    "site 'uid-mismatch.example' FastCGI Unix socket '/ms-tp-uid-mismatch-nonexistent.sock': \
+                     checked as uid {euid} but the configured service account is uid \
                      {other_uid}"
                 )
                 .as_str()
@@ -2730,13 +2698,13 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_c2_cli_sourced_paths_have_no_kdl_location_and_documented_keys() -> TestResult {
+    fn linux_cli_sourced_paths_have_no_kdl_location_and_documented_keys() -> TestResult {
         if !require_local_root_fs(
-            "linux_c2_cli_sourced_paths_have_no_kdl_location_and_documented_keys",
+            "linux_cli_sourced_paths_have_no_kdl_location_and_documented_keys",
         )? {
             return Ok(());
         }
-        let base = make_temp_base("c2-cli-loc")?;
+        let base = make_temp_base("cli-path-loc")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let docroot = base.join("www");
         let bad = base.join("bad");
@@ -2749,7 +2717,7 @@ mod linux_tests {
 
         // Explicit `server` and `server.tls` blocks exist in KDL; CLI-sourced warnings MUST NOT
         // inherit their source spans via `location_for` fallback.
-        let cfg = base.join("c2.kdl");
+        let cfg = base.join("cli-path.kdl");
         fs::write(
             &cfg,
             format!(
@@ -2757,7 +2725,7 @@ mod linux_tests {
                      listen \":443\"\n\
                      tls {{ cert \"{}\"; key \"{}\" }}\n\
                  }}\n\
-                 site \"c2.example\" {{\n\
+                 site \"cli-path.example\" {{\n\
                      root \"{}\"\n\
                      route \"*.php\" {{ fastcgi-pass \"unix:{}\" }}\n\
                  }}\n",
@@ -2816,7 +2784,7 @@ mod linux_tests {
 
         // Even when KDL contains `server.tls.acme`, `--acme-dir` is CLI-sourced -> no location;
         // without `--acme-dir`, default `.miraserve-acme` is triggered by KDL -> has location.
-        let acme_cfg = base.join("c2_acme.kdl");
+        let acme_cfg = base.join("cli-path-acme.kdl");
         fs::write(
             &acme_cfg,
             format!(
@@ -2824,7 +2792,7 @@ mod linux_tests {
                      listen \":443\"\n\
                      tls {{ acme {{ email \"ops@example.com\"; challenge \"tls-alpn-01\" }} }}\n\
                  }}\n\
-                 site \"c2a.example\" {{ root \"{}\" }}\n",
+                 site \"cli-acme.example\" {{ root \"{}\" }}\n",
                 kdl_escape_path(&docroot),
             ),
         )?;
@@ -2865,8 +2833,8 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_point2_fastcgi_untrimmed_and_socket_tree_trailing_slash_match_runtime() -> TestResult {
-        let base = make_temp_base("p2-runtime-match")?;
+    fn linux_fastcgi_path_whitespace_and_socket_tree_trailing_slash() -> TestResult {
+        let base = make_temp_base("runtime-match")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let euid = rustix::process::geteuid().as_raw();
         let docroot = base.join("www");
@@ -2970,9 +2938,7 @@ mod linux_tests {
         );
 
         // 2. Clean `socket-tree` trailing slash continues to load and match runtime normalization.
-        if require_local_root_fs(
-            "linux_point2_fastcgi_untrimmed_and_socket_tree_trailing_slash_match_runtime",
-        )? {
+        if require_local_root_fs("linux_fastcgi_path_whitespace_and_socket_tree_trailing_slash")? {
             let cfg = base.join("rt.kdl");
             fs::write(
                 &cfg,
@@ -3020,15 +2986,15 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_small2_missing_created_dirs_and_non_utf8_components() -> TestResult {
+    fn linux_missing_created_dirs_and_non_utf8_components() -> TestResult {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt as _;
         use std::os::unix::fs::symlink;
 
-        if !require_local_root_fs("linux_small2_missing_created_dirs_and_non_utf8_components")? {
+        if !require_local_root_fs("linux_missing_created_dirs_and_non_utf8_components")? {
             return Ok(());
         }
-        let base = make_temp_base("small2")?;
+        let base = make_temp_base("missing-nonutf8")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let euid = rustix::process::geteuid().as_raw();
         let docroot = base.join("www");
@@ -3049,7 +3015,7 @@ mod linux_tests {
         let miss_acme_mid = trusted.join("new_acme/state");
         let miss_acme_leaf = trusted.join("absent_acme");
 
-        let cfg = base.join("small2_missing.kdl");
+        let cfg = base.join("missing_dirs.kdl");
         fs::write(
             &cfg,
             format!(
@@ -3071,8 +3037,7 @@ mod linux_tests {
             ),
         )?;
 
-        let reason =
-            "not found; if it is created later the permissions it would inherit are not verified";
+        let reason = "not found; check the owner and mode after creation";
         let (_code, val) = run_json(
             &[
                 "--fs",
@@ -3289,11 +3254,11 @@ mod linux_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn linux_small3_missing_dirs_all_classes_and_sticky_reason() -> TestResult {
-        if !require_local_root_fs("linux_small3_missing_dirs_all_classes_and_sticky_reason")? {
+    fn linux_missing_dirs_all_classes_and_sticky_reason() -> TestResult {
+        if !require_local_root_fs("linux_missing_dirs_all_classes_and_sticky_reason")? {
             return Ok(());
         }
-        let base = make_temp_base("small3")?;
+        let base = make_temp_base("missing-classes")?;
         let (cert, key) = gen_dev_cert(&base)?;
         let euid = rustix::process::geteuid().as_raw();
         let docroot = base.join("www");
@@ -3318,7 +3283,7 @@ mod linux_tests {
         let keyd_miss_mid = trusted.join("miss_keyd/keyd.sock");
         let sticky_miss_tree = sticky.join("miss_tree/sub");
 
-        let cfg = base.join("small3.kdl");
+        let cfg = base.join("missing_classes.kdl");
         fs::write(
             &cfg,
             format!(
@@ -3327,7 +3292,7 @@ mod linux_tests {
                      tls {{ key-isolation \"split-daemon\"; keyd-socket \"{}\"; cert \"{}\"; key \"{}\" }}\n\
                      sandbox {{ socket-tree \"{}\" \"{}\" }}\n\
                  }}\n\
-                 site \"s3.example\" {{\n\
+                 site \"missing.example\" {{\n\
                      root \"{}\"\n\
                      route \"/mid/*\" {{ fastcgi-pass \"unix:{}\" }}\n\
                      route \"/slash/*\" {{ fastcgi-pass \"unix:{}\" }}\n\
@@ -3345,8 +3310,7 @@ mod linux_tests {
             ),
         )?;
 
-        let reason =
-            "not found; if it is created later the permissions it would inherit are not verified";
+        let reason = "not found; check the owner and mode after creation";
         let (_code, val) = run_json(
             &[
                 "--fs",
@@ -3383,9 +3347,8 @@ mod linux_tests {
             Some(
                 format!(
                     "server.sandbox socket-tree root '{}': first untrusted component '{}' \
-                     (uid {euid}, mode 1777): missing component 'miss_tree' under a parent where \
-                     another account could create it, and if it is created later the permissions it \
-                     would inherit are not verified",
+                     (uid {euid}, mode 1777): missing component 'miss_tree' under a writable \
+                     parent, and check the owner and mode after creation",
                     sticky_miss_tree.display(),
                     sticky.display(),
                 )
@@ -3400,7 +3363,7 @@ mod linux_tests {
             ws.get(2).and_then(|w| jstr(w, "message")),
             Some(
                 format!(
-                    "site 's3.example' FastCGI Unix socket '{}': first untrusted component '{}' \
+                    "site 'missing.example' FastCGI Unix socket '{}': first untrusted component '{}' \
                      (uid unknown, mode unknown): {reason}",
                     fcgi_miss_mid.display(),
                     trusted.join("miss_fcgi").display(),
@@ -3416,7 +3379,7 @@ mod linux_tests {
             ws.get(3).and_then(|w| jstr(w, "message")),
             Some(
                 format!(
-                    "site 's3.example' FastCGI Unix socket '{fcgi_trailing_slash}': first untrusted \
+                    "site 'missing.example' FastCGI Unix socket '{fcgi_trailing_slash}': first untrusted \
                      component '{}' (uid unknown, mode unknown): {reason}",
                     trusted.join("trailing.sock").display(),
                 )
@@ -3444,7 +3407,7 @@ mod linux_tests {
             note_at(&val, 2),
             Some(
                 format!(
-                    "trusted-paths: site 's3.example' FastCGI Unix socket '{}': inspected existing \
+                    "trusted-paths: site 'missing.example' FastCGI Unix socket '{}': inspected existing \
                      prefix '{}' (stopped at 'unbound.sock', not found by this lookup)",
                     fcgi_unbound_ok.display(),
                     trusted.display(),
