@@ -3208,13 +3208,7 @@ fn is_apache_inert_directive(lower: &str, args: &[String]) -> bool {
         return true;
     }
     if lower == "requestheader" {
-        // A request-header rule is inert only when MiraServe's proxy sends that exact result:
-        // - `set X-Forwarded-Proto "https"` (or the request scheme): the proxy always sets the
-        //   client scheme, and it only proxies HTTPS requests;
-        // - `unset Forwarded`: the proxy always removes it.
-        // Everything else is a blocker, including rules on forwarding headers whose result
-        // differs (`unset X-Forwarded-Host` while the proxy adds it, `set X-Forwarded-Port`
-        // which the proxy never sends) and every identity header the upstream may trust.
+        // Classify the supported `RequestHeader` action, name, and value combinations.
         let action = args.first().map(|a| a.to_ascii_lowercase());
         let header = args.get(1).map(|h| h.to_ascii_lowercase());
         let value = args.get(2).map_or("", |v| v.trim_matches(['"', '\'']));

@@ -5077,7 +5077,7 @@ site "bounded.example.test" {{
         ),
     )?;
 
-    // 1. Plain `miraserve check` (NO `--fs`): prints enabled note ONLY, never touches filesystem.
+    // 1. Plain `miraserve check` (NO `--fs`): prints enabled note ONLY.
     let no_fs = Command::new(miraserve_bin())
         .args(["check", "--dev-tls", "--format", "json"])
         .arg(&cfg_path)

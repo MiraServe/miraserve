@@ -88,8 +88,7 @@ async fn off_by_default_sees_every_change_on_very_next_request() -> TestResult {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn cached_file_touches_no_disk_inside_window_and_fixed_deadline_does_not_extend() -> TestResult
-{
+async fn cached_file_is_served_until_the_original_deadline() -> TestResult {
     let root = temp_root("fixed-deadline")?;
     let file = root.join("hello.txt");
     fs::write(&file, b"hello cached world")?;
@@ -112,7 +111,7 @@ async fn cached_file_touches_no_disk_inside_window_and_fixed_deadline_does_not_e
     // Delete the file from disk immediately after fill.
     fs::remove_file(&file)?;
 
-    // t = 500ms: cache hit serves the same bytes without touching disk.
+    // t = 500ms: cache hit serves the same bytes.
     clock.advance(Duration::from_millis(500));
     let r2 = server
         .serve_canonical(&Method::GET, "/hello.txt", &HeaderMap::new())
@@ -475,7 +474,7 @@ async fn representations_head_304_range_threshold_and_non_cacheable() -> TestRes
     );
     assert_eq!(read_body(hit_empty).await?, b"");
 
-    // HEAD after GET shares the entry (exact headers, empty body, zero disk access).
+    // HEAD after GET shares the entry (matching encoding, length and ETag, empty body).
     let head_br = server
         .serve_canonical(&Method::HEAD, "/app.js", &h_br)
         .await;

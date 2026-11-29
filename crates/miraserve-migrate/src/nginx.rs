@@ -273,12 +273,7 @@ struct ProxyHeaderOutcome {
 /// by MiraServe's reverse proxy, checking the VALUE each header would carry to the backend.
 ///
 /// Returns the outcome when every rule is reproduced, or `Err((line, label))` naming the first
-/// rule that is not. What the runtime sends (`miraserve-proxy`, `apply_forwarded_headers`):
-/// - `Host`: the upstream's own authority, or the client's host with `preserve-host #true`;
-/// - `X-Forwarded-For` and `X-Real-IP`: the client address;
-/// - `X-Forwarded-Proto`: the client scheme; `X-Forwarded-Host`: the client's host;
-/// - `Forwarded` and `X-Forwarded-Port`: removed, never sent;
-/// - the WebSocket `Upgrade`/`Connection` pair on a valid upgrade, unless `allow-upgrades #false`.
+/// rule that is not.
 ///
 /// Anything else, including an identity header the source blanks or overwrites and a `Host`
 /// pinned to a fixed name, withholds the location.

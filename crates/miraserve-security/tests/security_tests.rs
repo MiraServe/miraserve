@@ -230,11 +230,11 @@ fn wordpress_hardened_preset_blocks_disallowed_paths_and_rate_limits_wp_login() 
         }
     ));
 
-    // PHP execution in uploads blocked (including case/URL encoding evasion!)
+    // Check PHP path variants in uploads and includes.
     for peer_upload in [
-        "/wp-content/uploads/2026/shell.php",
-        "/wp-content/uploads/2026/shell.PHP",
-        "/wp-content/uploads/backdoor.phtml",
+        "/wp-content/uploads/2026/entry.php",
+        "/wp-content/uploads/2026/entry.PHP",
+        "/wp-content/uploads/resource.phtml",
         "/wp-includes/peer.php",
     ] {
         assert!(matches!(
@@ -332,15 +332,15 @@ async fn bounded_body_times_out_an_idle_peer() -> TestResult {
 }
 
 #[test]
-fn presets_block_slash_and_pathinfo_evasions_and_gcra_hardening() -> TestResult {
-    // 1. WordPress preset canonicalization evasions blocked
+fn preset_path_variants_and_gcra_key_cases() -> TestResult {
+    // Check WordPress preset path variants.
     let wp = SitePresetGuard::new(SitePreset::WordpressHardened);
     let ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)));
     let headers = HeaderMap::new();
     for peer in [
-        "//wp-content/uploads/shell.php",
-        "/wp-content/uploads/shell.php/",
-        "/wp-content/uploads/shell.php/extra",
+        "//wp-content/uploads/entry.php",
+        "/wp-content/uploads/entry.php/",
+        "/wp-content/uploads/entry.php/extra",
         "/xmlrpc.php/",
         "/xmlrpc.php/a.php",
     ] {

@@ -427,7 +427,7 @@ fn apache_conditionals_handlers_and_unknown_directives_fail_closed() {
             "<IfModule mod_alias.c>\nServerAlias other.test\n</IfModule>".to_owned(),
         ),
         (
-            "RequestHeader unset X-Forwarded-Host while the proxy adds it back",
+            "RequestHeader unset X-Forwarded-Host",
             "RequestHeader unset X-Forwarded-Host\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (

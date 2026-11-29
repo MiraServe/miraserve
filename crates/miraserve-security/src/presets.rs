@@ -146,7 +146,7 @@ impl SitePresetGuard {
             };
         }
 
-        // 5. Block PHP execution inside writable upload & includes directories (webshell defense),
+        // 5. Block PHP execution inside writable upload & includes directories,
         //    even with duplicate slashes (//wp-content/uploads/...), subdirectory WordPress installs
         //    (/blog/wp-content/uploads/...), or trailing PATH_INFO.
         let in_uploads_or_includes = segments

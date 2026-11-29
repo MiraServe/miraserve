@@ -901,7 +901,7 @@ pub(crate) mod win {
     pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0000_0400;
 }
 
-/// Identity of a path probed with an attributes-only open (never blocks or locks anything).
+/// Identity of a path probed with an attributes-only open.
 #[cfg(windows)]
 struct WindowsIdentity {
     volume: u64,

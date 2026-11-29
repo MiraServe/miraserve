@@ -1,7 +1,5 @@
 //! Full-stack Milestone 2 end-to-end test:
-//! Live HTTPS WordPress site (`preset "wordpress-hardened"` + `try-files` + pure-Rust FastCGI),
-//! verifying permalink rewrite -> PHP-FPM execution, upload webshell & xmlrpc.php blocking
-//! before PHP-FPM, dotfile denial, and `wp-login.php` GCRA rate limiting.
+//! Exercises WordPress-style routing, preset responses and rate limiting over HTTPS with a mock FastCGI backend.
 
 use std::collections::HashMap;
 use std::fs;
@@ -142,7 +140,7 @@ async fn live_wordpress_hardened_fastcgi_and_rate_limiting() -> TestResult {
     )?;
     fs::create_dir_all(docroot.path.join("uploads"))?;
     fs::write(docroot.path.join("uploads/photo.jpg"), b"JPEGDATA")?;
-    // Real WordPress `/wp-admin/index.php` AND uploaded `/wp-content/uploads/index.php`
+    // WordPress `/wp-admin/index.php` AND uploaded `/wp-content/uploads/index.php`
     fs::create_dir_all(docroot.path.join("wp-admin"))?;
     fs::write(
         docroot.path.join("wp-admin/index.php"),
@@ -264,7 +262,7 @@ site "static-only-index-php.example.test" {{
         let _ = conn.await;
     });
 
-    // 1. Static asset hits cap-std directly (PHP-FPM untouched)
+    // 1. Static asset hits cap-std directly (mock FastCGI backend untouched)
     let css_resp = sender
         .send_request(
             Request::builder()
@@ -280,22 +278,22 @@ site "static-only-index-php.example.test" {{
     );
     assert_eq!(fpm_hits.load(Ordering::Acquire), 0);
 
-    // 2. Restricted paths MUST be blocked by wordpress-hardened BEFORE PHP-FPM!
+    // 2. Restricted paths MUST be blocked by wordpress-hardened BEFORE the mock FastCGI backend!
     for (peer_path, expected_status) in [
         ("/xmlrpc.php", StatusCode::FORBIDDEN),
         (
-            "/wp-content/uploads/2026/webshell.php",
+            "/wp-content/uploads/2026/resource.php",
             StatusCode::FORBIDDEN,
         ),
         (
-            "//wp-content/uploads/2026/webshell.php",
+            "//wp-content/uploads/2026/resource.php",
             StatusCode::FORBIDDEN,
         ),
         (
-            "/wp-content//uploads/2026/webshell.php",
+            "/wp-content//uploads/2026/resource.php",
             StatusCode::FORBIDDEN,
         ),
-        ("/blog/wp-content/uploads/shell.php", StatusCode::FORBIDDEN),
+        ("/blog/wp-content/uploads/entry.php", StatusCode::FORBIDDEN),
         ("/wp-includes/peer.php", StatusCode::FORBIDDEN),
         ("/uploads/photo.jpg/peer.php", StatusCode::NOT_FOUND),
         ("/.env", StatusCode::NOT_FOUND),
@@ -323,7 +321,7 @@ site "static-only-index-php.example.test" {{
     assert_eq!(
         fpm_hits.load(Ordering::Acquire),
         0,
-        "blocked WordPress paths must not invoke PHP-FPM"
+        "blocked WordPress paths must not invoke the mock FastCGI backend"
     );
 
     // 3. WordPress pretty permalink (GET and POST REST API) hits try-files -> *.php FastCGI
@@ -366,7 +364,7 @@ site "static-only-index-php.example.test" {{
     );
     assert_eq!(fpm_hits.load(Ordering::Acquire), 2);
 
-    // 3b. `GET /wp-admin/` MUST execute `/wp-admin/index.php` via FastCGI (NOT root
+    // 3b. `GET /wp-admin/` routes `/wp-admin/index.php` to the mock FastCGI backend (NOT root
     //     `/index.php` and NEVER static PHP source!), while `GET /wp-content/uploads/` with an
     //     uploaded `index.php` MUST STILL be blocked 403 by `wordpress-hardened` preset!
     let wp_admin_resp = sender
@@ -403,7 +401,7 @@ site "static-only-index-php.example.test" {{
     assert_eq!(
         fpm_hits.load(Ordering::Acquire),
         3,
-        "blocked uploads/index.php must not invoke PHP-FPM"
+        "blocked uploads/index.php must not invoke the mock FastCGI backend"
     );
 
     // 3c. `GET /wp-admin` without trailing slash returns 301 -> `/wp-admin/`!
@@ -424,7 +422,7 @@ site "static-only-index-php.example.test" {{
         Some("/wp-admin/?page=settings")
     );
 
-    // 3d. `POST /wp-admin/` executes `/wp-admin/index.php` via PHP-FPM, while
+    // 3d. `POST /wp-admin/` routes `/wp-admin/index.php` to the mock FastCGI backend, while
     //     `POST /wp-content/uploads/` is STILL blocked 403 by `wordpress-hardened`!
     let wp_admin_post = sender
         .send_request(
@@ -496,7 +494,7 @@ site "static-only-index-php.example.test" {{
 
     // 5. Static directory `index "index.php"` with and without a FastCGI route (Live HTTPS):
     //    - On a site WITH a `*.php` FastCGI route, `static { index "index.php" }` uses the
-    //      unified directory-index resolver to execute `index.php` via PHP-FPM on `/` and `/sub/`
+    //      unified directory-index resolver and routes `index.php` to the mock FastCGI backend on `/` and `/sub/`
     //      (and 301 redirects `/sub` -> `/sub/`), without returning `TOP_SECRET_PHP_SOURCE`.
     //    - On a static-only site WITHOUT a `*.php` FastCGI route, `static { index "index.php" }`
     //      rejects `/`, `/sub`, and `/sub/` with 404 Not Found, without returning PHP source.

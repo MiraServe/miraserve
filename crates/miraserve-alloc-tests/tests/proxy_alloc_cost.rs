@@ -14,9 +14,9 @@
 //!   or upstream allocations are included.
 //! - Each scenario warms up first (`WARMUP_REQS = 256` requests), then measures two run lengths
 //!   (`SHORT_REQS = 100` and `LONG_REQS = 500`) on the same already-warmed connection(s), waiting
-//!   after each window until `TelemetryRegistry` confirms all requests finished
-//!   `AccessLogBody::drop` / socket flush. Taking `(long - short) / (LONG_REQS - SHORT_REQS)`
-//!   cancels out any residual setup or constant per-window noise.
+//!   after each window for the HTTP request counter to reach its expected total. Per-request
+//!   estimates use the difference between the two measured totals and the difference in request
+//!   counts.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

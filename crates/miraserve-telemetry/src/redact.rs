@@ -1,8 +1,4 @@
-//! Secret-redacting access and audit log sanitizer (Threat Model T1 / T6).
-//!
-//! Ensures bearer tokens, cookies, API keys, sensitive query parameters, and control
-//! characters are stripped or escaped before structured access or audit logs ever reach
-//! stdout, disk, or OTLP collectors.
+//! Request-target and header sanitizers for structured logs.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -449,7 +445,7 @@ pub fn sanitize_headers_for_log(headers: &HeaderMap, redact: bool) -> BTreeMap<S
     out
 }
 
-/// Structured HTTP access log record with automatic secret redaction.
+/// Structured HTTP access log record with configurable redaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessLogRecord {
     /// HTTP method (`GET`, `POST`, etc.).

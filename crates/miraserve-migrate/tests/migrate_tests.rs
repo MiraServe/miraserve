@@ -1806,7 +1806,7 @@ extprocessor lsphp83 {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn importers_acl_scope_and_nesting_regressions() -> TestResult {
-    // Check the PHP migration items for these Apache fixtures.
+    // Both Apache PHP fixtures must return `AllRoutesBlockedBySecurity`.
     let apache_mod_php = r"
 <VirtualHost *:80>
     ServerName shop.example.com
@@ -1831,7 +1831,7 @@ fn importers_acl_scope_and_nesting_regressions() -> TestResult {
         Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
     ));
 
-    // Nginx `location ~ \.(php|phtml)$ { fastcgi_pass ...; }` now translates `*.php` + note!
+    // Check that this Nginx PHP extension fixture emits a `*.php` route.
     let nginx_php_phtml = r"
 server {
     listen 443 ssl;
@@ -2585,11 +2585,11 @@ server {
         );
     }
     let blocked_upload = site
-        .match_route("/wp-content/uploads/shell.php")
+        .match_route("/wp-content/uploads/entry.php")
         .ok_or("missing fallback route")?;
     assert!(
         !matches!(blocked_upload.handler, RouteHandler::FastCgi(_)),
-        "/wp-content/uploads/shell.php must NOT reach FastCGI, got {blocked_upload:?}"
+        "/wp-content/uploads/entry.php must NOT reach FastCGI, got {blocked_upload:?}"
     );
 
     // Complex Nginx PHP regex fails closed.
@@ -2834,8 +2834,7 @@ server {
     Ok(())
 }
 
-/// Importing a Unix FIFO directly or via `include conf.d/*.conf;` must fail immediately
-/// instead of blocking forever in `File::open`.
+/// Checks errors and elapsed time for direct and included FIFO imports.
 #[cfg(unix)]
 #[test]
 fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {

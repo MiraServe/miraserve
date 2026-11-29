@@ -2129,9 +2129,9 @@ impl ValidatorCtx<'_> {
         if !tel.redact_logs {
             self.warn(
                 "W013",
-                "automatic secret redaction in access/audit logs is disabled",
+                "access-log redaction is disabled",
                 "server.telemetry.redact-logs",
-                Some("Set redact-logs #true to redact credentials in log output."),
+                Some("Set redact-logs #true to enable access-log redaction."),
             );
         }
     }
