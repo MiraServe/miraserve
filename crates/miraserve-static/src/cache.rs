@@ -1586,7 +1586,7 @@ impl FileCache {
     }
 
     /// Bounded opportunistic sweep on budget pressure: inspects **at most one** non-empty shard
-    /// (chosen in O(1) from the 64-bit occupancy mask) and **at most `*remaining`** entries
+    /// (chosen from the 64-bit occupancy mask) and **at most `*remaining`** entries
     /// within it, decrementing `*remaining` so the whole request examines at most
     /// [`PRESSURE_SWEEP_MAX_ENTRIES`] (32) entries in total.
     fn sweep_pressure_one_shard(

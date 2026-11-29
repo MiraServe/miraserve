@@ -118,7 +118,7 @@ pub struct CompiledRouter {
     secret_files: Arc<[(u64, u64)]>,
     /// Generation-scoped opt-in static file cache (`None` when disabled everywhere or unused).
     file_cache: Option<Arc<miraserve_static::FileCache>>,
-    /// Cached boolean mirror of `file_cache.is_some()` for O(1) ACME-probe gating.
+    /// Cached boolean mirror of `file_cache.is_some()` for ACME-probe gating.
     has_file_cache: bool,
 }
 
@@ -1405,8 +1405,8 @@ fn redirect_tokens(template: &str) -> Vec<RedirectToken<'_>> {
 /// - fragment: copied, with placeholders percent-encoded.
 ///
 /// Config validation checks that a host in the template is literal and followed by `/`,
-/// `{path}`, `{uri}` or nothing. A relative template may be `/` alone. If a second character is
-/// present, it must be a literal path character.
+/// `{path}`, `{uri}` or nothing. A relative template may be `/` alone. Its second character, if
+/// present, cannot be `/` or `{`.
 fn expand_redirect_target(
     template: &str,
     route_prefix: &str,
@@ -5590,8 +5590,7 @@ fn compile_site(
     if let Some(srv) = default_static.as_mut() {
         srv.set_extra_response_headers(default_static_extra_headers);
     }
-    // Compute the site-wide maximum rule-key contribution ONCE (O(routes) instead of recomputing
-    // across all routes inside every `try-files` route) and combine with each route's policy.
+    // Compute the site-wide maximum rule-key contribution ONCE and combine with each route's policy.
     let max_try_files_rule_keys = if routes
         .iter()
         .any(|r| matches!(r.handler, CompiledHandler::TryFiles { .. }))
@@ -8665,7 +8664,7 @@ fn has_integrity_digest_headers(headers: &HeaderMap) -> bool {
     })
 }
 
-/// A single field line is stored as `HeaderValue`. Multiple lines are joined in a `String`.
+/// One retained field value is stored as `HeaderValue`. Multiple retained values are joined in a `String`.
 #[derive(Debug, Clone)]
 enum CombinedAcceptEncoding {
     Single(HeaderValue),
@@ -8684,7 +8683,7 @@ impl std::ops::Deref for CombinedAcceptEncoding {
 }
 
 /// Combines all valid UTF-8 `Accept-Encoding` field lines in order separated by `", "`
-/// (RFC 9110 §5.2), avoiding constructing a `String` in the common zero- or single-header case.
+/// (RFC 9110 §5.2).
 fn combined_accept_encoding(headers: &HeaderMap) -> Option<CombinedAcceptEncoding> {
     let mut iter = headers
         .get_all(ACCEPT_ENCODING)

@@ -242,7 +242,7 @@ impl Drop for ConnectingGuard {
 #[derive(Debug)]
 pub struct BackendPool {
     backends: Vec<Arc<Backend>>,
-    /// Weighted index schedule for O(1) weighted round-robin / random selection.
+    /// Weighted index schedule for weighted round-robin / random selection.
     weighted_slots: Vec<usize>,
     policy: LoadBalancePolicy,
     rr_cursor: AtomicUsize,

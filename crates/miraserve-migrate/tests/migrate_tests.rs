@@ -1458,7 +1458,7 @@ fn importers_acl_bind_and_proxy_regressions() -> TestResult {
     }
 
     // Multiple sites under one global `<Directory /var/www>` restriction emit one
-    // downgrade (not quadratic per-site clones!).
+    // downgrade.
     let apache_multi_site = r"
 <Directory /var/www>
     Require valid-user
@@ -1904,7 +1904,7 @@ server {
         laravel_insecure.kdl
     );
 
-    // --- Untranslated security headers (CSP) must fail closed across Nginx, Caddy, Apache ---
+    // Check CSP migration items for Nginx, Caddy and Apache.
     let nginx_csp = r#"
 server {
     listen 443 ssl;
@@ -2464,7 +2464,7 @@ context /secret {
     assert_eq!(rep_bom.source_format, SourceFormat::Nginx);
     assert_eq!(rep_bom.migrated_sites, 1);
 
-    // O(1) bind dedup: 20,000 duplicate `listen` directives must complete well under 2 seconds!
+    // Check the elapsed time for 20,000 listen directives.
     let mut big_nginx =
         String::from("server {\n  server_name perf.example.com;\n  root /var/www/perf;\n");
     for i in 0..20_000_u32 {
@@ -2478,7 +2478,7 @@ context /secret {
     assert_eq!(rep_perf.migrated_sites, 1);
     assert!(
         elapsed < std::time::Duration::from_secs(2),
-        "20k binds must complete in O(N) (<2s), took {elapsed:?}"
+        "20k binds exceeded the test threshold: {elapsed:?}"
     );
 
     Ok(())

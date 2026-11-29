@@ -613,7 +613,7 @@ fn has_aws_access_key(text: &str) -> bool {
     false
 }
 
-/// Owned element name returned by [`HtmlDomSink::elem_name`] (O(1) interned `QualName` clone;
+/// Owned element name returned by [`HtmlDomSink::elem_name`] (interned `QualName` clone;
 /// avoids holding any `RefCell` borrow across `html5ever` callbacks).
 #[derive(Debug)]
 struct OwnedElemName(QualName);
@@ -648,8 +648,7 @@ impl ParsedAttr {
     }
 }
 
-/// Arena node with O(1) intrusive doubly-linked sibling pointers (avoiding quadratic
-/// `Vec::position()` / `Vec::remove()` / `Vec::insert()` foster-parenting scans).
+/// Arena node with intrusive doubly-linked sibling pointers.
 struct DomNode {
     parent: Option<NodeId>,
     first_child: Option<NodeId>,
@@ -755,7 +754,7 @@ impl ArenaState {
         id
     }
 
-    /// O(1) unlink from parent's doubly-linked child list.
+    /// Unlink from parent's doubly-linked child list.
     fn detach(&mut self, target: NodeId) {
         let Some((old_parent, prev, next)) = self.nodes.get_mut(target).and_then(|n| {
             let p = n.parent.take()?;
@@ -791,7 +790,7 @@ impl ArenaState {
         Some(child_depth)
     }
 
-    /// O(1) append to parent's doubly-linked child list with strict nesting depth cap.
+    /// Append to parent's doubly-linked child list with strict nesting depth cap.
     fn append_child(&mut self, parent: NodeId, child: NodeOrText<NodeId>) {
         if self.abort_flag.get() {
             return;
@@ -844,7 +843,7 @@ impl ArenaState {
         }
     }
 
-    /// O(1) insert immediately before `sibling` using intrusive sibling pointers.
+    /// Insert immediately before `sibling` using intrusive sibling pointers.
     fn insert_before_sibling(&mut self, sibling: NodeId, new_node: NodeOrText<NodeId>) {
         if self.abort_flag.get() {
             return;
@@ -914,7 +913,7 @@ impl ArenaState {
     }
 }
 
-/// Zero-`unsafe` O(1) arena-backed `html5ever` `TreeSink` implementing full WHATWG HTML5 parsing
+/// Zero-`unsafe` arena-backed `html5ever` `TreeSink` implementing full WHATWG HTML5 parsing
 /// including SVG/MathML namespaces, HTML integration points, `<template>` fragments, script
 /// double-escaped states, bounded DOM node counts, and bounded tree depth.
 struct HtmlDomSink {
@@ -1743,8 +1742,7 @@ fn prescan_markup_tag_bounds(markup: &str, is_xml: bool) -> Result<(), (usize, &
     Ok(())
 }
 
-/// Computes 1-based `(line, col)` lazily only when an XML violation is emitted,
-/// avoiding per-node `roxmltree::Document::text_pos_at` O(N^2) rescans.
+/// Computes 1-based `(line, col)` lazily only when an XML violation is emitted.
 fn line_col_at(text: &str, byte_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(text.len());
     let prefix = text.get(..clamped).unwrap_or("");
@@ -2152,7 +2150,7 @@ fn inspect_xml_document(
         }
     };
 
-    // Bounded O(N) pre-scan rejects >1024 attrs/tag and >512 nesting depth before
+    // Bounded pre-scan rejects >1024 attrs/tag and >512 nesting depth before
     // `roxmltree` parses!
     if let Err((line, reason)) = prescan_markup_tag_bounds(&sanitized_xml, true) {
         push_markup_parse_error(
@@ -2190,7 +2188,7 @@ fn inspect_xml_document(
     let mut csp_err: Option<String> = None;
 
     // Explicit iterative stack walk enforcing MAX_DOM_DEPTH with lazy line/col computation
-    // only on error (avoiding `roxmltree::Document::text_pos_at` O(N^2) per-node rescans).
+    // only on error.
     let mut stack: Vec<(roxmltree::Node<'_, '_>, u16)> = vec![(doc.root(), 0)];
     let mut attrs_buf: Vec<ParsedAttr> = Vec::new();
     let mut visited_nodes = 0_usize;

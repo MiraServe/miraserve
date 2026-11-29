@@ -1315,7 +1315,7 @@ impl McpGateway {
 
         // 1. If JWKS is configured, ALWAYS resolve exclusively from JWKS (never silently
         //    switching to `static_jwt_key` when JWKS grows from 1 to 2 keys on `kid`-less tokens),
-        //    and refresh in the background whenever a cached key hit already exists.
+        //    and on a cached hit, start a background refresh if it is due and this request claims it.
         if let Some((jwks_proxy, jwks_path)) = &self.jwks_proxy {
             let now = current_unix_secs();
             let next_allowed = self.next_jwks_refresh_allowed.load(Ordering::Acquire);

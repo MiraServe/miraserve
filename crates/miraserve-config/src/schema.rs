@@ -35,7 +35,7 @@ pub struct ServerConfig {
     pub timeouts: TimeoutsConfig,
     /// Protocol-level anti-DoS limits (Threat Model T4).
     pub limits: LimitsConfig,
-    /// Observability: Prometheus metrics, OTLP export, and secret-redacted logging.
+    /// Observability: Prometheus metrics, OTLP export, and configurable access-log redaction.
     pub telemetry: TelemetryConfig,
     /// Explicit opt-in exceptions permitting HTTP document roots under default-denied trees
     /// (`/var/lib`, `/var/log`, `/run`, Section 5). Cannot override unconditionally forbidden
@@ -1326,8 +1326,7 @@ pub struct RedirectConfig {
 /// Checks the configured redirect target template.
 ///
 /// An absolute target needs a literal host followed by `/`, `{path}`, `{uri}` or nothing. A
-/// relative template may be `/` alone. If a second character is present, it must be a literal path
-/// character.
+/// relative template may be `/` alone. Its second character, if present, cannot be `/` or `{`.
 #[must_use]
 pub fn redirect_target_rejection(target: &str) -> Option<&'static str> {
     if target.is_empty() {
@@ -1382,7 +1381,7 @@ pub fn redirect_target_rejection(target: &str) -> Option<&'static str> {
             || tail.starts_with("{path}")
             || tail.starts_with("{uri}"))
         {
-            return Some("the host must be followed by '/', {path} or {uri}");
+            return Some("after the host, use '/', {path}, {uri} or an empty suffix");
         }
         return None;
     }
@@ -1391,9 +1390,7 @@ pub fn redirect_target_rejection(target: &str) -> Option<&'static str> {
         return Some("it must start with http://, https:// or a single '/'");
     }
     match chars.next() {
-        Some('/' | '{') => Some(
-            "a relative target must start with '/' and a literal path character, not '//' or a placeholder",
-        ),
+        Some('/' | '{') => Some("a relative target must not start with '//' or '/{'"),
         _ => None,
     }
 }

@@ -3,7 +3,7 @@
 //! Supports bounded local `Include` / `IncludeOptional` expansion when importing from disk,
 //! backslash line continuations, quote-aware argument tokenization, Apache 2.2 per-scope
 //! `Order`/`Allow`/`Deny` semantics, global `DocumentRoot` inheritance, PHP execution detection,
-//! untranslated security-header checks, location-scoped overlap tracking, `ProxyPass`
+//! security-header checks, location-scoped overlap tracking, `ProxyPass`
 //! path-rewriting downgrades, and strict fail-closed handling for `Require`, `AllowOverride`,
 //! `AuthType`, `SSLVerifyClient`, `SSLRequire`, `ModSecurity`, access-conditional
 //! `RewriteCond`/`RewriteRule`, blocking `RewriteRule`/`Redirect` codes, and unresolvable hostname
@@ -1649,7 +1649,7 @@ pub(crate) fn parse_apache_raw_with_path(
                     }
                 }
                 "header" => {
-                    // Catch global untranslated security headers
+                    // Catch global security headers
                     // (default-refuse) while noting benign caching/diagnostic headers.
                     if let Some((hdr_name, class)) = check_apache_security_header(args) {
                         match class {

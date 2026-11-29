@@ -1061,7 +1061,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
 /// Maximum directory entries inspected per site in total during `check --fs` sibling detection.
 const MAX_PRECOMPRESSED_SCAN_ENTRIES: usize = 2_000;
 
-/// Bounds for the informational enabled-sites note so output stays `O(1)` even on huge configs.
+/// Bounds for the informational enabled-sites note.
 const MAX_ENABLED_NOTE_SITES: usize = 32;
 const MAX_ENABLED_NOTE_ALIASES: usize = 3;
 const MAX_ENABLED_NOTE_ROUTES: usize = 8;

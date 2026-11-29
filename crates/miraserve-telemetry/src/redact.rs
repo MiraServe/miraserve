@@ -607,8 +607,7 @@ fn looks_like_secret_token_with_counter<C: ScanCounter>(value: &str, counter: &m
             b'A' if scan.starts_with(i, b"AKIA") => {
                 return true;
             }
-            // Detect JWT compact serialization (`eyJ...<dot>...`) or leading `eyJ` in O(n)
-            // without re-scanning suffixes on repeated `eyJ` markers.
+            // Detect JWT compact serialization (`eyJ...<dot>...`) or leading `eyJ`.
             b'e' if scan.starts_with(i, b"eyJ") => {
                 if i == 0 {
                     return true;
@@ -720,7 +719,7 @@ mod tests {
     }
 
     /// Reference suffix scanner for checking the byte-read counter against its linear bound.
-    fn old_quadratic_scan_with_counter<C: ScanCounter>(value: &str, counter: &mut C) -> bool {
+    fn reference_suffix_scan_with_counter<C: ScanCounter>(value: &str, counter: &mut C) -> bool {
         let trimmed = value.trim();
         let mut scan = ScannedBytes::new(trimmed.as_bytes(), counter);
         let len = scan.len();
@@ -743,7 +742,7 @@ mod tests {
 
     /// Checks byte-read counts for the selected input lengths.
     #[test]
-    fn looks_like_secret_token_is_linear_and_matches_v012() {
+    fn secret_token_byte_read_counts_and_v012_results() {
         let small = format!("x{}", "eyJ".repeat(100));
         let large = format!("x{}", "eyJ".repeat(1_000));
 
@@ -755,30 +754,27 @@ mod tests {
         // Charging both outer byte reads and prefix comparisons keeps total reads <= 2 * len.
         assert!(
             c_large.0 <= large.len() * 2,
-            "expected linear scan (<= {} byte reads), got {} for len {}",
+            "expected at most {} byte reads, got {} for len {}",
             large.len() * 2,
             c_large.0,
             large.len()
         );
-        // Scaling input by ~10x must scale work by <= 11x, never ~100x.
         assert!(
             c_large.0 <= c_small.0.saturating_mul(11),
-            "superlinear growth: small={} reads (len {}), large={} reads (len {})",
+            "byte-read counts: small={} reads (len {}), large={} reads (len {})",
             c_small.0,
             small.len(),
             c_large.0,
             large.len()
         );
 
-        // Verify the inner-scan counter catches quadratic suffix scanning: the reference quadratic
-        // model must trip both the superlinear byte-read bound and the quadratic scaling bound.
         let mut old_small = CountingScanner::default();
-        assert!(!old_quadratic_scan_with_counter(&small, &mut old_small));
+        assert!(!reference_suffix_scan_with_counter(&small, &mut old_small));
         let mut old_large = CountingScanner::default();
-        assert!(!old_quadratic_scan_with_counter(&large, &mut old_large));
+        assert!(!reference_suffix_scan_with_counter(&large, &mut old_large));
         assert!(
             old_large.0 > large.len() * 2 && old_large.0 > 1_500_000,
-            "inner scan must charge quadratic byte reads, got {}",
+            "reference scanner byte reads: {}",
             old_large.0
         );
         assert!(
@@ -827,7 +823,7 @@ mod tests {
     /// Direct black-box check against `looks_like_secret_token`: on 20,000 repeated `eyJ` markers,
     /// the best-of-5 scan time stays within the larger of 30 times the control time and 1 ms.
     #[test]
-    fn looks_like_secret_token_direct_scaling_rejects_quadratic_suffix_scan() {
+    fn secret_token_scan_elapsed_time_budget() {
         use std::time::{Duration, Instant};
 
         let eyj = format!("x{}", "eyJ".repeat(20_000));
@@ -851,7 +847,7 @@ mod tests {
         let budget = min_ctrl.saturating_mul(30).max(Duration::from_millis(1));
         assert!(
             min_eyj <= budget,
-            "repeated `eyJ` scan looks superlinear: min_eyj={min_eyj:?}, min_ctrl={min_ctrl:?}, budget={budget:?}"
+            "scan exceeded the test budget: min_eyj={min_eyj:?}, min_ctrl={min_ctrl:?}, budget={budget:?}"
         );
     }
 }

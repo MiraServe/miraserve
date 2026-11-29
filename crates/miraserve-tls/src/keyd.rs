@@ -1291,7 +1291,7 @@ async fn handle_keyd_connection<S>(
             return;
         }
 
-        // Read the frame incrementally up to the configured bound.
+        // Read the declared frame length incrementally.
         let mut payload = Vec::with_capacity(frame_len.min(4096));
         let read_res = tokio::time::timeout(
             SERVER_IO_TIMEOUT,

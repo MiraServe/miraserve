@@ -1375,7 +1375,7 @@ fn publish_auth_replay_preflight_resign_and_rollback_hardening() -> TestResult {
 /// - `<script type="application/json">` closing-tag sequence, `.hxt`/`.xsl`/`.rss` served MIME types,
 ///   `<script src="data:,alert(1)">`, DOCTYPE internal subsets, and BOM-less UTF-16 NUL bytes are
 ///   rejected
-/// - Checks the elapsed-time bound for this fixture.
+/// - Checks the elapsed-time bound for `repeated-style-tags.html`.
 /// - Unicode case-colliding filenames (`É.html` vs `é.html`) are rejected
 /// - Bearer JWT with `jti` works across multi-step `initialize` -> `tools/list` -> `tools/call`
 /// - Site-bound stores reject bundles signed for another site, reject equal-timestamp replays,
@@ -1835,7 +1835,7 @@ fn publish_html5ever_roxmltree_scanner_regressions() {
         "ordinary HTML page should pass preflight, got: {safe_v:?}"
     );
 
-    // Checks the elapsed-time bound for this fixture.
+    // Check the elapsed-time bound for each fixture.
     for (name, content) in [
         ("comments.html", "<!--".repeat(5_000)),
         (
@@ -2852,9 +2852,7 @@ fn preflight_importmap_and_speculationrules_enforce_same_origin_targets() {
 fn preflight_bounds_xml_depth_attr_count_and_adoption_agency() {
     let checks = vec![PreflightCheck::NoInlineScripts, PreflightCheck::CspValid];
 
-    // 1. 180k sibling `<g a="1"/>` SVG (< 2 MiB) must scan cleanly. The
-    //    bound is a ratio against a quarter-size document scanned right before, so a loaded
-    //    machine slows both alike: linear work gives about 4x, quadratic about 16x.
+    // 1. Compare the elapsed times for 45,000 and 180,000 siblings.
     let svg_with = |siblings: usize| {
         let mut svg = String::with_capacity(siblings * 10 + 64);
         svg.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
@@ -2901,11 +2899,10 @@ fn preflight_bounds_xml_depth_attr_count_and_adoption_agency() {
     );
     assert!(
         t_big < t_quarter * 10 + std::time::Duration::from_millis(50),
-        "180k-sibling SVG took {t_big:?} against {t_quarter:?} for 45k (linear is ~4x); \
-         O(N^2) text_pos_at regression?"
+        "180k-sibling SVG took {t_big:?} against {t_quarter:?} for 45k"
     );
 
-    // 2. Nested 600-deep SVG must be rejected quickly on nesting depth.
+    // 2. Nested 600-deep SVG must be rejected on nesting depth.
     let mut deep_svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
     for _ in 0..600 {
         deep_svg.push_str("<g>");

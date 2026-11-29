@@ -168,18 +168,18 @@ pub(crate) struct MigratedDoc {
     /// Explicit HTTPS listener bind addresses (e.g. `"127.0.0.1:8443"`, `":443"`).
     /// Empty means default `":443"`.
     pub(crate) https_binds: Vec<String>,
-    /// O(1) deduplication set for `https_binds`.
+    /// Deduplication set for `https_binds`.
     https_binds_set: HashSet<String>,
     /// Explicit HTTP->HTTPS redirect listener bind addresses (e.g. `":80"`, `"127.0.0.1:8080"`).
     pub(crate) http_binds: Vec<String>,
-    /// O(1) deduplication set for `http_binds`.
+    /// Deduplication set for `http_binds`.
     http_binds_set: HashSet<String>,
     /// Whether to emit an HTTP->HTTPS redirect listener when no explicit bind conflicts.
     pub(crate) redirect_http: bool,
     pub(crate) acme_email: Option<String>,
     pub(crate) sites: Vec<MigratedSite>,
     pub(crate) security_upgrades: Vec<String>,
-    /// O(1) deduplication set for `security_upgrades`.
+    /// Deduplication set for `security_upgrades`.
     security_upgrades_set: HashSet<String>,
     pub(crate) security_downgrades: Vec<MigrationNote>,
     pub(crate) notes: Vec<MigrationNote>,
@@ -711,7 +711,6 @@ pub(crate) enum PhpLocationPattern {
 ///   mapped as exact routes rather than `*.php`.
 /// - Multi-extension regexes like `\.(php|phtml|php5)$` or `.+\.ph(ar|p|tml)$` emit one route per
 ///   executed extension.
-/// - Any other regex returns [`PhpLocationPattern::Untranslatable`].
 #[must_use]
 pub(crate) fn classify_php_regex_pattern(raw_regex: &str) -> PhpLocationPattern {
     let mut s = raw_regex.trim().trim_matches('"').trim_matches('\'');
@@ -1773,7 +1772,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
     }
 
     // Recompute listener binds from the kept sites when mixed-scope filtering withheld scoped sites,
-    // using O(1) HashSet deduplication.
+    // using HashSet deduplication.
     if mixed_scope && !allow_insecure && any_site_has_binds {
         let mut rebuilt_https = Vec::new();
         let mut rebuilt_https_set = HashSet::new();

@@ -1008,7 +1008,7 @@ impl ReleaseStore {
             .map(|r| r.static_server.clone())
     }
 
-    /// Returns metadata for the currently active release, if any (lock-free, no disk I/O).
+    /// Returns metadata for the currently active release, if any.
     #[must_use]
     pub fn active_release(&self) -> Option<ReleaseMetadata> {
         self.active.load().as_ref().as_ref().map(|r| r.meta.clone())

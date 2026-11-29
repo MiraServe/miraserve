@@ -3364,8 +3364,7 @@ enum RawAccessAcl {
 fn read_access_acl(path: &std::path::Path) -> RawAccessAcl {
     const ATTR: &str = "system.posix_acl_access";
 
-    // Most directories have no access ACL (ENODATA/EOPNOTSUPP) and typical ACLs fit in 256 bytes,
-    // so try a stack buffer first.
+    // Try a 256-byte stack buffer first.
     let mut small = [0_u8; 256];
     match rustix::fs::getxattr(path, ATTR, &mut small) {
         Ok(len) => {

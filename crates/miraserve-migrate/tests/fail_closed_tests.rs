@@ -1,9 +1,4 @@
 //! Fail-closed importer regression tests.
-//!
-//! An importer may leave a directive untranslated only when it knows the directive is inert;
-//! anything else it does not translate must fail the import (a security downgrade, which the
-//! CLI turns into a non-zero exit) instead of becoming a "manual review" note on a config that
-//! is more permissive than the source.
 
 use std::fs;
 
@@ -155,7 +150,7 @@ fn nginx_untranslated_directives_fail_closed() {
             "location ~ \\.php$ { fastcgi_param REMOTE_ADDR $http_x_real_ip; fastcgi_pass 127.0.0.1:9000; }",
         ),
         (
-            "Host pinned to a variable the proxy does not reproduce",
+            "Host set to `$server_name`",
             "location / { proxy_set_header Host $server_name; proxy_pass http://127.0.0.1:9000; }",
         ),
         (

@@ -736,9 +736,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
             continue;
         }
 
-        // Handle `reverse_proxy ... { ... }` and
-        // `php_fastcgi ... { split ... }` sub-blocks with default-deny on untranslated security
-        // sub-directives (`header_down`, `header_up`, `transport`, unknown sub-directives).
+        // Process the proxy and PHP sub-directives.
         if let Some(ref mut sub_block) = in_proxy_block {
             let sub_lower = directive.to_ascii_lowercase();
             match sub_block {
@@ -1117,7 +1115,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 );
             }
             // A Caddy path matcher without `*` is EXACT: `handle /` is the homepage only, not
-            // the whole site. Patterns that are neither exact nor `/prefix/*` withhold the block.
+            // the whole site.
             let translated = caddy_path_pattern(pat_raw);
             if translated.is_none() {
                 doc.push_security_downgrade(
@@ -1241,7 +1239,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 doc.push_security_downgrade(
                     Some(line_no),
                     "root",
-                    "Caddy `root` with a matcher or inside a scoped `handle`. Configure the intended document root for each source scope before deployment.",
+                    "Caddy `root` with a matcher or inside a scoped block. Configure the intended document root for each source scope before deployment.",
                 );
                 current_site.block_site(Some(line_no), "root (scoped)");
             }
@@ -1832,11 +1830,7 @@ fn caddy_intersect(outer: &str, inner: &str) -> Option<String> {
     }
 }
 
-/// Converts Caddy upstream addresses to MiraServe upstream URLs, keeping the transport Caddy
-/// would use: `https://` is TLS, `http://` and scheme-less addresses are plaintext. Returns
-/// `None` for a scheme other than
-/// `http`/`https` (`h2c://`, `srv+http://`, `unix/`, ...), a placeholder, or a scheme-less
-/// address on port 443.
+/// Converts Caddy upstream addresses to MiraServe upstream URLs.
 fn caddy_upstream_urls(args: &[&str]) -> Option<Vec<String>> {
     let mut urls = Vec::new();
     for raw in args.iter().filter(|u| !u.starts_with('@')) {

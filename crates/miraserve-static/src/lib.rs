@@ -20427,7 +20427,7 @@ mod file_cache_policy_tests {
         Ok(())
     }
 
-    /// `set_secret_files` updates the cache marker helper when a file cache is attached.
+    /// `set_secret_files` updates the cache marker when a file cache is attached.
     #[test]
     fn set_secret_files_updates_cache_marker_when_attached() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.blocking_read();

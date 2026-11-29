@@ -211,7 +211,7 @@ fn content_negotiation_honors_accept_qvalues_and_precedence() {
 
 #[test]
 fn error_pages_escape_values_and_select_login_links() -> TestResult {
-    let escaped_input = DeterministicRenderOptions {
+    let render_input = DeterministicRenderOptions {
         path: "/x\"><script>alert(1)</script>\r\n[click](https://peer.test)`code`",
         host: "peer\"><img src=x onerror=alert(1)>'&host",
         method: "GET<script>\"'&",
@@ -223,7 +223,7 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     };
 
     // 1. HTML escaping + unsafe login_url rejection on 401
-    let html_401 = render_error_html_deterministic(StatusCode::UNAUTHORIZED, &escaped_input);
+    let html_401 = render_error_html_deterministic(StatusCode::UNAUTHORIZED, &render_input);
     assert!(!html_401.contains("<script>"));
     assert!(!html_401.contains("<img "));
     assert!(!html_401.contains("javascript:"));
@@ -236,12 +236,12 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     assert!(!html_401.contains("Sign in</a>"));
 
     // 2. Method escaping on 405
-    let html_405 = render_error_html_deterministic(StatusCode::METHOD_NOT_ALLOWED, &escaped_input);
+    let html_405 = render_error_html_deterministic(StatusCode::METHOD_NOT_ALLOWED, &render_input);
     assert!(!html_405.contains("<script>"));
     assert!(html_405.contains("GET&lt;script&gt;&quot;&#39;&amp;"));
 
     // 3. Valid RFC 9457 JSON despite quotes, backslashes, and control characters
-    let json_404 = render_error_problem_json(StatusCode::NOT_FOUND, &escaped_input);
+    let json_404 = render_error_problem_json(StatusCode::NOT_FOUND, &render_input);
     let parsed: serde_json::Value = serde_json::from_str(&json_404)?;
     assert_eq!(
         parsed.get("type").and_then(|v| v.as_str()),
@@ -269,14 +269,14 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     );
 
     // 4. Markdown escaping escapes link delimiters, raw HTML, and line breaks.
-    let md_404 = render_error_markdown(StatusCode::NOT_FOUND, &escaped_input);
+    let md_404 = render_error_markdown(StatusCode::NOT_FOUND, &render_input);
     assert!(!md_404.contains("<script>"));
     assert!(!md_404.contains("[click](https://peer.test)"));
     assert!(md_404.contains("\\[click\\]"));
     assert!(md_404.contains("&lt;script&gt;"));
 
     // 5. Plain text strips CR/LF controls and HTML tags
-    let txt_404 = render_error_text(StatusCode::NOT_FOUND, &escaped_input);
+    let txt_404 = render_error_text(StatusCode::NOT_FOUND, &render_input);
     assert!(txt_404.starts_with("404 Not Found\n\n"));
     assert!(!txt_404.contains("<code>"));
     assert!(!txt_404.contains('\r'));

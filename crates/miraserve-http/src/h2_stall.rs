@@ -199,7 +199,7 @@ impl TransportWriteState {
     }
 }
 
-/// Inner body stored inside [`StreamState`].
+/// Inner body stored inside `StreamState`, with variants for `AccessLogBody` and `HttpBody`.
 #[allow(clippy::large_enum_variant)]
 enum StallInner {
     AccessLog(crate::AccessLogBody),
@@ -301,7 +301,7 @@ impl StreamState {
 pub(crate) struct H2StallRegistry {
     /// Tracked streams in strict registration order. Uses `VecDeque` so finished, uniquely owned
     /// shells at either end (`front` for FIFO completion, `back` when an older stream stays open)
-    /// can be recycled in O(1) without scanning or reordering any surviving streams.
+    /// can be recycled.
     streams: Mutex<VecDeque<Arc<StreamState>>>,
     transport: Arc<TransportWriteState>,
     wake: Notify,
@@ -346,7 +346,7 @@ impl H2StallRegistry {
 
     fn guard_inner(&self, body: StallInner, on_cancel: Option<OnCancel>) -> H2StallBody {
         let remaining_exact = body.size_hint().exact();
-        // O(1) stable recycling: inspect only `front()` (oldest stream finished first, FIFO) and
+        // Inspect only `front()` (oldest stream finished first, FIFO) and
         // `back()` (newest stream finished while an older stream remains open, LIFO). Both
         // `pop_front` and `pop_back` preserve the exact registration order of every surviving
         // stream.

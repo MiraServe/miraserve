@@ -1072,7 +1072,7 @@ fn collect_servers(
                     // below. One that is neither reproduced nor known to be inert (a custom
                     // `fastcgi_param`, `proxy_pass_header`, `proxy_ssl_*`, `proxy_cookie_*`, ...)
                     // must not vanish just because it was written at `http` level.
-                    scope_blockers.push((*line, format!("{lower} (inherited, untranslated)")));
+                    scope_blockers.push((*line, format!("{lower} (inherited)")));
                     doc.push_security_downgrade(
                         Some(*line),
                         lower.clone(),
@@ -1388,9 +1388,7 @@ fn process_server_block(
                         }
                     }
                     "add_header" | "more_set_headers" | "more_clear_headers" => {
-                        // Default-deny untranslated
-                        // security/response headers while allowing benign caching/diagnostic
-                        // headers with an informational note.
+                        // Classify the response headers in this scope.
                         for (hdr_label, class) in inspect_nginx_header_directive(&lower, args) {
                             match class {
                                 HeaderClassification::CoveredByStrict => {}
@@ -1644,9 +1642,7 @@ fn process_server_block(
         }
     }
 
-    // Fail closed if this site shows PHP usage (e.g. `index index.php`, `try_files`
-    // targeting `index.php`, or an untranslated PHP regex `fastcgi_pass`) with NO `*.php`
-    // FastCGI route emitted!
+    // Record a migration item when a non-redirect site indicates PHP use and has no FastCGI route.
     if !is_redirect_only
         && let Some((php_line, php_src)) = php_indicator
         && !site
@@ -1790,7 +1786,7 @@ fn process_location_block(
             None => false,
         };
         if reconciled {
-            security_blockers.retain(|(_, d)| d != "root (untranslated)");
+            security_blockers.retain(|(_, d)| d != "root (location item)");
         }
     }
 
@@ -1816,7 +1812,7 @@ fn process_location_block(
             let safe_pool = sanitize_diagnostic_text(pool, 60);
             security_blockers.push((
                 line,
-                format!("proxy_pass to upstream pool '{safe_pool}' with default Host"),
+                format!("proxy_pass to upstream pool '{safe_pool}': configure the Host header before deployment"),
             ));
         }
     }
@@ -1884,9 +1880,7 @@ fn process_location_block(
         return;
     }
 
-    // Strictly classify regex PHP locations so allow-lists like
-    // `^/(index|wp-login|wp-cron)\.php$` emit exact routes (not `*.php`) and multi-
-    // extension regexes like `\.(php|phtml|php5)$` emit one FastCGI route per extension.
+    // Classify regex locations into exact paths or extension patterns.
     let patterns: Vec<String> = if is_regex {
         match classify_php_regex_pattern(raw_pat) {
             PhpLocationPattern::Extensions(exts) => exts,
@@ -2052,9 +2046,7 @@ fn collect_location_directives(
                         *try_files = Some(candidates);
                     }
                     "add_header" | "more_set_headers" | "more_clear_headers" => {
-                        // Default-deny untranslated
-                        // security headers at location level while allowing benign caching headers
-                        // with an informational note so static asset locations do not fail closed.
+                        // Classify the response headers in this scope.
                         for (hdr_label, class) in inspect_nginx_header_directive(&lower, args) {
                             match class {
                                 HeaderClassification::CoveredByStrict => {}
@@ -2096,7 +2088,7 @@ fn collect_location_directives(
                             // `HTTP_X_REMOTE_USER ""` or `REMOTE_USER $remote_user`) rather than
                             // dropping them.
                             security_blockers
-                                .push((*line, "fastcgi_param (untranslated)".to_owned()));
+                                .push((*line, "fastcgi_param (location item)".to_owned()));
                         }
                     }
                     "return" => {
@@ -2142,7 +2134,7 @@ fn collect_location_directives(
                         } else {
                             "unknown".to_owned()
                         };
-                        security_blockers.push((*line, format!("{label} (untranslated)")));
+                        security_blockers.push((*line, format!("{label} (location item)")));
                     }
                 }
                 doc.set_source_file(prev_file);
@@ -2167,8 +2159,8 @@ fn collect_location_directives(
                     {
                         security_blockers.push((*line, "if (access control)".to_owned()));
                     } else {
-                        // Record untranslated `if` blocks as blockers on the enclosing location.
-                        security_blockers.push((*line, "if (untranslated)".to_owned()));
+                        // Record `if` blocks as blockers on the enclosing location.
+                        security_blockers.push((*line, "if (location item)".to_owned()));
                     }
                 } else if lower == "types" {
                     // MIME map only; never affects access.

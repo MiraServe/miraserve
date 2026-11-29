@@ -787,7 +787,7 @@ site "bad-wasm.example.com" {
 
 #[test]
 fn preflight_lexer_and_validation_limits() -> TestResult {
-    // 1. KDL v2 raw string with escaped quote
+    // 1. KDL v2 raw string ending in a backslash
     let raw_string_input = format!("a #\"\\\"# {}", "{".repeat(200));
     assert!(parse_kdl("raw-string.kdl", &raw_string_input).is_err());
 

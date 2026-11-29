@@ -662,7 +662,7 @@ site "tf.example.test" {{
     let clock = ManualClock::new();
     let engine = build_engine(&kdl, &clock)?;
 
-    // 1. Check the hard-linked credential response and cache counters.
+    // 1. Check the hard-linked credential response and cache-fill count.
     let (st_cred, _, _) = fetch_h1(
         Arc::clone(&engine),
         "fcgi.example.test",
@@ -706,7 +706,7 @@ site "tf.example.test" {{
     // Delete /asset.txt on disk.
     fs::remove_file(root.join("asset.txt"))?;
 
-    // Inside window: BOTH sites hit cache with zero disk calls.
+    // Inside window: BOTH sites hit cache.
     clock.advance(Duration::from_millis(500));
     let (st2, _, b2) = fetch_h1(
         Arc::clone(&engine),

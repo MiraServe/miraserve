@@ -2406,7 +2406,7 @@ fn warn_unparseable_trusted_xff(proxy_peer: IpAddr, raw_token: &[u8]) {
 }
 
 /// Formats an [`IpAddr`] directly into a 48-byte stack buffer (longest canonical IPv6 literal is
-/// 45 bytes) and builds a [`HeaderValue`] without an intermediate heap `String`.
+/// 45 bytes) and builds a [`HeaderValue`].
 fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
     use std::fmt::Write as _;
 
