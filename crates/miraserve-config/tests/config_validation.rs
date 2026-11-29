@@ -553,7 +553,7 @@ fn malformed_kdl_inputs_return_parse_errors() {
         "{{{{{",
         "server { listen \"unterminated",
         "server { listen 99999999999999999999999999999999999999999999 }",
-        "site \"a.example.com\" { root \"/var/www\0evil\" }",
+        "site \"a.example.com\" { root \"/var/www\0peer\" }",
         "/* unterminated comment",
         "\u{feff}server { listen \":443\" }\n\0\0",
         deeply_nested_blocks.as_str(),
@@ -786,16 +786,16 @@ site "bad-wasm.example.com" {
 }
 
 #[test]
-fn preflight_lexer_desync_and_validator_hardening() -> TestResult {
-    // 1. KDL v2 raw string with escaped-quote trap (`#"\"#`) must not desync brace counting
-    let raw_string_trap = format!("a #\"\\\"# {}", "{".repeat(200));
-    assert!(parse_kdl("raw-trap.kdl", &raw_string_trap).is_err());
+fn preflight_lexer_and_validation_limits() -> TestResult {
+    // 1. KDL v2 raw string with escaped quote
+    let raw_string_input = format!("a #\"\\\"# {}", "{".repeat(200));
+    assert!(parse_kdl("raw-string.kdl", &raw_string_input).is_err());
 
     // 2. Non-LF KDL line terminators (CR / U+2028) terminate `//` line comments
-    let cr_comment_trap = format!("// comment\r{}", "{".repeat(200));
-    assert!(parse_kdl("cr-trap.kdl", &cr_comment_trap).is_err());
-    let ls_comment_trap = format!("// comment\u{2028}{}", "{".repeat(200));
-    assert!(parse_kdl("ls-trap.kdl", &ls_comment_trap).is_err());
+    let cr_comment_input = format!("// comment\r{}", "{".repeat(200));
+    assert!(parse_kdl("cr-comment.kdl", &cr_comment_input).is_err());
+    let ls_comment_input = format!("// comment\u{2028}{}", "{".repeat(200));
+    assert!(parse_kdl("ls-comment.kdl", &ls_comment_input).is_err());
 
     // 3. Long `*` run inside block comment rejected before parser recursion
     let star_comment = format!("/*{}*/", "*".repeat(1000));
@@ -1430,7 +1430,7 @@ site "pages.example.test" {
         Some("/etc/miraserve/errors/500.html")
     );
 
-    // 2. Rejects unsafe login-url schemes (`javascript:`, `//evil`), non-error status, traversal,
+    // 2. Rejects unsafe login-url schemes (`javascript:`, `//peer`), non-error status, traversal,
     //    and relative path without site root.
     let bad_kdl = r#"
 server {
@@ -1465,7 +1465,7 @@ server {
 site "open-redir.example.test" {
     root "/var/www/pages"
     error-pages {
-        login-url "//evil.example/phish"
+        login-url "//peer.example/other"
     }
 }
 "#;
@@ -2048,11 +2048,11 @@ site "campus.example.test" {
     rate-limit requests=100 per="1m" burst=10 key="header:x-api-key" max-keys-per-ip=1024
 }
 "#;
-    let (cfg, _) = parse_kdl("dos-limits-ok.kdl", ok_kdl)?;
+    let (cfg, _) = parse_kdl("rate-limit-ok.kdl", ok_kdl)?;
     assert_eq!(cfg.server.limits.ipv6_prefix_conn_multiplier, 8);
 
     let too_many_keys = ok_kdl.replace("max-keys-per-ip=1024", "max-keys-per-ip=1025");
-    let err_keys = parse_kdl("dos-limits-keys.kdl", &too_many_keys)
+    let err_keys = parse_kdl("rate-limit-keys.kdl", &too_many_keys)
         .err()
         .ok_or("expected E204 for max-keys-per-ip=1025")?;
     assert!(error_codes(&err_keys).contains(&"E204".to_owned()));
@@ -2062,7 +2062,7 @@ site "campus.example.test" {
             "ipv6-prefix-conn-multiplier 8",
             &format!("ipv6-prefix-conn-multiplier {bad_mult}"),
         );
-        let err_mult = parse_kdl("dos-limits-mult.kdl", &bad_kdl)
+        let err_mult = parse_kdl("rate-limit-mult.kdl", &bad_kdl)
             .err()
             .ok_or("expected E007 for out-of-range ipv6-prefix-conn-multiplier")?;
         assert!(error_codes(&err_mult).contains(&"E007".to_owned()));
@@ -2512,7 +2512,7 @@ site "php.example.com" {
     assert!(site.match_route("/script.php/extra").is_some());
     assert!(site.match_route("/script.php").is_some());
 
-    for bad in ["\"../evil.php\"", "\".env\"", "\"sub/index.php\"", "\"\""] {
+    for bad in ["\"../peer.php\"", "\".env\"", "\"sub/index.php\"", "\"\""] {
         let bad_kdl = format!(
             r#"
 server {{

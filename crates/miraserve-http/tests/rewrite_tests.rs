@@ -187,11 +187,11 @@ async fn rewrite_capture_route_and_path_results() -> TestResult {
         );
     }
 
-    // Redirect: captured text is encoded and can neither end the path nor choose a host.
+    // Redirect: captured text is encoded.
     for (uri, expected) in [
         ("/old/a%3Fb%23c", "/new/a%3Fb%23c"),
         // Duplicate slashes are collapsed by path normalisation before the rule runs.
-        ("/old//evil.example/x", "/new/evil.example/x"),
+        ("/old//peer.example/x", "/new/peer.example/x"),
         ("/old/a%0d%0aSet-Cookie:x", ""),
     ] {
         let (status, location, _) = get(uri).await?;
@@ -234,11 +234,11 @@ fn unsafe_or_invalid_rules_are_rejected_by_the_config() {
     for bad in [
         r#"rule "^/a/(.*)$" to="$1""#,  // target chosen by the request
         r#"rule "^/a/(.*)$" to="/$1""#, // could become //host
-        r#"rule "^/a/(.*)$" to="//evil.example/$1""#,
-        r#"rule "^/a/(.*)$" to="https://evil.example/$1""#, // internal must be a path
+        r#"rule "^/a/(.*)$" to="//peer.example/$1""#,
+        r#"rule "^/a/(.*)$" to="https://peer.example/$1""#, // internal must be a path
         r#"rule "^/a/(.*)$" redirect="https://$1/""#,       // host from the request
         r#"rule "^/a/(.*)$" redirect="https://x.$1.example/""#,
-        r#"rule "^/a/(.*)$" redirect="//evil.example/""#,
+        r#"rule "^/a/(.*)$" redirect="//peer.example/""#,
         r#"rule "^/a$" to="/b/$2""#, // no such group
         r#"rule "^/a(" to="/b""#,    // bad pattern
         r#"rule "^/a$" redirect="/b" status=200"#,

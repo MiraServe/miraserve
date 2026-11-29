@@ -422,15 +422,15 @@ site "app.example.test" {{
     );
 
     // Unknown Host on redirect listener must NOT produce an open redirect (421 Misdirected Request)
-    let evil_redir = redir_sender
+    let peer_redir = redir_sender
         .send_request(
             Request::builder()
-                .uri("/phish")
+                .uri("/other")
                 .header(HOST, "other.unconfigured.test")
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
-    assert_eq!(evil_redir.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(peer_redir.status(), StatusCode::MISDIRECTED_REQUEST);
 
     server.acme_store().set_http01_token(
         "app.example.test",

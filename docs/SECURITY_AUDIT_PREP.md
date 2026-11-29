@@ -33,7 +33,7 @@ This document summarizes MiraServe's security design, crate responsibilities, fu
 | `miraserve-wasm` | TB-3 | Wasmtime `wasi:http` sandbox, CPU fuel, memory ceiling, timeouts, outbound HTTP requests return `HttpRequestDenied`. |
 | `miraserve-sandbox` | OS Boundary | Linux Landlock LSM + seccomp-bpf dangerous-syscall denylist worker policy, exact UID/GID privilege-state verification against `sandbox.user`/`sandbox.group`, cross-platform confinement report. |
 | `miraserve-migrate` | Operator CLI | Nginx, Caddy, Apache, OpenLiteSpeed → KDL importers with security-downgrade checks. Use `--allow-insecure` to inspect a draft of the sites and routes the importer can render. Port the listed directives before deployment. |
-| `miraserve-telemetry` | Observability | Secret-redacting access/audit logs, Prometheus exposition, OTLP/HTTP v1 JSON exporter. |
+| `miraserve-telemetry` | Observability | Configurable access-log redaction, Prometheus exposition, OTLP/HTTP v1 JSON exporter. |
 | `miraserve-core` | Process Lifecycle | Dual-stack IPv4+IPv6 TCP/QUIC listeners (`IPV6_V6ONLY`), lazy SNI TLS acceptor, per-connection supervisor, SIGHUP atomic hot reload, graceful drain. |
 | `miraserve-bin` | Operator CLI | CLI dispatch (`run`, `check`, `reload`, `cert`, `import`, `publish`, `keyd`, `service`, `version`), service unit generator. |
 

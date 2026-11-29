@@ -143,7 +143,7 @@ async fn plugin_memory_growth_respects_store_limit() -> TestResult {
 
 #[tokio::test]
 async fn ambient_filesystem_import_is_denied_in_sandbox() -> TestResult {
-    let evil_fs_wat = r#"
+    let peer_fs_wat = r#"
 (module
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (memory (export "memory") 1)
@@ -153,7 +153,7 @@ async fn ambient_filesystem_import_is_denied_in_sandbox() -> TestResult {
 )
 "#;
     let runtime =
-        WasmPluginRuntime::from_bytes(base_config(1024 * 1024, 500_000), evil_fs_wat.as_bytes())?;
+        WasmPluginRuntime::from_bytes(base_config(1024 * 1024, 500_000), peer_fs_wat.as_bytes())?;
     let err = runtime
         .execute(
             Request::builder().uri("/fs-access").body(Bytes::new())?,

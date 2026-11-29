@@ -185,18 +185,18 @@ async fn enforces_cap_std_symlink_confinement_traversal_and_dotfile_denial() -> 
     assert_eq!(ok.status(), StatusCode::OK);
 
     // Path traversal blocked
-    for evil in [
+    for peer in [
         "/../outside-secret.txt",
         "/%2e%2e/outside-secret.txt",
         "/sub/../../outside-secret.txt",
         "/foo\\bar",
         "/ok.txt%00.jpg",
     ] {
-        let resp = server.serve(&Method::GET, evil, &HeaderMap::new()).await;
+        let resp = server.serve(&Method::GET, peer, &HeaderMap::new()).await;
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
-            "expected 400 for traversal path '{evil}', got {}",
+            "expected 400 for traversal path '{peer}', got {}",
             resp.status()
         );
     }
@@ -703,7 +703,7 @@ async fn try_files_post_directory_script_index_and_301_slash_redirect() -> TestR
 
 /// Trailing-slash redirect hygiene:
 /// - Fallback try-files candidate `"/app/"` does not emit a 301 redirect built from the
-///   missing request path (such as `/%09/evil.example`).
+///   missing request path (such as `/%09/peer.example`).
 /// - Non-ASCII and special-character (`%`, `?`, `#`) directory names emit valid RFC 3986
 ///   percent-encoded `Location` headers on trailing-slash 301 redirects.
 #[tokio::test]
@@ -732,13 +732,13 @@ async fn try_files_redirect_targets_and_encoding() -> TestResult {
     .with_forbidden_extensions([".php".to_owned()]);
     let forbidden = vec![".php".to_owned()];
 
-    // 1. Fallback template `"/app/"` on missing path `/\t/evil.example` (decoded `/%09/evil.example`)
-    //    MUST NOT emit a 301 redirect to `/\t/evil.example/` — it rewrites to `/app/index.php`!
+    // 1. Fallback template `"/app/"` on missing path `/\t/peer.example` (decoded `/%09/peer.example`)
+    //    MUST NOT emit a 301 redirect to `/\t/peer.example/` — it rewrites to `/app/index.php`!
     let fallback_candidates = vec!["{path}".to_owned(), "/app/".to_owned()];
     match server
         .serve_try_files_canonical_filtered(
             &Method::GET,
-            "/\t/evil.example",
+            "/\t/peer.example",
             None,
             &HeaderMap::new(),
             &fallback_candidates,

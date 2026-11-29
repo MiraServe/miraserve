@@ -426,16 +426,16 @@ async fn proxy_path_upgrade_and_forwarding_header_policy() -> TestResult {
 
     // 1. Raw `..`, encoded `..%2f`, `%5c`, and `%00` traversal rejected with 400 before upstream,
     //    while encoded `%2F` within a segment (GitLab/npm APIs) passes!
-    for evil in [
+    for peer in [
         "/../admin",
         "/api/%2e%2e/secret",
         "/api/..%2fsecret",
         "/api/a%5cb",
         "/api/a%00b",
     ] {
-        let req = Request::builder().uri(evil).body(empty_body())?;
+        let req = Request::builder().uri(peer).body(empty_body())?;
         let resp = proxy.forward(req, None, "https").await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "evil={evil}");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "peer={peer}");
     }
     let encoded_slash_req = Request::builder()
         .uri("/projects/group%2Frepo/issues")
@@ -892,10 +892,10 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
     )?;
 
     // 1a. `%uXXXX` and overlong UTF-8 `%c0%ae` rejected with 400 before upstream!
-    for evil in ["/api/%u002e%u002e/admin", "/api/%c0%ae%c0%ae/admin"] {
-        let bad_req = Request::builder().uri(evil).body(empty_body())?;
+    for peer in ["/api/%u002e%u002e/admin", "/api/%c0%ae%c0%ae/admin"] {
+        let bad_req = Request::builder().uri(peer).body(empty_body())?;
         let bad_resp = proxy.forward(bad_req, None, "https").await;
-        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "evil={evil}");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "peer={peer}");
     }
 
     // 1b. Stalled upstream body chunk triggers idle timeout error and drops InFlightGuard!

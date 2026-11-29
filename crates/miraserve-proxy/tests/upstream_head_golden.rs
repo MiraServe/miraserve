@@ -446,7 +446,7 @@ async fn golden_upstream_request_heads_and_downstream_responses() -> TestResult 
             .header("x-forwarded-for", "1.2.3.4")
             .header("x-real-ip", "1.2.3.4")
             .header("x-forwarded-proto", "http")
-            .header("x-forwarded-host", "evil.test")
+            .header("x-forwarded-host", "peer.test")
             .header("x-forwarded-port", "9999")
             .header("forwarded", "for=1.2.3.4")
             .body(empty_body())?;

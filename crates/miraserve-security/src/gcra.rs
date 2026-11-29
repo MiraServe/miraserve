@@ -601,7 +601,7 @@ impl GcraRateLimiter {
 
     /// Cleans up a header key evicted from `ip_active_keys`: removes it from `header_shards` if
     /// unthrottled (preserving memory bounds), or clears its `idle_expires_ns` while retaining
-    /// active `tat_ns` so LRU churn can never reset a throttled key's GCRA penalty.
+    /// active `tat_ns`.
     fn mark_header_key_evicted(
         table: &[Mutex<HeaderShardState>; NUM_SHARDS],
         digest: u128,

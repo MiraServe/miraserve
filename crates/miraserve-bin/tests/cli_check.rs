@@ -8031,9 +8031,9 @@ site "ctrltarget.example.com" {{
     for bad_acme in [
         "/tmp/bad\nsecond-line",
         "rel\nsecond-line",
-        "/tmp/evil\rbar",
-        "/tmp/evil\x07bell",
-        "/tmp/evil\tbar",
+        "/tmp/peer\rbar",
+        "/tmp/peer\x07bell",
+        "/tmp/peer\tbar",
     ] {
         // service generate --print-writable-set
         let svc_bad = Command::new(miraserve_bin())

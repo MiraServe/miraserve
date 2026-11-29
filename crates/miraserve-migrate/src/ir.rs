@@ -206,9 +206,7 @@ pub(crate) struct MigratedSite {
     /// Per-site HTTP listener bind addresses declared on this site.
     pub(crate) http_binds: Vec<String>,
     http_binds_set: HashSet<String>,
-    /// Location/route patterns on this site that had untranslatable security controls.
-    /// Any emitted route OR static `root` overlapping one of these patterns is withheld (or
-    /// tagged `// INSECURE:` under `--allow-insecure`).
+    /// Location/route patterns on this site recorded as route migration items.
     pub(crate) blocked_locations: Vec<(String, Option<usize>, String)>,
     /// URL prefixes whose source behaviour (a redirect, an alias, a rewrite) is not migrated
     /// and which must not fall through to another route or the document root.
@@ -233,8 +231,8 @@ pub(crate) struct MigratedSite {
     /// block. Harmless on a redirect-only site block; a blocker when the same
     /// block also defines content, because that content was never reachable in the source.
     pub(crate) whole_site_redirect: Option<(Option<usize>, String)>,
-    /// Set when a site-wide auth/ACL/mTLS directive cannot be translated; prevents emitting
-    /// any routes or static root open unless `allow_insecure` is set.
+    /// Set for a site migration item; withholds the site's routes and root unless
+    /// `allow_insecure` is set.
     pub(crate) site_wide_auth_blocked: bool,
     /// Human-readable directive/line tags explaining why `site_wide_auth_blocked` was set
     /// (rendered as `// INSECURE: emitted despite ...` when `--allow-insecure` emits it).
@@ -530,14 +528,14 @@ pub(crate) fn normalize_bind_addr_with_default_port(
 /// Classification of legacy HTTP response header directives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderClassification {
-    /// Already covered at equal-or-stronger strength by MiraServe's `security-headers "strict"`.
+    /// Classified as covered by `security-headers "strict"`.
     CoveredByStrict,
     /// Benign caching/diagnostic/negotiation header dropped with a manual-review note
     /// (`Cache-Control` without `no-store`/`private`/`no-cache`/`must-revalidate`, `Expires`,
     /// `Vary`, `ETag`, `X-Powered-By`, etc.) so static/WordPress/Caddy configs are not
     /// over-refused.
     SafeToDropWithNote(&'static str),
-    /// Security-relevant or unknown header that cannot be auto-translated — fail closed!
+    /// Header migration item requiring manual porting.
     SecurityDowngrade(&'static str),
 }
 
@@ -713,7 +711,7 @@ pub(crate) enum PhpLocationPattern {
 ///   mapped as exact routes rather than `*.php`.
 /// - Multi-extension regexes like `\.(php|phtml|php5)$` or `.+\.ph(ar|p|tml)$` emit one route per
 ///   executed extension.
-/// - Any regex that cannot be represented faithfully returns [`PhpLocationPattern::Untranslatable`].
+/// - Any other regex returns [`PhpLocationPattern::Untranslatable`].
 #[must_use]
 pub(crate) fn classify_php_regex_pattern(raw_regex: &str) -> PhpLocationPattern {
     let mut s = raw_regex.trim().trim_matches('"').trim_matches('\'');
@@ -1101,7 +1099,7 @@ pub(crate) fn render_kdl(
         let _ = writeln!(out);
         if site.emitted_insecure {
             let raw_reasons = if site.insecure_reasons.is_empty() {
-                "untranslatable security directive(s)".to_owned()
+                "migration item(s) requiring manual porting".to_owned()
             } else {
                 site.insecure_reasons.join(", ")
             };
@@ -1438,7 +1436,7 @@ fn merge_into_existing_site(
 /// enforces scoped-vs-public listener isolation, checks location-scoped security blockers
 /// against overlapping routes and static `root` fallback, preserves valid wildcard hosts
 /// (`*.example.com`), notes invalid/conflicting hosts, and filters out sites whose routes/root
-/// were withheld due to untranslatable security controls unless `allow_insecure` is set.
+/// were withheld unless `allow_insecure` is set.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: bool) {
     let mut host_to_site_idx: std::collections::HashMap<String, usize> =
@@ -1852,7 +1850,7 @@ pub(crate) fn finalize_doc_with_options(doc: &mut MigratedDoc, allow_insecure: b
                         None,
                         "listen".to_owned(),
                         format!(
-                            "Scoped plain-HTTP listener '{b}' was upgraded to HTTPS (TLS 1.3) on '{b}' (MiraServe does not serve cleartext HTTP; verify local clients use HTTPS or adjust the port)"
+                            "The generated configuration uses HTTPS on '{b}'. Configure local clients for HTTPS or adjust the listener before deployment."
                         ),
                     ));
                 } else {

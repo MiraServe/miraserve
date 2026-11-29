@@ -977,8 +977,7 @@ pub(crate) fn parse_apache_raw_with_path(
     let mut global_binds: Vec<(String, u16)> = Vec::new();
     let mut global_https_ports: HashSet<u16> = HashSet::new();
     let mut global_block_reasons: Vec<(usize, String)> = Vec::new();
-    // Literal URL prefixes that a global `Alias`/`ScriptAlias` maps outside
-    // the document-root lookup; every site answers 404 under them instead of falling through.
+    // Literal URL prefixes recorded from global `Alias` and `ScriptAlias` directives.
     let mut global_closed_prefixes: Vec<(usize, String, String)> = Vec::new();
     // Server-wide `ProxyPreserveHost`, inherited by every virtual host that does not set its own.
     let mut global_preserve_host = false;
@@ -1422,7 +1421,7 @@ pub(crate) fn parse_apache_raw_with_path(
                                 Some(line_no),
                                 "DocumentRoot",
                                 format!(
-                                    "Apache DocumentRoot '{root}' contains unexpanded variable(s) '${{...}}' and cannot be migrated literally; substitute the concrete path first"
+                                    "Apache DocumentRoot '{root}': Substitute the concrete document root before deployment."
                                 ),
                             );
                         } else {
@@ -1628,8 +1627,7 @@ pub(crate) fn parse_apache_raw_with_path(
                 | "removetype"
                 | "forcetype"
                 | "action" => {
-                    // Remaps what a URL or scope serves and cannot be
-                    // closed with a literal 404 prefix.
+                    // Remaps what a URL or scope serves.
                     record_global_dir_or_site_block(
                         global_dir_scope.as_ref(),
                         global_files_scope.as_ref().map(|(p, _)| p.as_str()),
@@ -2091,7 +2089,7 @@ pub(crate) fn parse_apache_raw_with_path(
                     Some(line_no),
                     directive.clone(),
                     format!(
-                        "Apache PHP override `{directive} {args_joined}` ({scope_desc}) cannot be auto-translated; configure PHP-FPM pool settings manually"
+                        "Apache PHP override `{directive} {args_joined}` ({scope_desc}): Configure the corresponding PHP-FPM pool setting before deployment."
                     ),
                 );
                 mark_enclosing_scope_blocked(
@@ -2247,7 +2245,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "DocumentRoot",
                             format!(
-                                "Apache DocumentRoot '{root}' contains unexpanded variable(s) '${{...}}' and cannot be migrated literally; substitute the concrete path first"
+                                "Apache DocumentRoot '{root}': Substitute the concrete document root before deployment."
                             ),
                         );
                     } else {
@@ -2301,7 +2299,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "ProxyPass",
                             format!(
-                                "Apache `ProxyPass {path} {target}` contains unexpanded variable(s) and cannot be migrated literally"
+                                "Apache `ProxyPass {path} {target}`: Substitute the concrete proxy destination before deployment."
                             ),
                         );
                         mark_enclosing_scope_blocked(
@@ -2335,7 +2333,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             Some(line_no),
                             "ProxyPass",
                             format!(
-                                "Apache `ProxyPass {target}` contains unexpanded variable(s) and cannot be migrated literally"
+                                "Apache `ProxyPass {target}`: Substitute the concrete proxy destination before deployment."
                             ),
                         );
                         mark_enclosing_scope_blocked(
@@ -2596,7 +2594,7 @@ pub(crate) fn parse_apache_raw_with_path(
                             enclosing_dir_paths: Vec::new(),
                         });
                         doc.push_upgrade(
-                            "Converted Apache front-controller RewriteRule into safe try-files route",
+                            "Converted Apache front-controller RewriteRule into try-files route",
                         );
                     }
                 } else {
@@ -2635,8 +2633,7 @@ pub(crate) fn parse_apache_raw_with_path(
             }
             "proxypreservehost" => {
                 // `On` makes the backend see the client's `Host`; MiraServe reproduces that with
-                // `preserve-host #true`. It is a per-server setting here: inside a narrower
-                // section it cannot be scoped, so that section is withheld.
+                // `preserve-host #true`. It is a per-server setting here.
                 let on = args.first().is_some_and(|v| v.eq_ignore_ascii_case("on"));
                 if scopes.is_empty() {
                     current_site.proxy_preserve_host = Some(on);
@@ -2808,7 +2805,7 @@ pub(crate) fn parse_apache_raw_with_path(
         }
     }
 
-    // Close every globally aliased URL prefix on every site.
+    // Add a 404 route on sites with a root that do not already have this route pattern.
     for (line_no, directive, pattern) in &global_closed_prefixes {
         for site in &mut doc.sites {
             if site.root.is_some() && !site.routes.iter().any(|r| &r.pattern == pattern) {

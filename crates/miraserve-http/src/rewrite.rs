@@ -2,9 +2,8 @@
 //!
 //! Rules run once per request, before the site's guards and route matching; the first rule
 //! whose pattern and conditions match is applied and its result is never fed back into the
-//! rules, so they cannot loop. Patterns use the `regex` crate, which matches in time linear in
-//! the input. Text captured from the request is percent-encoded before it is placed into a
-//! target, so it cannot add path segments' special meaning (`..`), a query separator, or a host.
+//! rules, so they cannot loop. Patterns use the `regex` crate. Captured text is encoded for
+//! the target component.
 
 use http::header::HeaderName;
 use http::{HeaderMap, Method, StatusCode};

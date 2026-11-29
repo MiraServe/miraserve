@@ -154,7 +154,7 @@ pub(crate) const ENC_MASK_BR: u8 = 1 << 1;
 pub(crate) const ENC_MASK_GZIP: u8 = 1 << 2;
 
 /// Parses an HTTP `Accept-Encoding` header into a compact 3-bit mask of accepted encodings
-/// (`zstd`, `br`, `gzip`), matching [`accepted_encodings`] without heap allocation.
+/// (`zstd`, `br`, `gzip`), matching [`accepted_encodings`].
 /// Called only on cache-enabled sites.
 #[must_use]
 pub(crate) fn accepted_encoding_mask(header_val: &str) -> u8 {

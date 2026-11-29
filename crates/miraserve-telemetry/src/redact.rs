@@ -86,8 +86,7 @@ fn append_escaped_log_controls(out: &mut String, input: &str) {
     }
 }
 
-/// Borrowing variant of [`escape_log_controls`] that avoids allocation when `input` contains no
-/// control characters or Unicode line/paragraph separators.
+/// Borrowing variant of [`escape_log_controls`].
 #[must_use]
 pub fn escape_log_controls_cow(input: &str) -> Cow<'_, str> {
     if is_clean_log_ascii(input)
@@ -404,8 +403,7 @@ fn is_url_bearing_header(name: &HeaderName) -> bool {
         .any(|h| raw.eq_ignore_ascii_case(h))
 }
 
-/// Borrowing variant of [`redact_header_value`] that avoids allocation when the header value is
-/// clean and does not require redaction.
+/// Borrowing variant of [`redact_header_value`].
 #[must_use]
 pub fn redact_header_value_cow<'a>(name: &HeaderName, raw_value: &'a str) -> Cow<'a, str> {
     if is_sensitive_header_name(name) || looks_like_secret_token_or_decoded(raw_value, true) {
@@ -743,9 +741,7 @@ mod tests {
         false
     }
 
-    /// Scanning repeated `eyJ` markers without a dot stays strictly linear in input length
-    /// (charging every outer, prefix, and inner byte read through `ScannedBytes`) and matches
-    /// the reference token scanner output.
+    /// Checks byte-read counts for the selected input lengths.
     #[test]
     fn looks_like_secret_token_is_linear_and_matches_v012() {
         let small = format!("x{}", "eyJ".repeat(100));

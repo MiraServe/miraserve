@@ -231,14 +231,14 @@ fn wordpress_hardened_preset_blocks_disallowed_paths_and_rate_limits_wp_login() 
     ));
 
     // PHP execution in uploads blocked (including case/URL encoding evasion!)
-    for evil_upload in [
+    for peer_upload in [
         "/wp-content/uploads/2026/shell.php",
         "/wp-content/uploads/2026/shell.PHP",
         "/wp-content/uploads/backdoor.phtml",
-        "/wp-includes/evil.php",
+        "/wp-includes/peer.php",
     ] {
         assert!(matches!(
-            guard.evaluate(&Method::GET, evil_upload, &headers, ip),
+            guard.evaluate(&Method::GET, peer_upload, &headers, ip),
             PresetVerdict::Block {
                 status: StatusCode::FORBIDDEN,
                 rule: "WP_BLOCK_UPLOADS_PHP",
@@ -337,7 +337,7 @@ fn presets_block_slash_and_pathinfo_evasions_and_gcra_hardening() -> TestResult 
     let wp = SitePresetGuard::new(SitePreset::WordpressHardened);
     let ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)));
     let headers = HeaderMap::new();
-    for evil in [
+    for peer in [
         "//wp-content/uploads/shell.php",
         "/wp-content/uploads/shell.php/",
         "/wp-content/uploads/shell.php/extra",
@@ -346,16 +346,16 @@ fn presets_block_slash_and_pathinfo_evasions_and_gcra_hardening() -> TestResult 
     ] {
         assert!(
             matches!(
-                wp.evaluate(&Method::GET, evil, &headers, ip),
+                wp.evaluate(&Method::GET, peer, &headers, ip),
                 PresetVerdict::Block {
                     status: StatusCode::FORBIDDEN,
                     ..
                 }
             ),
-            "expected 403 for {evil}"
+            "expected 403 for {peer}"
         );
     }
-    for evil_404 in [
+    for peer_404 in [
         "/wp-config.php/",
         "/wp-config.php/x",
         "/backup.sql/",
@@ -363,13 +363,13 @@ fn presets_block_slash_and_pathinfo_evasions_and_gcra_hardening() -> TestResult 
     ] {
         assert!(
             matches!(
-                wp.evaluate(&Method::GET, evil_404, &headers, ip),
+                wp.evaluate(&Method::GET, peer_404, &headers, ip),
                 PresetVerdict::Block {
                     status: StatusCode::NOT_FOUND,
                     ..
                 }
             ),
-            "expected 404 for {evil_404}"
+            "expected 404 for {peer_404}"
         );
     }
     // api-gateway blocks `/.well-known/.env` while permitting `/.well-known/oauth-protected-resource`
@@ -420,7 +420,7 @@ fn presets_block_slash_and_pathinfo_evasions_and_gcra_hardening() -> TestResult 
 
     let bad_host = Request::builder()
         .uri("/ok")
-        .header(HOST, "evil.com?x=1")
+        .header(HOST, "peer.com?x=1")
         .body(())?;
     assert!(validate_request_framing(&bad_host, &limits).is_err());
 
@@ -688,20 +688,20 @@ async fn bounded_body_idle_gap_backpressure_header_nat_and_encoded_slash() -> Te
         validate_request_framing(&gitlab_req, &limits).is_ok(),
         "encoded %2F within a non-traversal segment must pass framing for proxy APIs"
     );
-    for evil_uri in [
+    for peer_uri in [
         "/api/..%2Fadmin",
         "/api/%2e%2e%2Fadmin",
         "/api/a%5Cb",
         "/api/a%00b",
     ] {
-        let evil_req = Request::builder()
+        let peer_req = Request::builder()
             .method(Method::GET)
-            .uri(evil_uri)
+            .uri(peer_uri)
             .header(HOST, "gitlab.example.com")
             .body(())?;
         assert!(
-            validate_request_framing(&evil_req, &limits).is_err(),
-            "dotdot path {evil_uri} must be rejected globally"
+            validate_request_framing(&peer_req, &limits).is_err(),
+            "dotdot path {peer_uri} must be rejected globally"
         );
     }
 
@@ -874,7 +874,7 @@ async fn header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestR
     );
 
     // 5. Reject `%uXXXX`/`%UXXXX` IIS Unicode escapes and invalid/overlong UTF-8 globally.
-    for evil in [
+    for peer in [
         "/api/%u002e%u002e/admin",
         "/api/%U002E%U002E/admin",
         "/api/%c0%ae%c0%ae/admin",
@@ -882,12 +882,12 @@ async fn header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestR
     ] {
         let req = Request::builder()
             .method(Method::GET)
-            .uri(evil)
+            .uri(peer)
             .header(HOST, "api.example.com")
             .body(())?;
         assert!(
             validate_request_framing(&req, &limits).is_err(),
-            "{evil} must be rejected globally"
+            "{peer} must be rejected globally"
         );
     }
 
@@ -1694,7 +1694,7 @@ fn the_request_authority_is_validated_without_a_host_header() -> TestResult {
     let padded = "0".repeat(300);
     assert_eq!(h2(&format!("https://{longest}:{padded}443/"))?, Ok(()));
     for bad in [
-        "https://evil.test:443@site.example.test/",
+        "https://peer.test:443@site.example.test/",
         "https://user@site.example.test/",
         "https://[::1]:+443/",
     ] {

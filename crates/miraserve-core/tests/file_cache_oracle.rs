@@ -158,7 +158,7 @@ enum CacheExpectation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CapturedResponse {
     status: StatusCode,
-    /// Ordered headers excluding `Date` and `X-Request-Id` (and with the random 22-char CSP nonce
+    /// Ordered headers excluding `Date` and `X-Request-Id` (and with the 22-char CSP nonce
     /// normalized on generated `4xx`/`5xx` error responses only).
     headers: Vec<(String, Vec<u8>)>,
     has_request_id: bool,
@@ -174,7 +174,7 @@ impl CapturedResponse {
     }
 }
 
-/// Normalizes ONLY the per-request random CSP nonce on generated `4xx`/`5xx` error responses while
+/// Normalizes ONLY the per-request CSP nonce on generated `4xx`/`5xx` error responses while
 /// asserting it is a canonical 128-bit `URL_SAFE_NO_PAD` Base64 encoding (22 base64url chars with
 /// the 4 trailing pad bits zeroed, i.e. last char in `A|Q|g|w`).
 fn normalize_error_csp(raw: &[u8]) -> Result<Vec<u8>, String> {

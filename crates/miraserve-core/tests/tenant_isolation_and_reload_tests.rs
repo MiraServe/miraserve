@@ -679,7 +679,7 @@ async fn reload_refuses_docroot_overlapping_active_log_directory_and_keeps_old_c
     let cert_path = tmp.path.join("server.pem");
     let key_path = tmp.path.join("server.key");
     let (_, dev_pem) = miraserve_tls::generate_dev_certificate(
-        &["good.example".to_owned(), "evil.example".to_owned()],
+        &["good.example".to_owned(), "peer.example".to_owned()],
         &build_crypto_provider(false),
     )?;
     fs::write(&cert_path, &dev_pem.cert_pem)?;
@@ -741,7 +741,7 @@ server {{
 site "good.example" {{
     root "{www}"
 }}
-site "evil.example" {{
+site "peer.example" {{
     root "{logs}"
 }}
 "#,
@@ -759,12 +759,12 @@ site "evil.example" {{
         "expected CoreError::UnsafeDocroot, got: {err:?}"
     );
 
-    // Previous config stays live and `evil.example` is NOT served!
+    // Previous config stays live and `peer.example` is NOT served!
     let (s_good, b_good) = https_get(https_addr, &connector, "good.example", "/").await?;
     assert_eq!(s_good, StatusCode::OK);
     assert_eq!(b_good, "healthy-site-v1");
-    let (s_evil, _) = https_get(https_addr, &connector, "evil.example", "/access.log").await?;
-    assert_eq!(s_evil, StatusCode::MISDIRECTED_REQUEST);
+    let (s_peer, _) = https_get(https_addr, &connector, "peer.example", "/access.log").await?;
+    assert_eq!(s_peer, StatusCode::MISDIRECTED_REQUEST);
 
     server.shutdown().await;
     Ok(())
@@ -1019,8 +1019,8 @@ async fn tenant_symlink_error_page_into_log_dir_does_not_block_sibling_startup_o
     fs::write(&private_log, b"PRIVATE-LOG-SECRET-TOKEN=99999\n")?;
 
     // Replace tenant A's configured error page with a symlink to the log file.
-    let evil_404 = bad_tenant_root.join("404.html");
-    std::os::unix::fs::symlink(&private_log, &evil_404)?;
+    let peer_404 = bad_tenant_root.join("404.html");
+    std::os::unix::fs::symlink(&private_log, &peer_404)?;
 
     let cert_path = tls_dir.join("server.pem");
     let key_path = tls_dir.join("server.key");
@@ -1049,7 +1049,7 @@ server {{
 site "bad-tenant.example" {{
     root "{root_a}"
     error-pages {{
-        page 404 "{evil_404}"
+        page 404 "{peer_404}"
     }}
 }}
 site "good-sibling.example" {{
@@ -1059,7 +1059,7 @@ site "good-sibling.example" {{
                 cert = cert_path.to_string_lossy().replace('\\', "/"),
                 key = key_path.to_string_lossy().replace('\\', "/"),
                 root_a = bad_tenant_root.to_string_lossy().replace('\\', "/"),
-                evil_404 = evil_404.to_string_lossy().replace('\\', "/"),
+                peer_404 = peer_404.to_string_lossy().replace('\\', "/"),
                 root_b = sibling_root.to_string_lossy().replace('\\', "/"),
             )
         },
@@ -2139,14 +2139,14 @@ site "grant.example" {{
 }
 
 /// A tenant site (owner-dir) whose root becomes unsafe (here: linked to the server's log
-/// directory) is quarantined on reload: the reload applies for every other site, that site
-/// answers 503 and the log directory is never served. For a site without `owner-dir`, the same
+/// directory) is quarantined on reload: the reload applies for every other site. Check the
+/// tenant's 503 response. For a site without `owner-dir`, the same
 /// condition rejects the whole reload.
 #[tokio::test]
 async fn tenant_site_with_an_unsafe_root_is_quarantined_and_the_reload_applies() -> TestResult {
     let tmp = TempDir::new("tenant-quarantine")?;
     let www = tmp.path.join("www");
-    let home = tmp.path.join("home/evil");
+    let home = tmp.path.join("home/peer");
     let logs = tmp.path.join("logs");
     fs::create_dir_all(&www)?;
     fs::create_dir_all(&home)?;
@@ -2159,7 +2159,7 @@ async fn tenant_site_with_an_unsafe_root_is_quarantined_and_the_reload_applies()
     let cert_path = tmp.path.join("server.pem");
     let key_path = tmp.path.join("server.key");
     let (_, dev_pem) = miraserve_tls::generate_dev_certificate(
-        &["good.example".to_owned(), "evil.example".to_owned()],
+        &["good.example".to_owned(), "peer.example".to_owned()],
         &build_crypto_provider(false),
     )?;
     fs::write(&cert_path, &dev_pem.cert_pem)?;
@@ -2207,21 +2207,21 @@ server {{
     let connector = build_h1_tls_connector(&dev_pem.cert_pem)?;
 
     fs::write(www.join("index.html"), b"good-v2")?;
-    let evil = format!(
-        "site \"evil.example\" {{\n    owner-dir \"{h}\"\n    root \"{h}/public_html\"\n}}\n",
+    let peer = format!(
+        "site \"peer.example\" {{\n    owner-dir \"{h}\"\n    root \"{h}/public_html\"\n}}\n",
         h = home.to_string_lossy().replace('\\', "/")
     );
     server
-        .reload_from_str("tq-v2.kdl", &format!("{header}{}", good(&evil)))
+        .reload_from_str("tq-v2.kdl", &format!("{header}{}", good(&peer)))
         .map_err(|err| format!("reload with one unsafe tenant root should apply: {err:?}"))?;
 
     let (s_good, b_good) = https_get(https_addr, &connector, "good.example", "/").await?;
     assert_eq!(s_good, StatusCode::OK);
     assert_eq!(b_good, "good-v2", "the other site's change applied");
-    let (s_evil, b_evil) = https_get(https_addr, &connector, "evil.example", "/access.log").await?;
-    assert_eq!(s_evil, StatusCode::SERVICE_UNAVAILABLE);
+    let (s_peer, b_peer) = https_get(https_addr, &connector, "peer.example", "/access.log").await?;
+    assert_eq!(s_peer, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
-        !b_evil.contains("PRIVATE"),
+        !b_peer.contains("PRIVATE"),
         "the log directory is not served"
     );
 

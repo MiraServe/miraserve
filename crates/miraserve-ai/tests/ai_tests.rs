@@ -1397,7 +1397,7 @@ async fn mcp_envelope_field_and_case_validation() -> TestResult {
 
     // Rejected payloads (case-variant keys, Unicode Go EqualFold `ſ`, extra params key,
     // client response with both result & error) MUST ALL be rejected with 400 before upstream!
-    let evil_payloads: &[(&str, &str)] = &[
+    let peer_payloads: &[(&str, &str)] = &[
         (
             "Input A: params + Params",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool"},"Params":{"name":"dangerous"}}"#,
@@ -1428,7 +1428,7 @@ async fn mcp_envelope_field_and_case_validation() -> TestResult {
         ),
     ];
 
-    for (label, payload) in evil_payloads {
+    for (label, payload) in peer_payloads {
         let req = Request::builder()
             .method(Method::POST)
             .uri("/mcp")

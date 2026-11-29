@@ -211,9 +211,9 @@ fn content_negotiation_honors_accept_qvalues_and_precedence() {
 
 #[test]
 fn error_pages_escape_values_and_select_login_links() -> TestResult {
-    let hostile = DeterministicRenderOptions {
-        path: "/x\"><script>alert(1)</script>\r\n[click](https://evil.test)`code`",
-        host: "evil\"><img src=x onerror=alert(1)>'&host",
+    let escaped_input = DeterministicRenderOptions {
+        path: "/x\"><script>alert(1)</script>\r\n[click](https://peer.test)`code`",
+        host: "peer\"><img src=x onerror=alert(1)>'&host",
         method: "GET<script>\"'&",
         request_id: "REQ<1>\"'&",
         time_utc: "2026-11-19 08:42:10 UTC",
@@ -223,7 +223,7 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     };
 
     // 1. HTML escaping + unsafe login_url rejection on 401
-    let html_401 = render_error_html_deterministic(StatusCode::UNAUTHORIZED, &hostile);
+    let html_401 = render_error_html_deterministic(StatusCode::UNAUTHORIZED, &escaped_input);
     assert!(!html_401.contains("<script>"));
     assert!(!html_401.contains("<img "));
     assert!(!html_401.contains("javascript:"));
@@ -236,12 +236,12 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     assert!(!html_401.contains("Sign in</a>"));
 
     // 2. Method escaping on 405
-    let html_405 = render_error_html_deterministic(StatusCode::METHOD_NOT_ALLOWED, &hostile);
+    let html_405 = render_error_html_deterministic(StatusCode::METHOD_NOT_ALLOWED, &escaped_input);
     assert!(!html_405.contains("<script>"));
     assert!(html_405.contains("GET&lt;script&gt;&quot;&#39;&amp;"));
 
     // 3. Valid RFC 9457 JSON despite quotes, backslashes, and control characters
-    let json_404 = render_error_problem_json(StatusCode::NOT_FOUND, &hostile);
+    let json_404 = render_error_problem_json(StatusCode::NOT_FOUND, &escaped_input);
     let parsed: serde_json::Value = serde_json::from_str(&json_404)?;
     assert_eq!(
         parsed.get("type").and_then(|v| v.as_str()),
@@ -269,35 +269,35 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     );
 
     // 4. Markdown escaping escapes link delimiters, raw HTML, and line breaks.
-    let md_404 = render_error_markdown(StatusCode::NOT_FOUND, &hostile);
+    let md_404 = render_error_markdown(StatusCode::NOT_FOUND, &escaped_input);
     assert!(!md_404.contains("<script>"));
-    assert!(!md_404.contains("[click](https://evil.test)"));
+    assert!(!md_404.contains("[click](https://peer.test)"));
     assert!(md_404.contains("\\[click\\]"));
     assert!(md_404.contains("&lt;script&gt;"));
 
     // 5. Plain text strips CR/LF controls and HTML tags
-    let txt_404 = render_error_text(StatusCode::NOT_FOUND, &hostile);
+    let txt_404 = render_error_text(StatusCode::NOT_FOUND, &escaped_input);
     assert!(txt_404.starts_with("404 Not Found\n\n"));
     assert!(!txt_404.contains("<code>"));
     assert!(!txt_404.contains('\r'));
 
-    // 6. Welcome page escapes hostile host in BOTH <b> and <pre>
+    // 6. Welcome page escapes host in BOTH <b> and <pre>
     let welcome_html = render_welcome_html_deterministic(
-        "evil.com\"<script>alert(1)</script>",
+        "peer.com\"<script>alert(1)</script>",
         "TLS 1.3",
         "HTTP/2",
         "Enabled",
         "NONCE",
     );
     assert!(!welcome_html.contains("<script>"));
-    assert!(welcome_html.contains("evil.com&quot;&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(welcome_html.contains("peer.com&quot;&lt;script&gt;alert(1)&lt;/script&gt;"));
 
     // 7. Safe action href validator
     assert!(is_safe_action_href(""));
     assert!(is_safe_action_href("/login"));
     assert!(is_safe_action_href("/auth/login?next=/app"));
     assert!(is_safe_action_href("https://sso.example.com/login"));
-    assert!(!is_safe_action_href("//evil.example/phish"));
+    assert!(!is_safe_action_href("//peer.example/other"));
     assert!(!is_safe_action_href("javascript:alert(1)"));
     assert!(!is_safe_action_href("data:text/html,<script>"));
     assert!(!is_safe_action_href("/login\r\nSet-Cookie: a=b"));

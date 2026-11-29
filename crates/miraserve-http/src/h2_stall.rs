@@ -199,8 +199,7 @@ impl TransportWriteState {
     }
 }
 
-/// Inner body stored inside [`StreamState`] so HTTP/2 connections avoid boxing `AccessLogBody`
-/// while preserving `HttpBody` support for `redirect-only` and unit tests.
+/// Inner body stored inside [`StreamState`].
 #[allow(clippy::large_enum_variant)]
 enum StallInner {
     AccessLog(crate::AccessLogBody),
@@ -334,8 +333,7 @@ impl H2StallRegistry {
         self.guard_counting(body, None)
     }
 
-    /// Wraps an [`AccessLogBody`] directly without boxing either `AccessLogBody` or
-    /// [`H2StallBody`].
+    /// Wraps an [`AccessLogBody`] directly.
     pub(crate) fn guard_access_log(&self, body: crate::AccessLogBody) -> H2StallBody {
         self.guard_inner(StallInner::AccessLog(body), None)
     }
@@ -351,7 +349,7 @@ impl H2StallRegistry {
         // O(1) stable recycling: inspect only `front()` (oldest stream finished first, FIFO) and
         // `back()` (newest stream finished while an older stream remains open, LIFO). Both
         // `pop_front` and `pop_back` preserve the exact registration order of every surviving
-        // stream with zero linear scan below 64 entries and zero shifting of live elements.
+        // stream.
         //
         // Retention bound:
         // - When `streams.len() >= 64` (checked BEFORE popping so `len == 64` still prunes),
@@ -650,7 +648,7 @@ pub(crate) fn piece_bytes(min_rate_bps: u64, write_idle: Duration) -> usize {
 
 /// Returns whether `body` needs [`PieceBody`] to split DATA frames into chunks of at most `piece`
 /// bytes. Bodies whose exact remaining length is already at most `piece` cannot yield a DATA frame
-/// larger than `piece`, so skipping the wrapper produces identical frames without boxing.
+/// larger than `piece`, so skipping the wrapper produces identical frames.
 fn needs_piece_wrapper<B: Body>(body: &B, piece: usize) -> bool {
     let piece = piece.max(1) as u64;
     body.size_hint().exact().is_none_or(|exact| exact > piece)

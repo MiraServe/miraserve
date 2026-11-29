@@ -393,7 +393,7 @@ make_vendored_mode_copy "$C_PATCH_ESC"
 --- a/../escape.txt
 +++ b/../escape.txt
 @@ -0,0 +1 @@
-+evil
++peer
 PATCH
 } > "$C_PATCH_ESC/vendor/h2.patch"
 repin_patch_sha "$C_PATCH_ESC"
@@ -409,7 +409,7 @@ make_vendored_mode_copy "$C_PATCH_ABS"
 --- /tmp/escape.txt
 +++ /tmp/escape.txt
 @@ -0,0 +1 @@
-+evil
++peer
 PATCH
 } > "$C_PATCH_ABS/vendor/h2.patch"
 repin_patch_sha "$C_PATCH_ABS"

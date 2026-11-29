@@ -4445,7 +4445,7 @@ fn is_valid_http_header_name(name: &str) -> bool {
         })
 }
 
-/// Maximum consecutive or unmatched stray `/-` tokens permitted before rejecting as hostile input.
+/// Maximum consecutive or unmatched stray `/-` tokens permitted before rejecting.
 const MAX_SLASH_DASH_CHAIN: usize = 32;
 
 /// Pre-scans KDL input against `MAX_CONFIG_FILE_BYTES`, `MAX_KDL_NESTING_DEPTH`, and

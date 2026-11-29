@@ -958,7 +958,7 @@ impl StaticBody {
         }
     }
 
-    /// Unwraps an empty or single-chunk buffered body without boxing.
+    /// Unwraps an empty or single-chunk buffered body.
     ///
     /// # Errors
     ///
@@ -1188,8 +1188,7 @@ pub struct Lookup {
     canonical_path: String,
     found: Option<FastOpen>,
     /// Pre-probe cache timestamp and credential epoch sampled before the first filesystem access,
-    /// carried independently of whether `found` is `Some` (boxed so cache-off builds/requests keep
-    /// `Lookup` compact without heap allocation when `None`).
+    /// carried independently of whether `found` is `Some`.
     fill_start: Option<Box<FillStart>>,
 }
 
@@ -1852,8 +1851,7 @@ type AfterResolveHook = Arc<dyn Fn(&Path) + Send + Sync>;
 ///   unsuitable (`mount_id: None`, `atime_free: false`).
 /// - Latches `nowait_refused = true` per root after the first `preadv2(RWF_NOWAIT)` refusal
 ///   (`EOPNOTSUPP`, `EINVAL`, `ENOSYS`, `EPERM`) — for example on `overlayfs` or `tmpfs` — so
-///   later requests skip the zeroed buffer allocation and syscall completely and treat the root
-///   as unsuitable.
+///   later requests treat the root as unsuitable.
 /// - Refresh rule: re-evaluated whenever a `StaticServer` is opened (startup and every reload);
 ///   a live remount without a reload keeps the startup/last-reload answer until the next reload.
 #[derive(Debug)]
@@ -2088,8 +2086,6 @@ pub struct StaticServer {
     /// Monotonic milliseconds until which requests are not served on the calling (async) thread,
     /// see [`StaticServer::inline_allowed`].
     inline_paused_until_ms: Arc<AtomicU64>,
-    /// Device and inode numbers of files never served, whatever name or link reaches them (the
-    /// server's `basic-auth` users files). Empty on servers without such files: no extra work.
     secret_files: Arc<[(u64, u64)]>,
     /// True when `secret_files` carries [`UNIDENTIFIED_CREDENTIAL`]: retained-descriptor reuse
     /// and single-status fusion are disabled so the server takes the 0.1.3 fresh-resolution path.
@@ -2870,7 +2866,7 @@ impl StaticServer {
     }
 
     /// Like [`Self::serve_canonical_with_query`] for callers that already checked that no file
-    /// cache is attached: runs the uncached serving path directly with zero file-cache checks.
+    /// cache is attached. Uses the uncached serving path.
     pub async fn serve_canonical_with_query_no_cache(
         &self,
         method: &Method,
@@ -3019,7 +3015,7 @@ impl StaticServer {
     }
 
     /// Like [`Self::serve_canonical_looked_up`] for callers that already checked that no file
-    /// cache is attached: runs the uncached serving path directly with zero file-cache checks.
+    /// cache is attached. Uses the uncached serving path.
     pub async fn serve_canonical_looked_up_no_cache(
         &self,
         method: &Method,
@@ -3230,7 +3226,7 @@ impl StaticServer {
     }
 
     /// Like [`Self::resolve_script_directory_index_keeping`] for callers that already checked
-    /// that no file cache is attached: performs zero file-cache checks.
+    /// that no file cache is attached. Uses the uncached serving path.
     pub async fn resolve_script_directory_index_keeping_no_cache(
         &self,
         method: &Method,
@@ -3285,7 +3281,7 @@ impl StaticServer {
     }
 
     /// Like [`Self::serve_canonical_or_script_index`] for callers that already checked that no
-    /// file cache is attached: performs zero file-cache checks on all platforms.
+    /// file cache is attached. Uses the uncached serving path.
     #[allow(clippy::too_many_arguments)]
     pub async fn serve_canonical_or_script_index_no_cache(
         &self,
@@ -3419,7 +3415,7 @@ impl StaticServer {
     }
 
     /// Cache-aware counterpart of [`Self::serve_canonical_or_script_index`] on Linux: checks the
-    /// opt-in file cache without syscalls before touching disk, and on a miss preserves both the
+    /// opt-in file cache before touching disk, and on a miss preserves both the
     /// 0.1.4 single-pass descriptor retention / combined breaker interval and the pre-first-access
     /// [`FillStart`] (recording it in `sampled_out` so a `ScriptRewrite` can carry it forward).
     #[cfg(target_os = "linux")]
@@ -5432,8 +5428,7 @@ impl StaticServer {
     }
 
     /// Like [`Self::serve_try_files_canonical_routed`] for callers that already checked that no
-    /// file cache is attached: runs the uncached `try-files` loop directly with zero file-cache
-    /// checks.
+    /// file cache is attached. Uses the uncached serving path.
     #[allow(clippy::too_many_arguments)]
     pub async fn serve_try_files_canonical_routed_no_cache(
         &self,
@@ -5574,13 +5569,7 @@ impl StaticServer {
         }
     }
 
-    /// Files this server never serves (see the `secret_files` field), from
-    /// [`handle_identities`]. Set when a configuration is compiled.
-    ///
-    /// On a cache-less server (`file_cache` is `None`), performs a single `None` check and
-    /// assigns `secret_files` with zero slice scan (important for per-request `ai-publish`
-    /// release serving). On a cache-enabled server, scans for [`UNIDENTIFIED_CREDENTIAL`]
-    /// (suppressing hits and admissions while present) and allocates a fresh namespace ID.
+    /// Sets the credential identities and refreshes the cache namespace when a cache is attached.
     pub fn set_secret_files(&mut self, secret_files: Arc<[(u64, u64)]>) {
         self.has_unidentified_credential =
             !secret_files.is_empty() && secret_files.contains(&UNIDENTIFIED_CREDENTIAL);
@@ -5867,8 +5856,6 @@ impl StaticServer {
                 "confined error page path is not a regular file",
             ));
         }
-        // A users file or private key under another name is never served, as an error page
-        // either.
         if is_secret_file(&file, &self.secret_files) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -7106,7 +7093,7 @@ fn visit_static_path_segments<E>(
 
 /// Fast-path check for [`normalize_static_lookup_path`]: returns `true` when `path` is already
 /// in the exact normalized URL form (leading `'/'`, no `'\0'`/`'\\'`, no repeated `'/'`, and no
-/// `"."` or `".."` segments), so the caller can borrow it without allocating.
+/// `"."` or `".."` segments), so the caller can borrow it.
 fn is_already_normalized_static_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
@@ -7131,7 +7118,7 @@ fn is_already_normalized_static_path(path: &str) -> bool {
 /// (including paths ending in `"/."`).
 ///
 /// Returns `None` when static resolution would reject the path (`400 Bad Request`). Borrows
-/// `path` without allocating when it is already normalized.
+/// `path` when it is already normalized.
 #[must_use]
 pub fn normalize_static_lookup_path(path: &str) -> Option<Cow<'_, str>> {
     if is_already_normalized_static_path(path) {
@@ -7166,7 +7153,7 @@ fn sanitize_request_path<'a>(
 
     // When `decoded` is borrowed from `uri_path`, already normalized (single leading
     // `'/'`, optional single trailing `'/'`, no empty/`"."` segments), and uses native path
-    // separators (`cfg!(unix)` or a single segment), validate in-place without heap allocation
+    // separators (`cfg!(unix)` or a single segment), validate in-place
     // using the exact same segment precedence as `visit_static_path_segments`.
     if let Cow::Borrowed(raw) = decoded {
         if raw.contains('\0') || raw.contains('\\') {
@@ -8677,7 +8664,7 @@ type FastStaticIndex = (PathBuf, File, FastMeta, bool);
 
 #[allow(
     clippy::large_enum_variant,
-    reason = "ephemeral stack return carrying Metadata without heap allocation"
+    reason = "ephemeral stack return carrying Metadata"
 )]
 enum FastStaticIndexOutcome {
     Found(FastStaticIndex),
@@ -8727,7 +8714,7 @@ fn find_fast_static_index(
 
 #[allow(
     clippy::large_enum_variant,
-    reason = "ephemeral stack return carrying OpenedTarget without heap allocation"
+    reason = "ephemeral stack return carrying OpenedTarget"
 )]
 enum LeafResolveOutcome<'a> {
     Resolved(TargetResolution<'a>),
@@ -9586,7 +9573,7 @@ pub fn content_type_for_path(path: &Path) -> String {
     with_mime_entry(path, |entry| entry.content_type.to_string())
 }
 
-/// Returns whether [`content_type_for_path`] starts with `"text/html"` without allocating.
+/// Returns whether [`content_type_for_path`] starts with `"text/html"`.
 #[must_use]
 pub fn is_html_path(path: &Path) -> bool {
     with_mime_entry(path, |entry| entry.is_html)
@@ -10353,7 +10340,7 @@ enum FastResolveCachingOutcome<'a> {
 
 #[allow(
     clippy::large_enum_variant,
-    reason = "ephemeral stack return carrying OpenedTarget without heap allocation"
+    reason = "ephemeral stack return carrying OpenedTarget"
 )]
 enum LeafResolveCachingOutcome<'a> {
     Resolved(TargetResolution<'a>, u64),
@@ -12032,7 +12019,7 @@ fn read_exact_or_eof_positional(
 }
 
 /// Reads one streamed chunk of up to `max_read` bytes at `offset` on a blocking-pool thread using
-/// positional I/O and returning the buffer directly as `Bytes` without an intermediate copy.
+/// positional I/O and returning the buffer directly as `Bytes`.
 fn read_chunk_positional_blocking(
     file: &std::fs::File,
     offset: u64,
@@ -12044,7 +12031,7 @@ fn read_chunk_positional_blocking(
     #[cfg(unix)]
     {
         // `rustix::io::pread` with `spare_capacity` writes directly into the `Vec` that becomes
-        // the `Bytes` frame: no pre-zeroing, no intermediate buffer, no `copy_from_slice`.
+        // the `Bytes` frame.
         let mut buf = Vec::with_capacity(max_read);
         loop {
             match rustix::io::pread(file, rustix::buffer::spare_capacity(&mut buf), offset) {
@@ -12248,7 +12235,7 @@ enum NowaitReadOutcome {
 /// Locked `rustix` 1.1.6 gates `preadv2` and `ReadWriteFlags` behind
 /// `#[cfg(all(linux_kernel, not(target_os = "android")))]` and takes `&mut [IoSliceMut<'_>]`
 /// (which requires initialized memory without `unsafe`), so the chunk is read straight into a
-/// zeroed `Vec<u8>` and converted to `Bytes` without any extra copy.
+/// zeroed `Vec<u8>` and converted to `Bytes`.
 #[cfg(target_os = "linux")]
 fn preadv2_nowait_chunk<Fd: std::os::fd::AsFd>(
     file: Fd,
@@ -12946,8 +12933,7 @@ pub fn find_symlink_component(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Opens a confined relative file inside `dir` with `O_NONBLOCK` on Unix so a tenant-created
-/// FIFO or special file never stalls startup, reload, or worker threads before `fstat` rejects it.
+/// Opens a confined relative file inside `dir` with `O_NONBLOCK` on Unix.
 fn open_confined_nonblocking(dir: &Dir, rel: &Path) -> std::io::Result<cap_std::fs::File> {
     test_hooks::note_open();
     let mut opts = cap_std::fs::OpenOptions::new();
@@ -13515,8 +13501,7 @@ pub fn read_no_symlink_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Stri
 }
 
 /// [`read_no_symlink_file`] that also refuses a file whose identity (device, inode) is one of
-/// `secret_files` (see [`StaticServer::set_secret_files`]): a credential file under another
-/// name is never returned as a response body.
+/// `secret_files` (see [`StaticServer::set_secret_files`]).
 ///
 /// # Errors
 /// As [`read_no_symlink_file`], and when the opened file is one of `secret_files`.
@@ -15329,7 +15314,7 @@ mod path_norm_tests {
     #[test]
     fn normalize_static_lookup_path_matches_static_sanitization()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Already-normalized paths are borrowed without allocation.
+        // Already-normalized paths are borrowed.
         for already in ["/", "/version.json", "/shell/", "/a/b/c", "/.well-known/a"] {
             let norm = normalize_static_lookup_path(already);
             assert!(
@@ -20442,13 +20427,11 @@ mod file_cache_policy_tests {
         Ok(())
     }
 
-    /// `set_secret_files` performs zero marker scans on a cache-less
-    /// server (such as per-request `ai-publish` release serving), while scanning once when
-    /// attaching or updating a cache-enabled server.
+    /// `set_secret_files` updates the cache marker helper when a file cache is attached.
     #[test]
-    fn set_secret_files_skips_scan_when_cache_off() -> TestResult {
+    fn set_secret_files_updates_cache_marker_when_attached() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.blocking_read();
-        let root = temp_dir("fc-no-scan")?;
+        let root = temp_dir("fc-marker")?;
         let mut off_server = StaticServer::open(&root, StaticConfig::default())?;
         let mut secrets: Vec<(u64, u64)> = (1..=64_u64).map(|i| (1, i)).collect();
         let secrets_without_marker: Arc<[(u64, u64)]> = Arc::from(secrets.clone());
@@ -20461,10 +20444,10 @@ mod file_cache_policy_tests {
         let scans_when_off = SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get);
         assert_eq!(
             scans_when_off, 0,
-            "set_secret_files must NOT scan for UNIDENTIFIED_CREDENTIAL on a cache-less server"
+            "Expected zero calls to the cache marker helper"
         );
 
-        // Attaching a file cache scans the existing `secret_files` once and detects the marker
+        // Attaching a file cache calls the cache marker helper once and detects the marker
         // that was set earlier.
         let clock = ManualClock::new();
         let cache = FileCache::with_clock(
@@ -20473,7 +20456,11 @@ mod file_cache_policy_tests {
             clock.cache_clock(),
         );
         let mut on_server = off_server.with_file_cache(cache, Duration::from_secs(10));
-        assert_eq!(SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get),
+            1,
+            "Expected one call to the cache marker helper on cache attachment"
+        );
         assert!(
             on_server
                 .file_cache
@@ -20482,9 +20469,14 @@ mod file_cache_policy_tests {
             "with_file_cache must detect UNIDENTIFIED_CREDENTIAL set before attachment"
         );
 
-        // Calling `set_secret_files` on a cache-enabled server DOES scan once and updates the flag.
+        // Calling `set_secret_files` on a cache-enabled server calls the cache marker helper once
+        // and updates the flag.
         on_server.set_secret_files(secrets_without_marker);
-        assert_eq!(SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get), 2);
+        assert_eq!(
+            SECRET_MARKER_SCAN_COUNT.with(std::cell::Cell::get),
+            2,
+            "Expected a second call to the cache marker helper after set_secret_files"
+        );
         assert!(
             on_server
                 .file_cache
@@ -21992,7 +21984,7 @@ mod file_cache_policy_tests {
         Ok(())
     }
 
-    /// Cache hits perform zero file I/O and do not cool or heat the
+    /// Cache hits do not cool or heat the
     /// inline circuit breaker (and still serve from memory while the breaker is paused); on Linux,
     /// cache fills time their combined inline operation on the breaker identically to 0.1.4.
     #[tokio::test]
@@ -26530,7 +26522,7 @@ mod root_read_policy_tests {
                                 #[cfg(unix)]
                                 assert!(
                                     matches!(rel, Cow::Borrowed(_)),
-                                    "expected zero-alloc Cow::Borrowed for canonical path {input:?}"
+                                    "expected Cow::Borrowed for canonical path {input:?}"
                                 );
                             }
                             OracleOut::Valid {

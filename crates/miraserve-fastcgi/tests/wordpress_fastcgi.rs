@@ -169,12 +169,12 @@ async fn tcp_fastcgi_executes_wordpress_post_strips_httpoxy_and_parses_cgi_statu
     assert_eq!(redir_resp.headers().get_all(SET_COOKIE).iter().count(), 2);
 
     // Script traversal rejected before touching PHP-FPM
-    let evil_req = FastCgiRequest {
+    let peer_req = FastCgiRequest {
         script_name: "/../../etc/passwd",
         ..req
     };
     assert!(matches!(
-        client.execute(&evil_req).await,
+        client.execute(&peer_req).await,
         Err(FastCgiError::UnsafeScriptPath(_))
     ));
 

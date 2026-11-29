@@ -184,27 +184,27 @@ site "php.example.test" {{
     );
 
     // 3. Nonexistent scripts and `wordpress-hardened` PATH_INFO paths do not invoke PHP-FPM.
-    let hits_before_evil = hits.load(Ordering::Acquire);
-    for evil in [
-        "/uploads/photo.jpg/evil.php",
+    let hits_before_peer = hits.load(Ordering::Acquire);
+    for peer in [
+        "/uploads/photo.jpg/peer.php",
         "/missing.php/extra",
         "/wp-config.php/extra",
     ] {
         let r = Request::builder()
             .method(Method::GET)
-            .uri(evil)
+            .uri(peer)
             .header(HOST, "php.example.test")
             .body(empty_http_body())?;
         let resp = engine.handle_request(r, &ctx).await;
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "unexpected status for {evil}"
+            "unexpected status for {peer}"
         );
     }
     assert_eq!(
         hits.load(Ordering::Acquire),
-        hits_before_evil,
+        hits_before_peer,
         "blocked/nonexistent PATH_INFO requests must not reach PHP-FPM"
     );
 

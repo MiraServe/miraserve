@@ -395,7 +395,7 @@ fn cow_redaction_borrows_clean_inputs_and_matches_edge_cases() {
     };
     use std::borrow::Cow;
 
-    // Clean paths, URLs, and headers return Cow::Borrowed without allocating.
+    // Clean paths, URLs, and headers return Cow::Borrowed.
     assert!(matches!(
         redact_request_target_cow("/1k.txt"),
         Cow::Borrowed("/1k.txt")

@@ -37,16 +37,15 @@ pub enum MigrateError {
         /// Oversized input path.
         path: PathBuf,
     },
-    /// All candidate routes/sites were withheld because untranslatable security directives
-    /// (authentication, ACLs, rate limits, mTLS) were present.
+    /// Site, route or header migration items require manual porting and no sites remained.
     #[error(
-        "refused to emit open routes: all sites/routes in {format} config had untranslatable security controls ({} issue(s))",
+        "{} migration item(s) require manual porting in {format} config. Configure these items before deployment.",
         downgrades.len()
     )]
     AllRoutesBlockedBySecurity {
         /// Format used for parsing.
         format: SourceFormat,
-        /// Exact security directives that caused routes to be withheld.
+        /// Migration items recorded for this error.
         downgrades: Vec<MigrationNote>,
     },
     /// No sites or routes could be recognized from the input.
@@ -109,9 +108,7 @@ pub fn detect_format(input: &str) -> SourceFormat {
 /// Options controlling [`migrate_str_with_options`] and [`migrate_file_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct MigrateOptions {
-    /// When `true`, globally security-blocked sites are still rendered into `report.kdl`
-    /// (with `report.security_downgrades` populated) rather than returning
-    /// [`MigrateError::AllRoutesBlockedBySecurity`]. Default is `false` (fail-closed).
+    /// Requests a draft of the sites and routes the importer can render.
     pub allow_insecure: bool,
     /// Optional local directory root containing a copied/uploaded server config tree,
     /// used to remap absolute `include` paths (such as `/etc/nginx/conf.d/*.conf`) strictly inside
@@ -121,8 +118,7 @@ pub struct MigrateOptions {
 
 /// Imports a legacy configuration string into validated MiraServe KDL v2 (fail-closed default).
 ///
-/// By default, the CLI withholds output when the importer reports an untranslatable security
-/// control.
+/// By default, the CLI withholds output when migration items require manual porting.
 ///
 /// # Errors
 /// Returns [`MigrateError`] if no sites remain or generated KDL fails validation.

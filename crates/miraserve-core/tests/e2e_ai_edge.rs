@@ -1836,7 +1836,7 @@ site "dn-test.example.test" {{
 
 /// Live reload docroot confinement and publish preflight parity:
 /// 1. Reloading a site whose `root` now points at the running server's effective `--acme-dir`
-///    MUST be rejected (`CoreError::UnsafeDocroot`) so ACME private keys are never served.
+///    MUST be rejected (`CoreError::UnsafeDocroot`).
 /// 2. Reloading a site whose `root` is a symlink to `/etc` MUST be rejected (`CoreError::UnsafeDocroot`).
 /// 3. Reload verifies the selected release against current preflight checks and serves the
 ///    compliant history entry.
@@ -1962,7 +1962,7 @@ site "pub-reload.example.test" {{
         reload_acme.is_err(),
         "reload overlapping effective --acme-dir MUST fail, got: {reload_acme:?}"
     );
-    // Live server MUST continue serving original safe root, NOT ACME private keys!
+    // Check the original root response.
     let (mut st_tx, st_conn) = connect_https(
         https_addr,
         "static-reload.example.test",
@@ -2016,30 +2016,30 @@ site "pub-reload.example.test" {{
         ext_cfg,
         Some("pub-reload.example.test".to_owned()),
     )?;
-    let evil_bundle = SiteBundle {
+    let peer_bundle = SiteBundle {
         files: BTreeMap::from([(
             "index.html".to_owned(),
             b"<!doctype html><html><body><script>alert(1)</script></body></html>".to_vec(),
         )]),
-        note: Some("evil".to_owned()),
+        note: Some("peer".to_owned()),
         created_at_unix: now_unix.saturating_sub(5),
         site_id: Some("pub-reload.example.test".to_owned()),
     };
-    let evil_rel = ext_store.publish(&SignedBundle::sign(evil_bundle, &deploy_key))?;
-    let src = ext_storage.join("releases").join(&evil_rel.release_id);
-    let dst = pub_storage.join("releases").join(&evil_rel.release_id);
+    let peer_rel = ext_store.publish(&SignedBundle::sign(peer_bundle, &deploy_key))?;
+    let src = ext_storage.join("releases").join(&peer_rel.release_id);
+    let dst = pub_storage.join("releases").join(&peer_rel.release_id);
     std::fs::create_dir_all(dst.join("public"))?;
     std::fs::copy(src.join("release.json"), dst.join("release.json"))?;
     std::fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
 
     // Select the test release and record scanner version 1 in the fixture.
     let modified_active = json!({
-        "active_release_id": evil_rel.release_id,
-        "history": [good_rel.release_id, evil_rel.release_id],
+        "active_release_id": peer_rel.release_id,
+        "history": [good_rel.release_id, peer_rel.release_id],
         "max_created_at_unix": now_unix.saturating_sub(5),
         "verified_active": {
-            "release_id": evil_rel.release_id,
-            "manifest_sha256": evil_rel.manifest_sha256,
+            "release_id": peer_rel.release_id,
+            "manifest_sha256": peer_rel.manifest_sha256,
             "scanner_version": 1,
             "preflight_checks": ["no-secrets"]
         }

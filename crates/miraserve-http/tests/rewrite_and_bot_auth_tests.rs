@@ -329,8 +329,7 @@ async fn placeholder_text_in_the_request_is_not_expanded() -> TestResult {
     Ok(())
 }
 
-/// Path and query are expanded separately, so an empty query can neither join two
-/// slashes into a `//host` form nor turn a fixed query parameter into path text.
+/// Path and query are expanded separately.
 #[tokio::test]
 async fn empty_query_does_not_change_the_shape_of_a_redirect() -> TestResult {
     let s = site("query", REDIRECT_ROUTES)?;
@@ -338,9 +337,9 @@ async fn empty_query_does_not_change_the_shape_of_a_redirect() -> TestResult {
     assert_eq!(get(&s, "/q").await?.1, "/new?a=1");
     assert_eq!(get(&s, "/q?x=1&y=2").await?.1, "/new?x=1&y=2&a=1");
 
-    let (status, location, _) = get(&s, "/w/evil.example.test/x").await?;
+    let (status, location, _) = get(&s, "/w/peer.example.test/x").await?;
     assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(location, "/?/evil.example.test/x");
+    assert_eq!(location, "/?/peer.example.test/x");
     assert!(
         !location.starts_with("//"),
         "a local redirect must stay local: {location}"
@@ -569,7 +568,7 @@ async fn header_conditions_see_values_with_opaque_bytes() -> TestResult {
     let mut opaque = HeaderMap::new();
     opaque.insert(
         "referer",
-        HeaderValue::from_bytes(b"https://evil.example/\xff")?,
+        HeaderValue::from_bytes(b"https://peer.example/\xff")?,
     );
     assert_eq!(
         send_with(&s, Method::GET, "/img/a.txt", &opaque).await?.0,

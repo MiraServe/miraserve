@@ -1,5 +1,5 @@
 //! Full-stack Milestone 4 end-to-end test over live PQC TLS 1.3 (`X25519MLKEM768`):
-//! - Split-privilege `miraserve-keyd` signing daemon (worker process never loads private keys)
+//! - Split-daemon inbound TLS signing through a loopback `KeydServer`.
 //! - Sandboxed Wasmtime plugins (normal execution + fuel exhaustion in a looping module)
 //! - RFC 9849 ECH key-ring initialization, `rustls::client::EchConfig` verification & rotation
 //! - Live Prometheus metrics scraping verifying TLS PQC/split-key, HTTP, security & WASM counters
@@ -86,9 +86,9 @@ async fn live_split_keyd_pqc_wasm_ech_and_prometheus_telemetry() -> TestResult {
 "#,
     )?;
 
-    let dos_wat_path = tmp.path.join("spin.wat");
+    let loop_wat_path = tmp.path.join("spin.wat");
     fs::write(
-        &dos_wat_path,
+        &loop_wat_path,
         r#"
 (module
   (memory (export "memory") 1)
@@ -100,7 +100,7 @@ async fn live_split_keyd_pqc_wasm_ech_and_prometheus_telemetry() -> TestResult {
 "#,
     )?;
 
-    // 2. Start isolated split-privilege `miraserve-keyd` holding the private TLS key!
+    // 2. Start the loopback keyd signing service.
     let provider = build_crypto_provider(true);
     let (real_ck, cert_pem) = generate_dev_certificate(&["edge.m4.test".to_owned()], &provider)?;
     let mut key_store = KeydKeyStore::new();
@@ -115,7 +115,7 @@ async fn live_split_keyd_pqc_wasm_ech_and_prometheus_telemetry() -> TestResult {
 
     let (tls_port, metrics_port) = reserve_two_free_ports()?;
     let ok_path_str = ok_wat_path.to_string_lossy().replace('\\', "/");
-    let dos_path_str = dos_wat_path.to_string_lossy().replace('\\', "/");
+    let loop_path_str = loop_wat_path.to_string_lossy().replace('\\', "/");
 
     // Check the ECH configuration diagnostic, then start the split-daemon worker with WASM routes and Prometheus.
     let kdl_ech_rejected = format!(
@@ -166,7 +166,7 @@ site "edge.m4.test" {{
     }}
 
     route "/loop/*" {{
-        wasm-plugin "{dos_path_str}" max-memory="1MB" max-fuel=20000 timeout="1s"
+        wasm-plugin "{loop_path_str}" max-memory="1MB" max-fuel=20000 timeout="1s"
     }}
 }}
 "#
@@ -250,7 +250,7 @@ site "edge.m4.test" {{
     assert_eq!(
         keyd.signatures_served(),
         1,
-        "TLS handshake must have been signed remotely by isolated keyd"
+        "Expected one keyd signature for the TLS handshake."
     );
 
     let (mut sender, conn) =
@@ -283,7 +283,7 @@ site "edge.m4.test" {{
 
     // 6b. The looping module returns 504.
     sender.ready().await?;
-    let dos_resp = sender
+    let loop_resp = sender
         .send_request(
             Request::builder()
                 .uri("/loop/spin")
@@ -291,9 +291,9 @@ site "edge.m4.test" {{
                 .body(Empty::<Bytes>::new())?,
         )
         .await?;
-    assert_eq!(dos_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(loop_resp.status(), StatusCode::GATEWAY_TIMEOUT);
     // Drain the 504 body and wait for the HTTP/1 connection to become ready before reusing it.
-    let _ = dos_resp.into_body().collect().await?;
+    let _ = loop_resp.into_body().collect().await?;
     sender.ready().await?;
 
     // 6c. The next request returns 200.

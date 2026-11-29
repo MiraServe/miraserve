@@ -18,7 +18,7 @@ pub const ACME_TLS_ALPN_PROTOCOL: &[u8] = b"acme-tls/1";
 pub struct AcmeChallengeStore {
     alpn_certs: ArcSwap<HashMap<String, Arc<CertifiedKey>>>,
     /// Domain-scoped HTTP-01 challenges keyed by `lowercased_domain -> (token -> key_auth)`.
-    /// Nested maps allow borrowed `(&str, &str)` lookups without allocating a composite key.
+    /// Nested maps allow borrowed `(&str, &str)` lookups.
     http01_tokens: ArcSwap<HashMap<String, HashMap<String, String>>>,
 }
 
@@ -93,8 +93,7 @@ impl AcmeChallengeStore {
     }
 
     /// Returns `true` if an active HTTP-01 challenge token exists strictly for `(domain, token)`
-    /// (RFC 8555 §8.3), without cloning the key authorization or allocating when the store is
-    /// empty or `domain` is already lowercase.
+    /// (RFC 8555 §8.3).
     #[must_use]
     pub fn has_http01_token(&self, domain: &str, token: &str) -> bool {
         let snap = self.http01_tokens.load();
@@ -111,8 +110,7 @@ impl AcmeChallengeStore {
         }
     }
 
-    /// Looks up the HTTP-01 key authorization strictly for `(domain, token)` (RFC 8555 §8.3),
-    /// avoiding heap allocation on empty stores and on misses for already-lowercase `domain`.
+    /// Looks up the HTTP-01 key authorization strictly for `(domain, token)` (RFC 8555 §8.3).
     #[must_use]
     pub fn get_http01_token(&self, domain: &str, token: &str) -> Option<String> {
         let snap = self.http01_tokens.load();

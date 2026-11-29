@@ -670,7 +670,7 @@ mod tests {
             "/%2e%2e/etc/passwd",
             "/%2e%2e;foo/bar",
             "/%u002e%u002e/etc/passwd",
-            "/%5c/evil",
+            "/%5c/peer",
             "/%00/null",
             "/%C0%AF/overlong",
             "/%E0%80%AE/overlong",

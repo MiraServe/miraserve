@@ -420,18 +420,17 @@ to ACME). Check every proxied route in the draft for `allow-upgrades`: the impor
 `allow-upgrades #false` on some routes and leaves the line out on others (a route without the line
 allows WebSocket upgrades). Set it to what the original server did for that route.
 
-By default, the importer exits nonzero and withholds the output file when it reports an untranslatable
-security control. On a successful import, review every manual note and compare routes, listeners and
-access controls with the source configuration:
+By default, the CLI withholds output when migration items require manual porting:
 
 ```text
-SECURITY ERROR: refused to emit open routes from nginx config (1 untranslatable security control(s)):
+SECURITY ERROR: 1 migration item(s) require manual porting in nginx config. Configure the listed items before deployment.
   ! line 7 (lua_code_cache): Server-level Nginx directive 'lua_code_cache': Port this directive's access policy before deployment.
 ```
 
 That is the intended result. Tell the user which line it is, work out what that rule did, and write the
 equivalent by hand from the documentation. Do not use `--allow-insecure` to get past it without the
-user's explicit decision. Rules in `.htaccess` files are never imported.
+user's explicit decision. On a successful import, review every manual note and compare routes, listeners
+and access controls with the source configuration. Rules in `.htaccess` files are never imported.
 
 ## 8. Without the package
 

@@ -552,10 +552,7 @@ impl Clone for InTaskExec {
                 // Every connection-setup clone (`AutoConnBuilder::new` and `http2::Builder` at
                 // `server/conn/http2.rs:319`) runs while `handoff == HANDOFF_EMPTY`, keeping
                 // `InTaskExecKind::PerRequest`. The per-stream clone at `L313` sees a pending
-                // decision and returns `InTaskExecKind::UpgradeOnly`, which avoids an `Arc`
-                // refcount round-trip on every request AND guarantees a concurrently running
-                // spawned `CONNECT` stream's `execute_upgrade` can never race with or steal from
-                // `inner.handoff`.
+                // decision and returns `InTaskExecKind::UpgradeOnly`.
                 if inner.handoff.load(Ordering::Relaxed) == HANDOFF_EMPTY {
                     Self(InTaskExecKind::PerRequest(Arc::clone(inner)))
                 } else {

@@ -107,8 +107,7 @@ pub use router::{
 pub type HttpBody = BoxBody<Bytes, HttpError>;
 
 /// Internal concrete request body flowing from `serve_hyper_connection_with_control` through the
-/// router into handlers without heap-boxing empty bodies or double-boxing `BoundedBody<Incoming>`
-/// on reverse-proxy uploads.
+/// router into handlers.
 pub(crate) enum PipeReqBody {
     Empty,
     BoundedIncoming(Box<miraserve_security::BoundedBody<Incoming>>),
@@ -186,8 +185,7 @@ impl http_body::Body for PipeReqBody {
 }
 
 /// Internal concrete response body flowing from handlers (`ReverseProxy`, `StaticServer`, error
-/// pages) into [`AccessLogBody`] and [`HyperResponseBody`] without boxing `Full(Bytes)` or
-/// double-boxing `ProxyResponseBody`.
+/// pages) into [`AccessLogBody`] and [`HyperResponseBody`].
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PipeRespBody {
     Empty,
@@ -962,7 +960,7 @@ impl HttpEngine {
     }
 
     /// Dispatches a full HTTP request through the active compiled router and emits
-    /// secret-redacted structured access logs.
+    /// structured access logs.
     ///
     /// Emits a structured `miraserve::access` log entry once the response body finishes or errors.
     pub async fn handle_request(
@@ -978,8 +976,7 @@ impl HttpEngine {
 
     /// Internal request pipeline shared by [`Self::handle_request`] and hyper H1/H2 connections.
     ///
-    /// Hyper connections pass `conn_writer` directly and receive a concrete `Response<AccessLogBody>`
-    /// without allocating a `TransportOutcome`, a `Response::extensions` map, or a `BoxBody`.
+    /// Hyper connections pass `conn_writer` directly and receive a concrete `Response<AccessLogBody>`.
     async fn handle_request_tracked(
         &self,
         req: Request<PipeReqBody>,
@@ -1067,7 +1064,7 @@ impl HttpEngine {
                 }
             }
 
-            // Capture independently owned, already redacted and escaped access-log metadata before
+            // Capture independently owned, escaped access-log metadata before
             // moving `req` into router dispatch: no `HeaderValue`,
             // `Uri`, or other handle into hyper's request-head buffer outlives `req`, and `latency_us`
             // covers the redaction work.
@@ -1611,8 +1608,7 @@ impl HttpEngine {
             hyper_util::server::conn::auto::UpgradeableConnection::graceful_shutdown,
         ));
 
-        // Bound protocol-sniff / pre-first-request silence by `header_read` timeout so
-        // peers that connect and send zero bytes can never pin connection slots indefinitely.
+        // Bound protocol-sniff / pre-first-request silence by `header_read` timeout.
         let mut first_req_deadline = pin!(tokio::time::sleep(header_timeout));
         let mut first_req_timer_active = true;
 
@@ -2156,13 +2152,11 @@ impl std::fmt::Display for IpText {
     }
 }
 
-/// Inline byte capacity for [`AccessLogStrings`] (fits minimal and 12-header browser requests
-/// including a full User-Agent and Referer without heap allocation; longer lines spill to `Heap`).
+/// Inline byte capacity for [`AccessLogStrings`].
 const ACCESS_LOG_INLINE_CAP: usize = 192;
 
-/// Independently owned, already redacted and escaped string fields of an [`AccessLogRecord`]
-/// packed into a single inline buffer when `<= 192` bytes (stored inline without heap allocation on the common
-/// path) or a single contiguous `String` when longer.
+/// Independently owned, escaped string fields of an [`AccessLogRecord`]
+/// packed into a single inline buffer when `<= 192` bytes or a single contiguous `String` when longer.
 enum AccessLogStrings {
     Inline {
         buf: [u8; ACCESS_LOG_INLINE_CAP],
@@ -2358,7 +2352,7 @@ struct AccessLogRecord {
     started: Instant,
     /// Owned handle used only when not attached to a per-connection `ConnWriteTracker`
     /// (direct `handle_request` / HTTP/3). Hyper H1/H2 connections reuse the single
-    /// `Arc<TelemetryRegistry>` held by `ConnWriteTracker` without cloning per request.
+    /// `Arc<TelemetryRegistry>` held by `ConnWriteTracker`.
     telemetry: Option<Arc<TelemetryRegistry>>,
     request_id: pages::RequestId,
     proto: &'static str,

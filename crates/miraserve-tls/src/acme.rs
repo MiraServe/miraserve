@@ -1292,8 +1292,7 @@ impl AcmeManager {
                             let key = domain.to_ascii_lowercase();
                             let issued_now = Instant::now();
                             // Record order timestamp and enforce a post-issuance ARI
-                            // cooldown of `max(Retry-After, 3h)` instead of clearing `ari_next_poll`
-                            // so a failed disk persist or sticky ARI window can NEVER spin orders!
+                            // cooldown of `max(Retry-After, 3h)` instead of clearing `ari_next_poll`.
                             last_order_at.insert(key.clone(), issued_now);
                             let cooldown = last_retry_after
                                 .get(&key)

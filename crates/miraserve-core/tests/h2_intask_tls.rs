@@ -2699,8 +2699,8 @@ site "rel.h2it.test" {{
         let (mut sender, conn_task) =
             connect_h2_tls::<Empty<Bytes>>(https_addr, "rel.h2it.test", &tls_cfg).await?;
 
-        // Part 1: Unsuitable (`relatime`) root spawns `SharedInline` task for `GET`, keeps `HEAD` and
-        // warm `file-cache` hits in-task with 0 spawns, and never stalls sibling streams.
+        // Part 1: Unsuitable (`relatime`) root spawns `SharedInline` task for `GET` and keeps `HEAD` and
+        // warm `file-cache` hits in-task with 0 spawns.
         {
             let _force_relatime =
                 miraserve_static::test_root_atime_free_override_guard(Some(false));

@@ -137,7 +137,7 @@ fn handle_tag(tag_name: &str, skip_tag: &mut Option<&'static str>, out: &mut Str
     }
 }
 
-/// Single-pass HTML entity decoder (eliminates repeated full-string reallocations).
+/// Single-pass HTML entity decoder.
 fn decode_basic_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;

@@ -457,7 +457,7 @@ fn publish_manifest_preflight_and_rollback_hardening() -> TestResult {
     };
     assert_ne!(b_note.canonical_manifest(), b_real.canonical_manifest());
 
-    // 2. Preflight blocks pre-compressed `.gz`, Windows drive `C:evil`, non-UTF-8 HTML,
+    // 2. Preflight blocks pre-compressed `.gz`, Windows drive `C:peer`, non-UTF-8 HTML,
     //    SVG inline `<script>`, `onfocus`, `srcdoc`, entity-encoded `javascript:`,
     //    `data-x="application/json"` attribute, reversed CSP meta attributes, and invalid-UTF-8 secrets
     let checks = vec![
@@ -467,7 +467,7 @@ fn publish_manifest_preflight_and_rollback_hardening() -> TestResult {
     ];
     for (name, bytes, expected_rule) in [
         ("index.html.gz", b"gz".as_slice(), "SAFE_PATH"),
-        ("C:evil.txt", b"x".as_slice(), "SAFE_PATH"),
+        ("C:peer.txt", b"x".as_slice(), "SAFE_PATH"),
         ("bad.html", &[0xFF, 0xFE, b'<', b's'], "NO_INLINE_SCRIPTS"),
         (
             "icon.svg",
@@ -1375,7 +1375,7 @@ fn publish_auth_replay_preflight_resign_and_rollback_hardening() -> TestResult {
 /// - `<script type="application/json">` closing-tag sequence, `.hxt`/`.xsl`/`.rss` served MIME types,
 ///   `<script src="data:,alert(1)">`, DOCTYPE internal subsets, and BOM-less UTF-16 NUL bytes are
 ///   rejected
-/// - The repeated unclosed style-tag fixture is rejected within 200 ms.
+/// - Checks the elapsed-time bound for this fixture.
 /// - Unicode case-colliding filenames (`É.html` vs `é.html`) are rejected
 /// - Bearer JWT with `jti` works across multi-step `initialize` -> `tools/list` -> `tools/call`
 /// - Site-bound stores reject bundles signed for another site, reject equal-timestamp replays,
@@ -1483,10 +1483,13 @@ fn publish_preflight_site_binding_jti_replay_and_sync_hardening() -> TestResult 
         "valid markup should pass preflight: {clean_v:?}"
     );
 
-    // 2. 5,000 repeated unclosed `<style>` tags must reject within the 200 ms bound.
+    // 2. Checks the elapsed-time bound for this fixture.
     let quad_payload = "<style>".repeat(5_000);
     let quad_bundle = SiteBundle {
-        files: BTreeMap::from([("dos.html".to_owned(), quad_payload.into_bytes())]),
+        files: BTreeMap::from([(
+            "repeated-style-tags.html".to_owned(),
+            quad_payload.into_bytes(),
+        )]),
         note: None,
         created_at_unix: 1,
         site_id: None,
@@ -1496,7 +1499,7 @@ fn publish_preflight_site_binding_jti_replay_and_sync_hardening() -> TestResult 
     assert!(!quad_v.is_empty());
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(200),
-        "unclosed <style> scan took {:?} (expected O(N) fast fail)",
+        "unclosed <style> scan took {:?} (elapsed time exceeded the test threshold)",
         t0.elapsed()
     );
 
@@ -1787,12 +1790,12 @@ fn publish_html5ever_roxmltree_scanner_regressions() {
             r#"<!doctype html><html><body><iframe src="data:image/svg+xml,<svg/>"></iframe></body></html>"#,
         ),
         (
-            "evil-importmap.html",
+            "peer-importmap.html",
             r#"<!doctype html><html><head><script type="importmap">{"imports":{"x":"data:text/javascript,alert(1)"}}</script></head><body></body></html>"#,
         ),
         (
             "xml-stylesheet-pi.xml",
-            r#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><root/>"#,
+            r#"<?xml-stylesheet type="text/xsl" href="peer.xsl"?><root/>"#,
         ),
     ];
 
@@ -1832,7 +1835,7 @@ fn publish_html5ever_roxmltree_scanner_regressions() {
         "ordinary HTML page should pass preflight, got: {safe_v:?}"
     );
 
-    // Each 5,000-token malformed fixture must be rejected within 200 ms.
+    // Checks the elapsed-time bound for this fixture.
     for (name, content) in [
         ("comments.html", "<!--".repeat(5_000)),
         (
@@ -1843,18 +1846,18 @@ fn publish_html5ever_roxmltree_scanner_regressions() {
             ),
         ),
     ] {
-        let dos_bundle = SiteBundle {
+        let malformed_bundle = SiteBundle {
             files: BTreeMap::from([(name.to_owned(), content.into_bytes())]),
             note: None,
             created_at_unix: 1,
             site_id: None,
         };
         let t0 = std::time::Instant::now();
-        let v = miraserve_publish::run_preflight_checks(&dos_bundle, &checks);
+        let v = miraserve_publish::run_preflight_checks(&malformed_bundle, &checks);
         assert!(!v.is_empty(), "malformed '{name}' must fail");
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(200),
-            "'{name}' took {:?} (expected linear O(N) time)",
+            "'{name}' took {:?} (elapsed time exceeded the test threshold)",
             t0.elapsed()
         );
     }
@@ -2007,7 +2010,7 @@ fn publish_v2_upgrade_site_id_auth_separation_and_timestamp_reset() -> TestResul
         StatusCode::UNAUTHORIZED
     );
     // Token signed by jwt_key with WRONG `iss` -> MUST be rejected (401)!
-    let wrong_iss_tok = sign_jwt(&jwt_key, Some("https://evil-idp.test"), "prod-docs")?;
+    let wrong_iss_tok = sign_jwt(&jwt_key, Some("https://peer-idp.test"), "prod-docs")?;
     let mut h_wrong_iss = HeaderMap::new();
     h_wrong_iss.insert(
         AUTHORIZATION,
@@ -2382,14 +2385,16 @@ fn publish_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight() -> TestRes
     let mut foreign_cfg = v2_cfg.clone();
     foreign_cfg.storage = foreign_storage.to_string_lossy().into_owned();
     let foreign_store = ReleaseStore::open(foreign_cfg)?;
-    let planted_v2 = foreign_store.publish(&SignedBundle::sign(
+    let foreign_v2_release = foreign_store.publish(&SignedBundle::sign(
         make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 15),
         &bundle_key,
     ))?;
     let src_dir = foreign_storage
         .join("releases")
-        .join(&planted_v2.release_id);
-    let dst_dir = v2_storage.join("releases").join(&planted_v2.release_id);
+        .join(&foreign_v2_release.release_id);
+    let dst_dir = v2_storage
+        .join("releases")
+        .join(&foreign_v2_release.release_id);
     fs::create_dir_all(dst_dir.join("public"))?;
     fs::copy(src_dir.join("release.json"), dst_dir.join("release.json"))?;
     fs::copy(
@@ -2397,7 +2402,9 @@ fn publish_site_id_rebind_x509_dn_v2_allowlist_replay_and_preflight() -> TestRes
         dst_dir.join("public/index.html"),
     )?;
     assert!(
-        v3_upgraded.rollback(Some(&planted_v2.release_id)).is_err(),
+        v3_upgraded
+            .rollback(Some(&foreign_v2_release.release_id))
+            .is_err(),
         "Expected rollback to reject a release outside the retained list."
     );
     // After resigning `existing_v2` to v3, its ID is removed from legacy-v2-allowlist.json!
@@ -2533,7 +2540,7 @@ fn publish_scanner_perf_false_positives_script_policy_and_refresh() {
     let foster_elapsed = t1.elapsed();
     assert!(
         foster_elapsed < std::time::Duration::from_secs(10),
-        "foster-parented table took {foster_elapsed:?} (expected O(N))"
+        "foster-parented table took {foster_elapsed:?} (elapsed time exceeded the test threshold)"
     );
 
     // 1c. `max-size` failure short-circuits markup scanning.
@@ -2624,19 +2631,19 @@ fn publish_scanner_perf_false_positives_script_policy_and_refresh() {
     let blocked_cases: &[(&str, &str)] = &[
         (
             "cross-origin-script.html",
-            r#"<!doctype html><html><head><script src="https://evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="https://peer.example/x.js"></script></head><body></body></html>"#,
         ),
         (
             "proto-rel-script.html",
-            r#"<!doctype html><html><head><script src="//evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="//peer.example/x.js"></script></head><body></body></html>"#,
         ),
         (
             "cross-origin-base.html",
-            r#"<!doctype html><html><head><base href="https://evil.example/"><script src="app.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><base href="https://peer.example/"><script src="app.js"></script></head><body></body></html>"#,
         ),
         (
             "svg-cross-origin-script.svg",
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><script href="https://evil.example/x.js"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script href="https://peer.example/x.js"/></svg>"#,
         ),
         (
             "refresh-spaced-url.html",
@@ -2652,7 +2659,7 @@ fn publish_scanner_perf_false_positives_script_policy_and_refresh() {
         ),
         (
             "xhtml-namespaced-type.xhtml",
-            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="http://evil.example/ns"><head><script x:type="application/json">{}</script></head><body/></html>"#,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="http://peer.example/ns"><head><script x:type="application/json">{}</script></head><body/></html>"#,
         ),
     ];
     for &(name, payload) in blocked_cases {
@@ -2695,7 +2702,7 @@ fn preflight_blocks_backslash_scheme_relative_urls_and_cross_origin_xml_base() {
         ),
         (
             "svg-xml-base.svg",
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/"><script href="x.js"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://peer.example/"><script href="x.js"/></svg>"#,
             "xml:base",
         ),
         (
@@ -2741,15 +2748,15 @@ fn preflight_checks_every_script_url_attribute_on_svg_and_html() {
     let cases: &[(&str, &str)] = &[
         (
             "svg-xlink-and-href.html",
-            r#"<!doctype html><html><body><svg><script xlink:href="ok.js" href="https://evil.example/x.js"></script></svg></body></html>"#,
+            r#"<!doctype html><html><body><svg><script xlink:href="ok.js" href="https://peer.example/x.js"></script></svg></body></html>"#,
         ),
         (
             "svg-src-and-href.html",
-            r#"<!doctype html><html><body><svg><script src="ok.js" href="https://evil.example/x.js"></script></svg></body></html>"#,
+            r#"<!doctype html><html><body><svg><script src="ok.js" href="https://peer.example/x.js"></script></svg></body></html>"#,
         ),
         (
             "standalone-svg-dual-href.svg",
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><script xlink:href="ok.js" href="https://evil.example/x.js"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><script xlink:href="ok.js" href="https://peer.example/x.js"/></svg>"#,
         ),
     ];
     for &(name, payload) in cases {
@@ -2788,22 +2795,22 @@ fn preflight_importmap_and_speculationrules_enforce_same_origin_targets() {
     let bad_cases: &[(&str, &str, &str)] = &[
         (
             "importmap-https.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https://evil.example/x.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https://peer.example/x.js"}}</script></head><body></body></html>"#,
             "importmap",
         ),
         (
             "importmap-backslash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"\\/evil.example/x.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"\\/peer.example/x.js"}}</script></head><body></body></html>"#,
             "importmap",
         ),
         (
             "importmap-scopes.html",
-            r#"<!doctype html><html><head><script type="importmap">{"scopes":{"/app/":{"lib":"https://evil.example/lib.js"}}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"scopes":{"/app/":{"lib":"https://peer.example/lib.js"}}}</script></head><body></body></html>"#,
             "importmap",
         ),
         (
             "speculation-cross.html",
-            r#"<!doctype html><html><head><script type="speculationrules">{"prerender":[{"source":"list","urls":["https://evil.example/next"]}]}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="speculationrules">{"prerender":[{"source":"list","urls":["https://peer.example/next"]}]}</script></head><body></body></html>"#,
             "speculationrules",
         ),
     ];
@@ -2871,7 +2878,7 @@ fn preflight_bounds_xml_depth_attr_count_and_adoption_agency() {
         (violations, t0.elapsed())
     };
     assert!(svg_with(180_000).len() < 2 * 1024 * 1024);
-    // The fastest of three runs of each size: load on the machine only ever adds time.
+    // Use the minimum of three measurements.
     let fastest = |siblings: usize| {
         let mut best = scan(svg_with(siblings));
         for _ in 0..2 {
@@ -3499,10 +3506,14 @@ fn v3_store_requires_recorded_legacy_membership() -> TestResult {
     foreign_cfg.site_id = None;
     let foreign_store = ReleaseStore::open_for_site(foreign_cfg, None)?;
     let b_v2 = make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 5);
-    let planted = foreign_store.publish(&SignedBundle::sign(b_v2, &key))?;
+    let foreign_release = foreign_store.publish(&SignedBundle::sign(b_v2, &key))?;
 
-    let src = foreign_storage.join("releases").join(&planted.release_id);
-    let dst = v3_storage.join("releases").join(&planted.release_id);
+    let src = foreign_storage
+        .join("releases")
+        .join(&foreign_release.release_id);
+    let dst = v3_storage
+        .join("releases")
+        .join(&foreign_release.release_id);
     fs::create_dir_all(dst.join("public"))?;
     fs::copy(src.join("release.json"), dst.join("release.json"))?;
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
@@ -3512,7 +3523,7 @@ fn v3_store_requires_recorded_legacy_membership() -> TestResult {
     let restarted = ReleaseStore::open_for_site(v3_cfg, Some("prod.example".to_owned()))?;
     assert!(
         matches!(
-            restarted.rollback(Some(&planted.release_id)),
+            restarted.rollback(Some(&foreign_release.release_id)),
             Err(PublishError::InvalidSignature(ref m))
                 if m.contains("requires an entry in the retained v2 release list.")
         ),
@@ -3594,9 +3605,9 @@ fn mtls_allowed_subjects_supports_email_address_and_hex_case_normalization() -> 
     Ok(())
 }
 
-/// Scheme-prefixed relative-looking URLs (`https:evil/x.js`,
-/// `https:/evil/x.js`, `HTTPS:evil`, ` https:evil`, `ht\ttps:evil`, `https:@evil`,
-/// `https:evil:443`, `http:evil/x.js`) are rejected on `<script>`, `<base>`, `<svg><script>`,
+/// Scheme-prefixed relative-looking URLs (`https:peer/x.js`,
+/// `https:/peer/x.js`, `HTTPS:peer`, ` https:peer`, `ht\ttps:peer`, `https:@peer`,
+/// `https:peer:443`, `http:peer/x.js`) are rejected on `<script>`, `<base>`, `<svg><script>`,
 /// and `xml:base` with exact distinct violation reasons, while genuine scheme-less relative
 /// paths (including `./foo:bar.js`) pass.
 #[test]
@@ -3605,57 +3616,57 @@ fn preflight_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
     let cases: &[(&str, &str, &str)] = &[
         (
             "https-noslash.html",
-            r#"<!doctype html><html><head><script src="https:evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="https:peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-oneslash.html",
-            r#"<!doctype html><html><head><script src="https:/evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="https:/peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-upper.html",
-            r#"<!doctype html><html><head><script src="HTTPS:evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="HTTPS:peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-leadspace.html",
-            r#"<!doctype html><html><head><script src=" https:evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src=" https:peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-tab-obfuscated.html",
-            "<!doctype html><html><head><script src=\"ht\ttps:evil.example/x.js\"></script></head><body></body></html>",
+            "<!doctype html><html><head><script src=\"ht\ttps:peer.example/x.js\"></script></head><body></body></html>",
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-userinfo.html",
-            r#"<!doctype html><html><head><script src="https:@evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="https:@peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "https-port.html",
-            r#"<!doctype html><html><head><script src="https:evil.example:443/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="https:peer.example:443/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "http-noslash.html",
-            r#"<!doctype html><html><head><script src="http:evil.example/x.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script src="http:peer.example/x.js"></script></head><body></body></html>"#,
             "external <script> URL attribute must be a scheme-less same-origin relative path",
         ),
         (
             "base-https-noslash.html",
-            r#"<!doctype html><html><head><base href="https:evil.example/"><script src="app.js"></script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><base href="https:peer.example/"><script src="app.js"></script></head><body></body></html>"#,
             "<base href> must be a relative same-origin path",
         ),
         (
             "svg-https-oneslash.html",
-            r#"<!doctype html><html><body><svg><script href="https:/evil.example/x.js"></script></svg></body></html>"#,
+            r#"<!doctype html><html><body><svg><script href="https:/peer.example/x.js"></script></svg></body></html>"#,
             "non-HTML <script> external URL must be a scheme-less same-origin relative path",
         ),
         (
             "svg-xml-base-https.svg",
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xml:base="https:evil.example/"><script href="app.js"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xml:base="https:peer.example/"><script href="app.js"/></svg>"#,
             "xml:base attribute must be a relative same-origin path",
         ),
     ];
@@ -3692,21 +3703,18 @@ fn preflight_rejects_scheme_prefixed_urls_across_http_and_https_contexts() {
     );
 }
 
-/// `<script type="importmap">` enforces WHATWG §8.1.6.5 "parse a URL-like
-/// import specifier" — every target in `"imports"` and `"scopes"` MUST literally begin with
-/// `"/"` (not `"//"` or `"/\\"`), `"./"`, or `"../"` so `"https:evil.example/m.js"` and bare
-/// targets can never resolve cross-origin on HTTPS or HTTP pages.
+/// Publish preflight checks import-map targets with `is_same_origin_importmap_specifier`.
 #[test]
 fn preflight_importmap_enforces_url_like_relative_specifier_rule() {
     let checks = vec![PreflightCheck::NoInlineScripts];
     let bad_targets: &[(&str, &str)] = &[
         (
             "imports-https-noslash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https:evil.example/m.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https:peer.example/m.js"}}</script></head><body></body></html>"#,
         ),
         (
             "imports-https-oneslash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https:/evil.example/m.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"https:/peer.example/m.js"}}</script></head><body></body></html>"#,
         ),
         (
             "imports-space-prefixed.html",
@@ -3718,15 +3726,15 @@ fn preflight_importmap_enforces_url_like_relative_specifier_rule() {
         ),
         (
             "imports-slash-backslash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"/\\evil.example/m.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"/\\peer.example/m.js"}}</script></head><body></body></html>"#,
         ),
         (
             "imports-slash-tab-slash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"/\t/evil.example/m.js"}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"imports":{"app":"/\t/peer.example/m.js"}}</script></head><body></body></html>"#,
         ),
         (
             "scopes-https-noslash.html",
-            r#"<!doctype html><html><head><script type="importmap">{"scopes":{"/app/":{"lib":"https:evil.example/m.js"}}}</script></head><body></body></html>"#,
+            r#"<!doctype html><html><head><script type="importmap">{"scopes":{"/app/":{"lib":"https:peer.example/m.js"}}}</script></head><body></body></html>"#,
         ),
     ];
     for &(name, html) in bad_targets {
@@ -3759,9 +3767,7 @@ fn preflight_importmap_enforces_url_like_relative_specifier_rule() {
     assert!(miraserve_publish::run_preflight_checks(&ok, &checks).is_empty());
 }
 
-/// `<title><!--</title><g a0 ...>`, `<textarea><!--</textarea><g a0 ...>`, and
-/// `<svg><script><g a0 ...></script></svg>` with 250k attributes reject at the attribute cap
-/// within 250 ms.
+/// Checks the attribute limit in HTML text and foreign-content contexts.
 #[test]
 fn preflight_prescan_rcdata_rawtext_and_svg_script_match_parser() {
     use std::fmt::Write as _;
@@ -3773,15 +3779,15 @@ fn preflight_prescan_rcdata_rawtext_and_svg_script_match_parser() {
     }
     let payloads = [
         (
-            "title-rcdata-desync.html",
+            "title-rcdata-attributes.html",
             format!("<!doctype html><title><!--</title><g{big_attrs}>-->"),
         ),
         (
-            "textarea-rcdata-desync.html",
+            "textarea-rcdata-attributes.html",
             format!("<!doctype html><textarea><!--</textarea><g{big_attrs}>-->"),
         ),
         (
-            "svg-script-desync.html",
+            "svg-script-attributes.html",
             format!("<svg><script><g{big_attrs}></script></svg>"),
         ),
     ];
@@ -3810,8 +3816,7 @@ fn preflight_prescan_rcdata_rawtext_and_svg_script_match_parser() {
         );
     }
 
-    // SVG `<title>` comment containing `<g ...>` with 2,000 attributes
-    // completes within the 250 ms bound.
+    // Checks the elapsed-time bound for this fixture.
     let svg_title_comment = format!(
         "<!doctype html><html><body><svg><title><!--</title><g{}>--></title></svg></body></html>",
         " a=1".repeat(2_000)
@@ -3898,36 +3903,36 @@ fn preflight_self_closing_whitespace_allowed_while_trailing_event_handler_reject
         "benign '<img src=a.png / >' must pass, got: {v_ok:?}"
     );
 
-    let evil_space = SiteBundle {
+    let peer_space = SiteBundle {
         files: BTreeMap::from([(
-            "evil-space.html".to_owned(),
+            "peer-space.html".to_owned(),
             b"<!doctype html><html><body><img src=a.png / onerror=alert(1)></body></html>".to_vec(),
         )]),
         note: None,
         created_at_unix: 1,
         site_id: None,
     };
-    let v_evil_space = miraserve_publish::run_preflight_checks(&evil_space, &checks);
+    let v_peer_space = miraserve_publish::run_preflight_checks(&peer_space, &checks);
     assert!(
-        v_evil_space
+        v_peer_space
             .iter()
             .any(|x| x.rule == "NO_INLINE_SCRIPTS" && x.detail.contains("inline event handler")),
-        "'<img src=a.png / onerror=alert(1)>' must fail as inline event handler, got: {v_evil_space:?}"
+        "'<img src=a.png / onerror=alert(1)>' must fail as inline event handler, got: {v_peer_space:?}"
     );
 
-    let evil_nospace = SiteBundle {
+    let peer_nospace = SiteBundle {
         files: BTreeMap::from([(
-            "evil-nospace.html".to_owned(),
+            "peer-nospace.html".to_owned(),
             b"<!doctype html><html><body><img src=a.png /onerror=alert(1)></body></html>".to_vec(),
         )]),
         note: None,
         created_at_unix: 1,
         site_id: None,
     };
-    let v_evil_nospace = miraserve_publish::run_preflight_checks(&evil_nospace, &checks);
+    let v_peer_nospace = miraserve_publish::run_preflight_checks(&peer_nospace, &checks);
     assert!(
-        v_evil_nospace.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"),
-        "'<img src=a.png /onerror=alert(1)>' must fail, got: {v_evil_nospace:?}"
+        v_peer_nospace.iter().any(|x| x.rule == "NO_INLINE_SCRIPTS"),
+        "'<img src=a.png /onerror=alert(1)>' must fail, got: {v_peer_nospace:?}"
     );
 }
 
@@ -3984,32 +3989,32 @@ fn reload_and_restart_apply_preflight() -> TestResult {
 
     // Copy a signed inline-script release from a permissive store into prod_store/releases/ and
     // select it in active.json.
-    let mut evil_bundle = make_bundle(
+    let mut peer_bundle = make_bundle(
         "<!doctype html><html><body><script>alert(1)</script></body></html>",
-        "evil",
+        "peer",
         now_unix - 5,
     );
-    evil_bundle.site_id = Some("strict.example".to_owned());
-    let signed_evil = SignedBundle::sign(evil_bundle, &key);
+    peer_bundle.site_id = Some("strict.example".to_owned());
+    let signed_peer = SignedBundle::sign(peer_bundle, &key);
     assert!(matches!(
-        prod_store.publish(&signed_evil),
+        prod_store.publish(&signed_peer),
         Err(PublishError::PreflightFailed(_))
     ));
 
     let ext_cfg = make_cfg(&external_storage, vec![PreflightCheck::NoSecrets]);
     let ext_store = ReleaseStore::open_for_site(ext_cfg, Some("strict.example".to_owned()))?;
-    let evil_rel = ext_store.publish(&signed_evil)?;
+    let peer_rel = ext_store.publish(&signed_peer)?;
 
-    let src = external_storage.join("releases").join(&evil_rel.release_id);
-    let dst = storage.join("releases").join(&evil_rel.release_id);
+    let src = external_storage.join("releases").join(&peer_rel.release_id);
+    let dst = storage.join("releases").join(&peer_rel.release_id);
     fs::create_dir_all(dst.join("public"))?;
     fs::copy(src.join("release.json"), dst.join("release.json"))?;
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
 
-    // Rewrite active.json so active_release_id points at evil_rel (preserving history with good_rel).
+    // Rewrite active.json so active_release_id points at peer_rel (preserving history with good_rel).
     let modified_active = serde_json::json!({
-        "active_release_id": evil_rel.release_id,
-        "history": [good_rel.release_id, evil_rel.release_id],
+        "active_release_id": peer_rel.release_id,
+        "history": [good_rel.release_id, peer_rel.release_id],
         "max_created_at_unix": now_unix - 5,
         "verified_active": {
             "release_id": good_rel.release_id,
@@ -4023,7 +4028,7 @@ fn reload_and_restart_apply_preflight() -> TestResult {
         serde_json::to_vec_pretty(&modified_active)?,
     )?;
 
-    // 1. Live reload (`open_for_site_reload`) MUST refuse evil_rel and fall back to good_rel!
+    // 1. Live reload (`open_for_site_reload`) MUST refuse peer_rel and fall back to good_rel!
     let reloaded =
         ReleaseStore::open_for_site_reload(strict_cfg.clone(), Some("strict.example".to_owned()))?;
     assert_eq!(
@@ -4032,7 +4037,7 @@ fn reload_and_restart_apply_preflight() -> TestResult {
         "reload must apply preflight and retain the previous compliant release"
     );
 
-    // 2. Cold restart (`open_for_site`) MUST ALSO refuse evil_rel and fall back to good_rel!
+    // 2. Cold restart (`open_for_site`) MUST ALSO refuse peer_rel and fall back to good_rel!
     let restarted =
         ReleaseStore::open_for_site(strict_cfg.clone(), Some("strict.example".to_owned()))?;
     assert_eq!(
@@ -4042,10 +4047,10 @@ fn reload_and_restart_apply_preflight() -> TestResult {
     );
 
     // 3. Even when `verified_active` is stripped from active.json, both reload and
-    //    cold restart still refuse evil_rel.
+    //    cold restart still refuse peer_rel.
     let stripped_active = serde_json::json!({
-        "active_release_id": evil_rel.release_id,
-        "history": [good_rel.release_id, evil_rel.release_id],
+        "active_release_id": peer_rel.release_id,
+        "history": [good_rel.release_id, peer_rel.release_id],
         "max_created_at_unix": now_unix - 5
     });
     fs::write(
@@ -4102,26 +4107,32 @@ fn resign_requires_legacy_membership() -> TestResult {
     foreign_cfg.storage = foreign_storage.to_string_lossy().into_owned();
     foreign_cfg.site_id = None;
     let foreign_store = ReleaseStore::open(foreign_cfg)?;
-    let planted_v2 = foreign_store.publish(&SignedBundle::sign(
+    let foreign_v2_release = foreign_store.publish(&SignedBundle::sign(
         make_bundle("<h1>Foreign v2 fixture</h1>", "foreign-v2", now_unix - 10),
         &shared_key,
     ))?;
 
     let src = foreign_storage
         .join("releases")
-        .join(&planted_v2.release_id);
-    let dst = storage_a.join("releases").join(&planted_v2.release_id);
+        .join(&foreign_v2_release.release_id);
+    let dst = storage_a
+        .join("releases")
+        .join(&foreign_v2_release.release_id);
     fs::create_dir_all(dst.join("public"))?;
     fs::copy(src.join("release.json"), dst.join("release.json"))?;
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
 
     // Site A's legacy-v2-allowlist is empty (`[]`); rollback is refused.
-    assert!(store_a.rollback(Some(&planted_v2.release_id)).is_err());
+    assert!(
+        store_a
+            .rollback(Some(&foreign_v2_release.release_id))
+            .is_err()
+    );
 
     // Check legacy release selection against the recorded allowlist.
     let vk = shared_key.verifying_key();
     let resign_one = store_a.resign_release_with_options(
-        &planted_v2.release_id,
+        &foreign_v2_release.release_id,
         &shared_key,
         miraserve_publish::ResignOptions {
             include_unsigned: false,
@@ -4146,7 +4157,11 @@ fn resign_requires_legacy_membership() -> TestResult {
         "resign_all requires recorded legacy membership, got: {resign_all:?}"
     );
     // Rollback remains strictly refused!
-    assert!(store_a.rollback(Some(&planted_v2.release_id)).is_err());
+    assert!(
+        store_a
+            .rollback(Some(&foreign_v2_release.release_id))
+            .is_err()
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -4187,18 +4202,20 @@ fn unsigned_resign_requires_explicit_selection() -> TestResult {
     let good_rel = store_a.publish(&SignedBundle::sign(good, &key))?;
 
     // Create an unsigned release in a throwaway store and copy it into the target store.
-    let evil_storage = dir.join("evil");
-    let mut evil_cfg = cfg_a.clone();
-    evil_cfg.storage = evil_storage.to_string_lossy().into_owned();
-    evil_cfg.site_id = None;
-    evil_cfg.require_signature = None;
-    let evil_store = ReleaseStore::open(evil_cfg)?;
-    let planted = evil_store.publish(&SignedBundle {
-        bundle: make_bundle("<h1>EVIL-UNSIGNED</h1>", "evil", now_unix - 10),
+    let peer_storage = dir.join("peer");
+    let mut peer_cfg = cfg_a.clone();
+    peer_cfg.storage = peer_storage.to_string_lossy().into_owned();
+    peer_cfg.site_id = None;
+    peer_cfg.require_signature = None;
+    let peer_store = ReleaseStore::open(peer_cfg)?;
+    let foreign_release = peer_store.publish(&SignedBundle {
+        bundle: make_bundle("<h1>PEER-UNSIGNED</h1>", "peer", now_unix - 10),
         signature_b64: None,
     })?;
-    let src = evil_storage.join("releases").join(&planted.release_id);
-    let dst = storage_a.join("releases").join(&planted.release_id);
+    let src = peer_storage
+        .join("releases")
+        .join(&foreign_release.release_id);
+    let dst = storage_a.join("releases").join(&foreign_release.release_id);
     fs::create_dir_all(dst.join("public"))?;
     fs::copy(src.join("public/index.html"), dst.join("public/index.html"))?;
     let modified_meta = fs::read_to_string(src.join("release.json"))?.replace(
@@ -4220,7 +4237,7 @@ fn unsigned_resign_requires_explicit_selection() -> TestResult {
         "refusing to re-sign release '{}': it has no persisted Ed25519 signature to verify; \
          inspect its content, then name it explicitly with `--release-id {} --include-unsigned`, \
          or re-publish the site from source",
-        planted.release_id, planted.release_id
+        foreign_release.release_id, foreign_release.release_id
     );
     // Bulk re-sign returns an error when an unsigned release is present.
     let bulk = store_a.resign_all_with_options(&key, rotate);
@@ -4228,7 +4245,7 @@ fn unsigned_resign_requires_explicit_selection() -> TestResult {
         matches!(bulk, Err(PublishError::InvalidSignature(ref m)) if *m == expected_unsigned_err),
         "bulk resign must require explicit selection for an unsigned release, got: {bulk:?}"
     );
-    let single = store_a.resign_release_with_options(&planted.release_id, &key, rotate);
+    let single = store_a.resign_release_with_options(&foreign_release.release_id, &key, rotate);
     assert!(
         matches!(single, Err(PublishError::InvalidSignature(ref m)) if *m == expected_unsigned_err),
         "single resign without --include-unsigned must require explicit selection, got: {single:?}"
@@ -4256,7 +4273,7 @@ fn unsigned_resign_requires_explicit_selection() -> TestResult {
         !on_disk.contains("signature_b64"),
         "unsigned release must not have gained a signature: {on_disk}"
     );
-    assert!(store_a.rollback(Some(&planted.release_id)).is_err());
+    assert!(store_a.rollback(Some(&foreign_release.release_id)).is_err());
 
     // The signed release is still re-signable on its own.
     store_a.resign_release_with_options(&good_rel.release_id, &key, rotate)?;
@@ -4414,14 +4431,14 @@ fn replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faults() -> T
     // 1. Entry with `exp = u64::MAX` is clamped on load and persisted back with `exp <= now + 720`!
     fs::create_dir_all(storage.join("releases"))?;
     let max_fp = format!("{:064x}", 1_u64);
-    let planted_cache = serde_json::json!({
+    let replay_cache_fixture = serde_json::json!({
         "entries": {
             max_fp.clone(): u64::MAX
         }
     });
     fs::write(
         storage.join("replay-cache.json"),
-        serde_json::to_vec(&planted_cache)?,
+        serde_json::to_vec(&replay_cache_fixture)?,
     )?;
     let store = ReleaseStore::open_for_site(cfg.clone(), Some("replay.example".to_owned()))?;
     assert_eq!(send_req(&store, "replay-bounds-fresh-1"), 200);

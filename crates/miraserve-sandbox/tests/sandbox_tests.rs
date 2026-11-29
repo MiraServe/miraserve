@@ -2572,11 +2572,11 @@ fn tree_descriptor_validated_and_retained_across_swap_and_first_appearance() -> 
     std::fs::create_dir_all(&real_tree)?;
 
     // 1. Already pointing into `/etc`: the name passes, the opened object is refused.
-    let evil = base.join("evil");
-    std::os::unix::fs::symlink("/etc", &evil)?;
-    let (evil_cfg, _) = parse_kdl("tree-evil.kdl", &grant_tree_kdl(&base, &[&evil]))?;
-    let mut evil_policy = SandboxPolicy::from_config(&evil_cfg, None);
-    let err = evil_policy
+    let peer = base.join("peer");
+    std::os::unix::fs::symlink("/etc", &peer)?;
+    let (peer_cfg, _) = parse_kdl("tree-peer.kdl", &grant_tree_kdl(&base, &[&peer]))?;
+    let mut peer_policy = SandboxPolicy::from_config(&peer_cfg, None);
+    let err = peer_policy
         .finalize_grants()
         .err()
         .ok_or("a read-tree resolving into /etc must be refused at finalization")?;

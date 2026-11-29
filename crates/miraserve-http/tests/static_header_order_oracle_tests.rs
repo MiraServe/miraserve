@@ -7,7 +7,7 @@
 //!   `Content-Length`, `ETag`, `Last-Modified`, `Content-Encoding`, `Content-Range`) computed
 //!   independently from fixture disk metadata and payload bytes (never copied from the response),
 //! - generated error pages (`403`, `404`, `416`), with expected body text, `Content-Length`, and
-//!   CSP directives computed independently (never copied from the response; random per-request
+//!   CSP directives computed independently (never copied from the response; per-request
 //!   128-bit CSP nonce and 26-char Crockford Base32 ULID `X-Request-Id` are checked strictly for
 //!   shape and header/body agreement),
 //! - every `SecurityHeadersPolicy` (`off`, `standard`, `strict`), HTTP and HTTPS, with and without
@@ -251,7 +251,7 @@ const ORACLE_REQUEST_ID_LEN: usize = 26;
 
 /// Verbatim `416f01f` `build_builtin_response` + `upgrade_generated_error` header construction.
 ///
-/// Uses fixed sentinel placeholders (NEVER copied from the actual response) for the two random
+/// Uses fixed sentinel placeholders (NEVER copied from the actual response) for the two
 /// per-request headers (`Content-Security-Policy` nonce and `X-Request-Id` ULID) so `HeaderMap`
 /// produces the exact `416f01f` wire slot order while value validation runs independently in
 /// [`assert_error_wire_headers_match_oracle`].
@@ -437,7 +437,7 @@ struct ExpectedErrorBody {
 /// length for built-in MiraServe `text/plain` error pages (`403`, `404`, `416`) without inspecting
 /// the actual response body.
 ///
-/// The 26-character Crockford Base32 ULID request ID is randomly generated inside
+/// The 26-character Crockford Base32 ULID request ID is generated inside
 /// `HttpEngine::handle_request`, so its length (`26`) is fixed and its value can only be checked
 /// for exact ULID shape and header/body agreement.
 fn oracle_expected_plain_error_body_parts(
@@ -503,7 +503,7 @@ fn assert_valid_builtin_error_csp(raw: &[u8], ctx_msg: &str) -> TestResult {
 
 /// Validates an `X-Request-Id` header value strictly against the 26-character Crockford Base32
 /// ULID alphabet (`0-9A-HJKMNP-TV-Z`, first timestamp digit `0..=7`). Because the server generates
-/// a fresh random ULID per request, shape plus header/body equality is the strongest independent
+/// a fresh ULID per request, shape plus header/body equality is the strongest independent
 /// check possible.
 fn assert_valid_ulid_request_id(raw: &[u8], ctx_msg: &str) {
     const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

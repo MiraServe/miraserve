@@ -1,5 +1,5 @@
 //! `redirect` route handler: per-site redirects for a hosting panel (www to bare domain, moved
-//! pages), with a destination host that can never be chosen by the request.
+//! pages).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -95,9 +95,9 @@ async fn redirect_routes_send_the_configured_status_and_location() -> TestResult
         ("shop.example", "/docs", StatusCode::FOUND, "/help/"),
         (
             "shop.example",
-            "/docs//evil.example/x",
+            "/docs//peer.example/x",
             StatusCode::FOUND,
-            "/help/evil.example/x",
+            "/help/peer.example/x",
         ),
         // No bare `?` when the request has no query.
         (
@@ -142,11 +142,11 @@ async fn request_does_not_change_the_redirect_host() -> TestResult {
     let (cfg, _) = parse_kdl("redirects.kdl", CONFIG)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     for uri in [
-        "//evil.example/x",
-        "/@evil.example/x",
-        "/.evil.example",
-        "/%2f%2fevil.example",
-        "/x?@evil.example",
+        "//peer.example/x",
+        "/@peer.example/x",
+        "/.peer.example",
+        "/%2f%2fpeer.example",
+        "/x?@peer.example",
     ] {
         let (status, location) = fetch(&engine, Method::GET, "www.shop.example", uri).await?;
         if status == StatusCode::MOVED_PERMANENTLY {
@@ -222,7 +222,7 @@ site "a.example" { route "/*" { redirect "/x" status=200 } }
     assert!(parse_kdl("bad-status.kdl", bad_status).is_err());
     let bad_target = r#"
 server { listen ":8443"; tls { cert "/c.pem"; key "/k.pem" } }
-site "a.example" { route "/*" { redirect "//evil.example/" } }
+site "a.example" { route "/*" { redirect "//peer.example/" } }
 "#;
     assert!(parse_kdl("bad-target.kdl", bad_target).is_err());
 }

@@ -281,7 +281,7 @@ site "static-only-index-php.example.test" {{
     assert_eq!(fpm_hits.load(Ordering::Acquire), 0);
 
     // 2. Restricted paths MUST be blocked by wordpress-hardened BEFORE PHP-FPM!
-    for (evil_path, expected_status) in [
+    for (peer_path, expected_status) in [
         ("/xmlrpc.php", StatusCode::FORBIDDEN),
         (
             "/wp-content/uploads/2026/webshell.php",
@@ -296,8 +296,8 @@ site "static-only-index-php.example.test" {{
             StatusCode::FORBIDDEN,
         ),
         ("/blog/wp-content/uploads/shell.php", StatusCode::FORBIDDEN),
-        ("/wp-includes/evil.php", StatusCode::FORBIDDEN),
-        ("/uploads/photo.jpg/evil.php", StatusCode::NOT_FOUND),
+        ("/wp-includes/peer.php", StatusCode::FORBIDDEN),
+        ("/uploads/photo.jpg/peer.php", StatusCode::NOT_FOUND),
         ("/.env", StatusCode::NOT_FOUND),
         ("/wp-config.php", StatusCode::NOT_FOUND),
         ("/wp-config.php/", StatusCode::NOT_FOUND),
@@ -307,17 +307,17 @@ site "static-only-index-php.example.test" {{
         let resp = sender
             .send_request(
                 Request::builder()
-                    .uri(evil_path)
+                    .uri(peer_path)
                     .header(HOST, "wp.example.test")
                     .body(Empty::<Bytes>::new())?,
             )
             .await?;
         let status = resp.status();
         let body = resp.into_body().collect().await?.to_bytes();
-        assert_eq!(status, expected_status, "unexpected status for {evil_path}");
+        assert_eq!(status, expected_status, "unexpected status for {peer_path}");
         assert!(
             !body.windows(21).any(|w| w == b"TOP_SECRET_PHP_SOURCE"),
-            "PHP source returned on {evil_path}"
+            "PHP source returned on {peer_path}"
         );
     }
     assert_eq!(

@@ -46,8 +46,7 @@ const MAX_JWT_KEY_FILE_BYTES: u64 = 4096;
 const MAX_JWKS_RESPONSE_BYTES: usize = 256 * 1024;
 /// Minimum seconds between successful JWKS refresh fetches.
 const JWKS_MIN_REFRESH_INTERVAL_SECS: u64 = 60;
-/// Retry backoff (seconds) after a failed JWKS fetch so a hanging `IdP` cannot stall requests
-/// every 5 seconds while still recovering quickly.
+/// Retry backoff (seconds) after a failed JWKS fetch.
 const JWKS_FAILURE_BACKOFF_SECS: u64 = 15;
 /// Hard timeout (seconds) covering upstream JWKS HTTP fetch + body collection.
 const JWKS_FETCH_TIMEOUT_SECS: u64 = 5;
@@ -1316,8 +1315,7 @@ impl McpGateway {
 
         // 1. If JWKS is configured, ALWAYS resolve exclusively from JWKS (never silently
         //    switching to `static_jwt_key` when JWKS grows from 1 to 2 keys on `kid`-less tokens),
-        //    and refresh in the background whenever a cached key hit already exists
-        //    so a hanging IdP never stalls warm client requests!
+        //    and refresh in the background whenever a cached key hit already exists.
         if let Some((jwks_proxy, jwks_path)) = &self.jwks_proxy {
             let now = current_unix_secs();
             let next_allowed = self.next_jwks_refresh_allowed.load(Ordering::Acquire);

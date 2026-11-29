@@ -662,7 +662,7 @@ site "tf.example.test" {{
     let clock = ManualClock::new();
     let engine = build_engine(&kdl, &clock)?;
 
-    // 1. Credential file hard-linked into docroot is NEVER served and NEVER cached.
+    // 1. Check the hard-linked credential response and cache counters.
     let (st_cred, _, _) = fetch_h1(
         Arc::clone(&engine),
         "fcgi.example.test",

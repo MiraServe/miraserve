@@ -281,7 +281,7 @@ struct ProxyHeaderOutcome {
 /// - the WebSocket `Upgrade`/`Connection` pair on a valid upgrade, unless `allow-upgrades #false`.
 ///
 /// Anything else, including an identity header the source blanks or overwrites and a `Host`
-/// pinned to a fixed name, cannot be reproduced and withholds the location.
+/// pinned to a fixed name, withholds the location.
 fn evaluate_proxy_header_rules(
     rules: &ProxyHeaderRules,
     connection_upgrade_is_stock: bool,
@@ -319,8 +319,7 @@ fn evaluate_proxy_header_rules(
             "connection" => {
                 // `$connection_upgrade` is a user-defined `map` variable, not an Nginx built-in.
                 // Its name proves nothing: only the stock map (`default upgrade; '' close;` on
-                // `$http_upgrade`) means "upgrade when the client asks". Any other definition,
-                // or none that the importer could read, makes the rule not reproducible.
+                // `$http_upgrade`) means "upgrade when the client asks".
                 connection_upgrades = value.eq_ignore_ascii_case("upgrade")
                     || (value == "$connection_upgrade" && connection_upgrade_is_stock);
                 // An empty value (upstream keep-alive) is the no-upgrade default.
@@ -334,10 +333,7 @@ fn evaluate_proxy_header_rules(
             } else {
                 "header".to_owned()
             };
-            return Err((
-                *line,
-                format!("proxy_set_header {safe_name} (not reproduced)"),
-            ));
+            return Err((*line, format!("proxy_set_header {safe_name}")));
         }
     }
     Ok(ProxyHeaderOutcome {
@@ -806,8 +802,7 @@ struct NginxUpstreams {
 
 impl NginxUpstreams {
     /// `$connection_upgrade` may be treated as "upgrade when the client asks for one" only when
-    /// exactly one map defines it and that map is the stock one. A map keyed on the host or any
-    /// other request property makes the upgrade conditional in a way a route cannot express.
+    /// exactly one map defines it and that map is the stock one.
     fn connection_upgrade_is_stock(&self) -> bool {
         self.connection_upgrade_maps == 1 && self.connection_upgrade_maps_all_stock
     }
@@ -1318,12 +1313,11 @@ fn process_server_block(
                             }
                             let resolved = normalize_nginx_root(r, *line, doc);
                             if site.root.as_deref().is_some_and(|prev| prev != resolved) {
-                                // A `location / { root ...; }` seen earlier disagrees.
                                 site.block_site(Some(*line), "root (conflicting roots)");
                                 doc.push_security_downgrade(
                                     Some(*line),
                                     "root",
-                                    "Nginx server-level `root` differs from a location-level `root`; site withheld because one MiraServe site root cannot represent both",
+                                    "Nginx `root` conflicts with an earlier document root. Configure the intended document root for each source scope before deployment.",
                                 );
                             }
                             if is_wordpress_indicator_path(&resolved) {
@@ -1739,7 +1733,7 @@ fn process_location_block(
             Some(line),
             "location",
             format!(
-                "Named internal Nginx location '{raw_pat}' cannot be mapped to a public route and was skipped"
+                "Named Nginx location '{raw_pat}': configure its intended routing before deployment."
             ),
         );
         return;
@@ -1822,9 +1816,7 @@ fn process_location_block(
             let safe_pool = sanitize_diagnostic_text(pool, 60);
             security_blockers.push((
                 line,
-                format!(
-                    "proxy_pass to upstream pool '{safe_pool}' with default Host (not reproduced)"
-                ),
+                format!("proxy_pass to upstream pool '{safe_pool}' with default Host"),
             ));
         }
     }
@@ -1893,9 +1885,8 @@ fn process_location_block(
     }
 
     // Strictly classify regex PHP locations so allow-lists like
-    // `^/(index|wp-login|wp-cron)\.php$` emit exact routes (not `*.php`), multi-
-    // extension regexes like `\.(php|phtml|php5)$` emit one FastCGI route per extension, and
-    // untranslatable PHP regexes fail closed with a security downgrade!
+    // `^/(index|wp-login|wp-cron)\.php$` emit exact routes (not `*.php`) and multi-
+    // extension regexes like `\.(php|phtml|php5)$` emit one FastCGI route per extension.
     let patterns: Vec<String> = if is_regex {
         match classify_php_regex_pattern(raw_pat) {
             PhpLocationPattern::Extensions(exts) => exts,
@@ -1915,7 +1906,7 @@ fn process_location_block(
                         Some(line),
                         "location",
                         format!(
-                            "Nginx regex location '{raw_pat}' cannot be represented as a MiraServe prefix/extension route; configure manually"
+                            "Nginx regex location '{raw_pat}': configure its intended route before deployment."
                         ),
                     );
                 }
@@ -2371,7 +2362,7 @@ fn normalize_nginx_root(raw: &str, line: usize, doc: &mut MigratedDoc) -> String
     let rel = trimmed.trim_start_matches("./").trim_start_matches('/');
     if rel.is_empty() || rel == "." {
         // `root .;` in Nginx resolves to the Nginx `--prefix` directory itself (often
-        // `/etc/nginx`), NOT `/usr/share/nginx/html`; fail closed so config files are never served.
+        // `/etc/nginx`), NOT `/usr/share/nginx/html`; fail closed.
         doc.push_security_downgrade(
             Some(line),
             "root",

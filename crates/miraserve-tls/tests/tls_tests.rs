@@ -382,7 +382,7 @@ site "acme.example.com" {
     assert!(acme.has_http01_token("acme.example.com", "tok123"));
     assert!(acme.has_http01_token("ACME.EXAMPLE.COM", "tok123"));
     assert!(!acme.has_http01_token("acme.example.com", "other_tok"));
-    assert!(!acme.has_http01_token("evil.example.com", "tok123"));
+    assert!(!acme.has_http01_token("peer.example.com", "tok123"));
     assert_eq!(
         acme.get_http01_token("acme.example.com", "tok123")
             .as_deref(),
@@ -393,7 +393,7 @@ site "acme.example.com" {
             .as_deref(),
         Some("tok123.thumb")
     );
-    assert_eq!(acme.get_http01_token("evil.example.com", "tok123"), None);
+    assert_eq!(acme.get_http01_token("peer.example.com", "tok123"), None);
     acme.clear_http01_token("ACME.EXAMPLE.COM", "tok123");
     assert!(!acme.has_http01_token("acme.example.com", "tok123"));
     assert_eq!(acme.get_http01_token("acme.example.com", "tok123"), None);

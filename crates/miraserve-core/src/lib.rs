@@ -2950,10 +2950,7 @@ pub fn quarantine_inaccessible_tenant_roots(cfg: &mut Config) {
                 };
                 why.map(|why| (field.clone(), why))
             });
-        // Every credential file a tenant site names (its certificate, key and client CA, upstream
-        // TLS files, bot key file) must be the server's, like the users files: owned by root or
-        // the server, not writable by others, not a link. A tenant can then not point the
-        // server at another account's key or make a sibling's file look like a secret.
+        // Check the tenant site's configured credential paths with `credential_file_problem_for`.
         let problem = problem.or_else(|| {
             tenant_credential_paths(site)
                 .into_iter()
@@ -3368,7 +3365,7 @@ fn read_access_acl(path: &std::path::Path) -> RawAccessAcl {
     const ATTR: &str = "system.posix_acl_access";
 
     // Most directories have no access ACL (ENODATA/EOPNOTSUPP) and typical ACLs fit in 256 bytes,
-    // so try a stack buffer first to avoid an extra size-query syscall and heap allocation.
+    // so try a stack buffer first.
     let mut small = [0_u8; 256];
     match rustix::fs::getxattr(path, ATTR, &mut small) {
         Ok(len) => {

@@ -1323,11 +1323,11 @@ pub struct RedirectConfig {
     pub status: u16,
 }
 
-/// Returns why `target` is not a safe redirect target template, or `None`.
+/// Checks the configured redirect target template.
 ///
-/// The destination host must never depend on the request: an absolute target needs a literal
-/// host followed by `/`, `{path}`, `{uri}` or nothing; a relative target needs `/` followed by a
-/// literal character that is not `/` or `\\` (so the result can never be read as `//host`).
+/// An absolute target needs a literal host followed by `/`, `{path}`, `{uri}` or nothing. A
+/// relative template may be `/` alone. If a second character is present, it must be a literal path
+/// character.
 #[must_use]
 pub fn redirect_target_rejection(target: &str) -> Option<&'static str> {
     if target.is_empty() {
@@ -1916,8 +1916,7 @@ pub enum RewriteAction {
     Pass,
 }
 
-/// Compiles a rewrite regular expression with the limits every rule must respect. The engine
-/// runs in time linear in the input, so a crafted address cannot make a pattern hang.
+/// Compiles a rewrite regular expression with the limits every rule must respect.
 ///
 /// # Errors
 /// Returns the compile error text.

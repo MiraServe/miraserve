@@ -1,13 +1,11 @@
 //! Built-in MiraServe error pages and default welcome page.
 //!
-//! Sources of truth live in `design/default-pages/` and `design/brand/` and are embedded
-//! hermetically from `assets/default-pages/` so `miraserve-http` has zero runtime file I/O
-//! for built-in responses.
+//! Built-in templates are embedded from `assets/default-pages/`.
 //!
 //! # Security Invariants
 //! - Strict `Accept` content negotiation (`application/problem+json` / `application/json`,
 //!   `text/markdown`, `text/html`, fallback `text/plain`), always emitting `Vary: Accept`.
-//! - Fresh 128-bit cryptographic CSP nonce per response (`default-src 'none'; style-src 'nonce-...'`).
+//! - The HTML response uses a CSP nonce encoded from 16 bytes as unpadded URL-safe Base64.
 //! - Server-generated Crockford Base32 ULID `request_id` displayed on every error page and
 //!   written identically to `miraserve::access` and security logs.
 //! - Client-supplied request fields (`path`, `host`, `method`, `login_url`) are
@@ -482,7 +480,7 @@ pub fn generate_request_id() -> String {
     generate_request_id_inline().as_str().to_owned()
 }
 
-/// Generates a fresh 128-bit cryptographic random CSP nonce encoded as URL-safe Base64 (no padding).
+/// The HTML response uses a CSP nonce encoded from 16 bytes as unpadded URL-safe Base64.
 #[must_use]
 pub fn generate_csp_nonce() -> String {
     static FALLBACK_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);

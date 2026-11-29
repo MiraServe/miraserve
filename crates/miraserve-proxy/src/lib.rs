@@ -1160,8 +1160,7 @@ impl ReverseProxy {
     }
 
     /// Forwards a request with a concrete [`ProxyRequestBody`] and returns a concrete
-    /// [`ProxyResponseBody`], avoiding intermediate box-in-box allocations on empty requests,
-    /// bounded `hyper::body::Incoming` uploads, and `GuardedIncoming` upstream responses.
+    /// [`ProxyResponseBody`].
     ///
     /// On the final upstream attempt, the request's header map is moved directly into the
     /// upstream HTTP/1.1 request and may be cleared by `hyper` once encoded on the wire, so any
@@ -1278,8 +1277,7 @@ impl ReverseProxy {
             .backends()
             .len()
             .clamp(1, MAX_CONNECT_FAILOVER_ATTEMPTS);
-        // Allocate the retry exclusion list lazily (never allocated on single-backend routes or
-        // when the first attempt succeeds).
+        // Allocate the retry exclusion list lazily.
         let mut tried: Vec<Arc<Backend>> = Vec::new();
         let mut pending_body = Some(initial_body);
         let mut last_error_response: Option<Response<ProxyResponseBody>> = None;

@@ -1291,7 +1291,7 @@ async fn handle_keyd_connection<S>(
             return;
         }
 
-        // Incremental bounded read avoids upfront 256 KiB allocation on truncated or oversized frames.
+        // Read the frame incrementally up to the configured bound.
         let mut payload = Vec::with_capacity(frame_len.min(4096));
         let read_res = tokio::time::timeout(
             SERVER_IO_TIMEOUT,
@@ -1827,8 +1827,7 @@ fn connect_unix_with_timeout(
     //    `WouldBlock`/`Interrupted` (e.g. Linux full Unix listen backlog `EAGAIN`) with short
     //    backoff until `deadline` instead of failing immediately.
     // 2. When invoked from a `CurrentThread` Tokio runtime, run the bounded temporary runtime on
-    //    a scoped OS thread (`std::thread::scope`) so it NEVER panics with "Cannot start a runtime
-    //    from within a runtime" and NEVER leaks detached threads!
+    //    a scoped OS thread (`std::thread::scope`).
     let run_on_fresh_rt = || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()

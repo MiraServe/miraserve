@@ -275,7 +275,7 @@ server {
 #[test]
 fn apache_access_control_and_loopback_bind_preserved() -> TestResult {
     // Pure reverse-proxy vhost (no DocumentRoot static fallback): `/admin` is genuinely omitted
-    // while non-overlapping `/public/*` remains safe and loopback bind `127.0.0.1:8443` is preserved.
+    // while non-overlapping `/public/*` remains in the draft and loopback bind `127.0.0.1:8443` is preserved.
     let apache = r"
 <VirtualHost 127.0.0.1:8443>
     ServerName internal.corp.test
@@ -1558,7 +1558,7 @@ Listen 443
 
     // 4. Basename-only include paths (`/srv/acl/proxy_params` & `/srv/acl/ports.conf`)
     //    must fail closed.
-    let nginx_evil_inc = r"
+    let nginx_peer_inc = r"
 server {
     listen 443 ssl;
     server_name inc.example.com;
@@ -1572,7 +1572,7 @@ server {
     }
 }
 ";
-    let rep_inc = migrate_str(nginx_evil_inc, SourceFormat::Nginx)?;
+    let rep_inc = migrate_str(nginx_peer_inc, SourceFormat::Nginx)?;
     assert!(
         !rep_inc.kdl.contains("/admin"),
         "/srv/acl/proxy_params must NOT be trusted by basename"
@@ -1592,7 +1592,7 @@ server {
         "canonical /etc/nginx/proxy_params must emit an informational note"
     );
 
-    let apache_evil_inc = r"
+    let apache_peer_inc = r"
 Include /srv/acl/ports.conf
 <VirtualHost *:443>
     ServerName ap-inc.example.com
@@ -1600,7 +1600,7 @@ Include /srv/acl/ports.conf
 </VirtualHost>
 ";
     assert!(matches!(
-        migrate_str(apache_evil_inc, SourceFormat::Apache),
+        migrate_str(apache_peer_inc, SourceFormat::Apache),
         Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
     ));
 
@@ -2512,13 +2512,13 @@ fn kdl_comment_and_line_separator_handling() -> TestResult {
 server {
     listen 80; server_name target.example.com; root /var/www/target;
     include "/opt/x.conf
-site \"evil.example.com\" {
+site \"peer.example.com\" {
     route \"/*\" { reverse-proxy { upstream \"http://169.254.169.254\"; }; }
 }
 //";
 }
 "#;
-    let inj_u2028 = "server {\n    listen 80; server_name target2.example.com; root /var/www/target2;\n    include \"/opt/x.conf\u{2028}site \\\"evil.example.com\\\" { route \\\"/*\\\" { reverse-proxy { upstream \\\"http://169.254.169.254\\\"; }; } }\";\n}\n";
+    let inj_u2028 = "server {\n    listen 80; server_name target2.example.com; root /var/www/target2;\n    include \"/opt/x.conf\u{2028}site \\\"peer.example.com\\\" { route \\\"/*\\\" { reverse-proxy { upstream \\\"http://169.254.169.254\\\"; }; } }\";\n}\n";
 
     for (label, raw, expected_host) in [
         ("newline", inj_newline, "target.example.com"),
@@ -2537,7 +2537,7 @@ site \"evil.example.com\" {
         let site = cfg.sites.first().ok_or("missing site")?;
         assert_eq!(site.hosts, vec![expected_host]);
         assert!(
-            !rep.kdl.contains("evil.example.com") && !rep.kdl.contains("169.254.169.254"),
+            !rep.kdl.contains("peer.example.com") && !rep.kdl.contains("169.254.169.254"),
             "{label}: extra directive text must not appear in KDL output:\n{}",
             rep.kdl
         );
@@ -2547,7 +2547,7 @@ site \"evil.example.com\" {
 
 /// A PHP allow-list regex (`location ~ ^/(index|wp-login|wp-cron)\.php$`) must emit
 /// exact-path routes rather than widening to `*.php`, and Apache `SetHandler proxy:fcgi` must
-/// respect its enclosing `<FilesMatch>`/`<Location>` and fail closed on untranslatable or bare
+/// respect its enclosing `<FilesMatch>`/`<Location>` and fail closed on bare
 /// scopes.
 #[test]
 fn php_allowlist_not_widened_to_all_php_nginx_and_apache() -> TestResult {
@@ -2592,7 +2592,7 @@ server {
         "/wp-content/uploads/shell.php must NOT reach FastCGI, got {blocked_upload:?}"
     );
 
-    // Complex untranslatable Nginx PHP regex fails closed.
+    // Complex Nginx PHP regex fails closed.
     let nginx_complex = r"
 server {
     listen 443 ssl;
@@ -2819,7 +2819,7 @@ hdr.example.com {
         Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
     ));
 
-    // Safe headers covered at equal-or-stronger strength by `security-headers "strict"` pass cleanly.
+    // Headers classified as covered by `security-headers "strict"` pass cleanly.
     let safe_nginx = r#"
 server {
     listen 443 ssl;
@@ -2979,10 +2979,9 @@ fn listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult {
         "127.0.0.1:8081"
     );
     assert!(
-        rep_clocal
-            .notes
-            .iter()
-            .any(|n| n.message.contains("upgraded to HTTPS")),
+        rep_clocal.notes.iter().any(|n| n
+            .message
+            .contains("The generated configuration uses HTTPS on")),
         "Caddy http://127.0.0.1:8081 must note plain-HTTP-to-TLS upgrade: {:?}",
         rep_clocal.notes
     );
@@ -2999,10 +2998,9 @@ fn listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult {
         .collect();
     assert_eq!(addrs, vec!["10.0.0.5:8080", "[::1]:8080"]);
     assert!(
-        rep_ns
-            .notes
-            .iter()
-            .any(|n| n.message.contains("upgraded to HTTPS")),
+        rep_ns.notes.iter().any(|n| n
+            .message
+            .contains("The generated configuration uses HTTPS on")),
         "Nginx scoped plain-HTTP listeners must note TLS upgrade: {:?}",
         rep_ns.notes
     );
@@ -3049,10 +3047,9 @@ listener LocalOnly {
     assert_eq!(ols_site.hosts, vec!["internal.example.com"]);
     assert_eq!(ols_site.root.as_deref(), Some("/var/www/internal/html/"));
     assert!(
-        rep_ols
-            .notes
-            .iter()
-            .any(|n| n.message.contains("upgraded to HTTPS")),
+        rep_ols.notes.iter().any(|n| n
+            .message
+            .contains("The generated configuration uses HTTPS on")),
         "OLS scoped plain-HTTP listener must note TLS upgrade: {:?}",
         rep_ols.notes
     );
@@ -3880,7 +3877,7 @@ fn snippet_expansion_source_roots_and_notes() -> TestResult {
         "    listen 443 ssl;\n",
         "    server_name target.example.com;\n",
         "    root /var/www/target;\n",
-        "    add_header \"X-Custom\nsite \\\"evil-nl.example\\\" { root \\\"/var/www/evil\\\" }\u{2028}site \\\"evil-ls.example\\\" { root \\\"/var/www/evil\\\" }\" \"1\";\n",
+        "    add_header \"X-Custom\nsite \\\"peer-nl.example\\\" { root \\\"/var/www/peer\\\" }\u{2028}site \\\"peer-ls.example\\\" { root \\\"/var/www/peer\\\" }\" \"1\";\n",
         "}\n"
     );
     let rep_sep = miraserve_migrate::migrate_str_with_options(

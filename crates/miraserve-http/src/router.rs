@@ -487,8 +487,7 @@ static ROUTER_ACME_PROBED_FS_SET: std::sync::atomic::AtomicUsize =
 /// Lightweight per-request metadata snapshot used to render content-negotiated MiraServe
 /// error pages even after the full `Request<HttpBody>` has been moved into a handler.
 #[derive(Debug, Clone)]
-/// Lightweight snapshot of the request's `Accept` header(s) that avoids allocating a `HeaderMap`
-/// on every request when no error or welcome page is rendered.
+/// Lightweight snapshot of the request's `Accept` header(s).
 enum AcceptHeaders {
     None,
     Single(HeaderValue),
@@ -1038,7 +1037,7 @@ fn extra_static_response_header_budget(
 }
 
 /// Response extension: the header changes of the route that produced the response (`None` when
-/// answered by no route or by a route with no `headers` rules, avoiding an empty `Arc` allocation),
+/// answered by no route or by a route with no `headers` rules),
 /// applied after the site's in [`CompiledRouter::dispatch_with_request_id`]. A marker holding
 /// `None` is still a marker: the step that restores the fields the server owns runs for it.
 #[derive(Clone)]
@@ -1142,8 +1141,8 @@ enum CompiledHandler {
 
 /// Returns `true` when the last path segment looks like a filename with an extension (e.g.
 /// `/assets/app.css`, `/img/hero.webp`), and `false` for directories (`/`, `/about/`),
-/// extensionless routes (`/about`, `/wp-json/wp/v2/posts`), hidden dotfiles (`/.env`), or trailing
-/// dots (`/foo.`). Pure byte scan without allocation.
+/// extensionless routes (`/about`, `/wp-json/wp/v2/posts`), names whose only dot is the first character (`/.env`), or trailing
+/// dots (`/foo.`).
 #[inline]
 fn path_has_file_extension(canonical_path: &str) -> bool {
     if canonical_path.ends_with('/') {
@@ -1405,8 +1404,9 @@ fn redirect_tokens(template: &str) -> Vec<RedirectToken<'_>> {
 ///   `{uri}` are percent-encoded so they stay one value.
 /// - fragment: copied, with placeholders percent-encoded.
 ///
-/// Config validation guarantees that a host in the template is literal and followed by `/`,
-/// `{path}` or `{uri}`, and that a relative template starts with `/` and a literal character.
+/// Config validation checks that a host in the template is literal and followed by `/`,
+/// `{path}`, `{uri}` or nothing. A relative template may be `/` alone. If a second character is
+/// present, it must be a literal path character.
 fn expand_redirect_target(
     template: &str,
     route_prefix: &str,
@@ -1624,9 +1624,7 @@ impl RouteMatcher {
                         .is_some_and(|rest| rest.starts_with('/'))
             }
             Self::Extension(ext) => {
-                // Match extension against the canonical path without allocating (and ignore
-                // trailing slash only so `*.php` never falls through to StaticServer on
-                // `/file.php/`).
+                // Match the extension after trimming trailing slashes.
                 let trimmed = canonical_path.trim_end_matches('/');
                 !trimmed.is_empty() && ends_with_ascii_lower(trimmed, ext)
             }
@@ -1769,8 +1767,6 @@ impl CompiledRouter {
         let is_split =
             config.server.tls.key_isolation == miraserve_config::KeyIsolation::SplitDaemon;
         let split_keys = SplitSigningKeys::from_config(config);
-        // The server's users files are never served as static content, under any name or link
-        // that reaches them (identity checked when a file is opened).
         let (areas, read_users_files) = crate::basic_auth::LoadedAreas::load(
             config
                 .sites
@@ -1918,7 +1914,7 @@ impl CompiledRouter {
     }
 
     /// Synchronously classifies an incoming HTTP/2 request at `service.call` time (no filesystem
-    /// I/O, no allocation on canonical lowercase requests) to decide whether its stream future
+    /// I/O) to decide whether its stream future
     /// runs inside the connection's own task ([`crate::h2_intask::StreamExec::InTask`]) or as its
     /// own spawned Tokio task ([`crate::h2_intask::StreamExec::Spawn`], v0.1.4's model).
     ///
@@ -1931,11 +1927,9 @@ impl CompiledRouter {
     ///   measuring the full target including query, scheme, and authority identically to framing).
     /// - **In-task (`StreamExec::InTask`):** static files and directory listings, static `try-files`
     ///   (and extensioned `GET`/`HEAD` assets under front-controller `try-files`), redirects,
-    ///   fixed `respond` answers, immediate errors decided without I/O, and ACME HTTP-01 requests
-    ///   that the responder will actually answer immediately without I/O (non-`GET`/`HEAD` `405`
-    ///   or a token currently present in the lock-free in-memory `acme_challenges` store; missing
-    ///   or malformed tokens and `acme-webroot` lookups classify by site/auth/route like any other
-    ///   request).
+    ///   fixed `respond` answers, and immediate errors decided without I/O. For a valid challenge
+    ///   path, classify non-GET/HEAD requests and in-memory token hits in-task. Otherwise continue
+    ///   site and route classification.
     ///
     /// The handler match is exhaustive with NO wildcard arm so adding a new [`CompiledHandler`]
     /// fails to compile until classified.
@@ -1980,13 +1974,8 @@ impl CompiledRouter {
         let path = canonical_path.as_ref();
         let req_host = extract_request_host_ref(req);
 
-        // RFC 8555 ACME HTTP-01 challenge responder: classify in-task ONLY when the responder will
-        // genuinely answer without I/O (non-GET/HEAD -> immediate 405, or a token currently present
-        // in the lock-free `ArcSwap` in-memory `AcmeChallengeStore`, checked via `has_http01_token`
-        // without cloning the key authorization or allocating for canonical lowercase hosts).
-        // Missing or malformed (`..`) tokens and `acme-webroot` disk lookups fall through to normal
-        // site/auth/route classification so a client cannot steer a catch-all proxy or basic-auth
-        // request in-task.
+        // For a valid challenge path, classify non-GET/HEAD requests and in-memory token hits
+        // in-task. Otherwise continue site and route classification.
         if !path_flags.has_strict_fs_violation()
             && let Some(token) = path.strip_prefix(ACME_HTTP01_PREFIX)
             && !token.is_empty()
@@ -3743,8 +3732,8 @@ impl PathFlags {
 /// `StaticServer::serve_canonical` returns 404 on `/wp-config.php/`), and returns [`PathFlags`]
 /// for handler-specific strictness.
 ///
-/// Borrows `raw_path` without allocating when it needs no percent-decoding and is already
-/// canonical, and builds canonicalized paths in a single pass without intermediate segment `Vec`s.
+/// Borrows `raw_path` when it needs no percent-decoding and is already
+/// canonical.
 fn canonicalize_request_path_with_flags(raw_path: &str) -> Option<(Cow<'_, str>, PathFlags)> {
     let bytes = raw_path.as_bytes();
     if !bytes.contains(&b'%') {
@@ -4648,7 +4637,7 @@ fn finish_static_as_is(
     resp
 }
 
-/// Returns `true` iff `haystack.to_ascii_lowercase().ends_with(lower_suffix)` without allocating.
+/// Returns `true` iff `haystack.to_ascii_lowercase().ends_with(lower_suffix)`.
 #[inline]
 fn ends_with_ascii_lower(haystack: &str, lower_suffix: &str) -> bool {
     haystack.len() >= lower_suffix.len()
@@ -6382,7 +6371,7 @@ fn percent_encode_target(text: &str, query: bool) -> String {
 }
 
 /// Marks `resp` as answered by no route (the site's own default handling): enclosing routes
-/// add no header rules of their own. Uses `None` rather than allocating an empty `Arc`.
+/// add no header rules of their own. Uses `None`.
 fn without_route_headers<B>(mut resp: Response<B>) -> Response<B> {
     if resp.extensions().get::<RouteHeaderRules>().is_none() {
         resp.extensions_mut().insert(RouteHeaderRules(None));
@@ -6576,7 +6565,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                     Some(effective_security(owner_route, site)),
                 );
             }
-            // A static route never serves a script's source.
+            // Apply the static script-extension check.
             CompiledHandler::Static { .. }
                 if is_forbidden_static_extension(target_path, &site.fastcgi_extensions) =>
             {
@@ -8676,9 +8665,7 @@ fn has_integrity_digest_headers(headers: &HeaderMap) -> bool {
     })
 }
 
-/// Owned `Accept-Encoding` value combined per RFC 9110 §5.2 without constructing a `String` for
-/// the common single-header-line case (cloning the `Bytes`-backed `HeaderValue` directly; a first
-/// clone of uniquely backed `Bytes` may still allocate reference-count metadata).
+/// A single field line is stored as `HeaderValue`. Multiple lines are joined in a `String`.
 #[derive(Debug, Clone)]
 enum CombinedAcceptEncoding {
     Single(HeaderValue),
@@ -9311,8 +9298,7 @@ async fn buffer_and_compress_proxied_response(
         return Response::from_parts(parts, PipeRespBody::Boxed(passthrough.boxed()));
     }
 
-    // Consume `frames` completely BEFORE any `.await` so no duplicate copy is held across the
-    // compression permit wait. Single-frame bodies avoid copying altogether.
+    // Collect the buffered frames into `Bytes` before waiting for a compression permit.
     let raw_bytes: Bytes =
         if frames.len() == 1 && frames.front().is_some_and(http_body::Frame::is_data) {
             frames
@@ -10293,7 +10279,7 @@ site "b.example" {
             );
         }
 
-        // Clean canonical paths and empty/root-only paths borrow without allocating.
+        // Clean canonical paths and empty/root-only paths borrow.
         for clean in ["/", "/1k.txt", "/a/b/c/", "/.hidden/file.txt", "", "///"] {
             let res = canonicalize_request_path_with_flags(clean);
             assert!(
@@ -10734,7 +10720,7 @@ site "with-route-hdrs.example" {{
             "expected exactly one fallback header lookup when a route defines headers"
         );
 
-        // 3. Case-insensitive extension matcher parity (without allocating).
+        // 3. Case-insensitive extension matcher parity.
         let ext_matcher = RouteMatcher::compile("*.JSON");
         assert!(ext_matcher.matches("/version.json"));
         assert!(ext_matcher.matches("/VERSION.JSON"));

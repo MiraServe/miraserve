@@ -1284,7 +1284,7 @@ async fn raw_tcp_exchange(
 }
 
 /// Normalizes only dynamic per-response wire fields (`date`, `x-request-id` / `Request ID:`,
-/// and the random CSP `nonce-...` token) while asserting their exact syntax and consistency
+/// and the CSP `nonce-...` token) while asserting their exact syntax and consistency
 /// between headers and body.
 fn normalize_v012_wire_response(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     let (head, body) = raw

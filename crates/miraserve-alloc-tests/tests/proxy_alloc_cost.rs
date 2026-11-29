@@ -5,8 +5,8 @@
 //! `ReverseProxy`, real static file server, and a real persistent HTTP/1.1 keep-alive upstream).
 //!
 //! Exactness of server-only attribution:
-//! - A `const`-initialized thread-local `EXCLUDE_THREAD: Cell<bool>` (no heap allocation, no
-//!   destructor, single TLS load) marks the main test thread, the client Tokio runtime thread(s),
+//! - A `const`-initialized thread-local `EXCLUDE_THREAD: Cell<bool>` marks the main test thread,
+//!   the client Tokio runtime thread(s),
 //!   and the upstream Tokio runtime thread(s) as excluded.
 //! - The server runs on its own dedicated Tokio runtime (and, in Linux worker mode, its own
 //!   `miraserve-loop-*` OS threads and per-worker blocking pools), none of which set

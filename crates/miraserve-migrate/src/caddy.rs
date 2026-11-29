@@ -1117,8 +1117,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 );
             }
             // A Caddy path matcher without `*` is EXACT: `handle /` is the homepage only, not
-            // the whole site. Patterns that are neither exact nor `/prefix/*` cannot be
-            // expressed and withhold the block.
+            // the whole site. Patterns that are neither exact nor `/prefix/*` withhold the block.
             let translated = caddy_path_pattern(pat_raw);
             if translated.is_none() {
                 doc.push_security_downgrade(
@@ -1242,7 +1241,7 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 doc.push_security_downgrade(
                     Some(line_no),
                     "root",
-                    "Caddy `root` scoped to part of the site (a path matcher or a path-scoped `handle`) cannot be represented by one MiraServe site root; site withheld",
+                    "Caddy `root` with a matcher or inside a scoped `handle`. Configure the intended document root for each source scope before deployment.",
                 );
                 current_site.block_site(Some(line_no), "root (scoped)");
             }
@@ -1254,13 +1253,11 @@ pub(crate) fn parse_caddy_raw(input: &str) -> MigratedDoc {
                 };
                 if let Some(p) = path {
                     if current_site.root.as_deref().is_some_and(|prev| prev != p) {
-                        // Two `root` directives (typically in different `handle` blocks) map
-                        // different paths to different directories; one site root cannot.
                         current_site.block_site(Some(line_no), "root (conflicting roots)");
                         doc.push_security_downgrade(
                             Some(line_no),
                             "root",
-                            "Caddy site sets more than one document root; one MiraServe site root cannot represent both, so the site is withheld",
+                            "Caddy site sets more than one document root: Configure the intended document root for each source scope before deployment.",
                         );
                     }
                     current_site.root = Some(p.to_owned());
@@ -1837,7 +1834,7 @@ fn caddy_intersect(outer: &str, inner: &str) -> Option<String> {
 
 /// Converts Caddy upstream addresses to MiraServe upstream URLs, keeping the transport Caddy
 /// would use: `https://` is TLS, `http://` and scheme-less addresses are plaintext. Returns
-/// `None` when the transport cannot be determined or reproduced: a scheme other than
+/// `None` for a scheme other than
 /// `http`/`https` (`h2c://`, `srv+http://`, `unix/`, ...), a placeholder, or a scheme-less
 /// address on port 443.
 fn caddy_upstream_urls(args: &[&str]) -> Option<Vec<String>> {
@@ -1922,7 +1919,7 @@ fn block_caddy_https_default_host(
     }
 }
 
-/// Withholds a proxy route whose upstream address uses a transport MiraServe cannot reproduce.
+/// Records a Caddy upstream migration item for the affected route.
 fn block_caddy_unsupported_upstream(
     current_handle: &mut Option<HandleScope>,
     site: &mut MigratedSite,
@@ -1933,7 +1930,7 @@ fn block_caddy_unsupported_upstream(
     doc.push_security_downgrade(
         Some(line_no),
         "reverse_proxy",
-        "Caddy `reverse_proxy` upstream cannot be translated: it uses a scheme or placeholder other than `http://`/`https://`, or it is a scheme-less address on port 443 (write `https://` or `http://` explicitly). Affected route withheld",
+        "Caddy `reverse_proxy`: Configure the upstream with an explicit `http://` or `https://` scheme before deployment.",
     );
     if let Some(handle) = current_handle.as_mut() {
         handle.blocked_by_security = true;

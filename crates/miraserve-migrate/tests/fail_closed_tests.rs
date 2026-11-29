@@ -769,8 +769,7 @@ fn openlitespeed_contexts_and_htaccess_fail_closed() -> TestResult {
     Ok(())
 }
 
-/// An `https://` pool must stay HTTPS, a pool with Nginx's default `Host` (the pool
-/// name) cannot be reproduced, and WebSocket tunnelling is on only where the source enabled it.
+/// An `https://` pool must stay HTTPS, and WebSocket tunnelling is on only where the source enabled it.
 #[test]
 fn nginx_pool_scheme_pool_host_and_websocket_policy() -> TestResult {
     let with_pool = |location: &str| {
@@ -956,8 +955,7 @@ fn caddy_file_server_exact_matchers_and_https_upstreams() -> TestResult {
     Ok(())
 }
 
-/// Caddy matchers nest, a scoped `root` is not the site root, a scheme-less upstream on
-/// port 443 has no knowable transport, and `$connection_upgrade` is only what its `map` says.
+/// Checks scoped roots, request matchers, upstream schemes and the Nginx upgrade map.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn caddy_nested_matchers_scoped_root_port_443_and_nginx_upgrade_map() -> TestResult {

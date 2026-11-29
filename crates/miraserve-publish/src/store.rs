@@ -2006,7 +2006,7 @@ fn load_or_init_legacy_v2_allowlist(storage_dir: &Path, allow_write: bool) -> Ha
         if !existing_v2.is_empty() {
             warn!(
                 storage = %storage_dir.display(),
-                planted_v2_count = existing_v2.len(),
+                existing_v2_count = existing_v2.len(),
                 "Restore legacy-v2-allowlist.json for this release store."
             );
         }

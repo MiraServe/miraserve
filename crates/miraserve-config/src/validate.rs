@@ -3146,7 +3146,7 @@ impl<const N: usize> std::fmt::Write for StackAscii<N> {
 /// (e.g. `"[2001:DB8:0:0::1]"` and `"2001:db8::1"` both become `"2001:db8::1"`).
 ///
 /// Borrows directly from `host` when the trimmed (or unbracketed IPv6) slice is already
-/// canonical, avoiding heap allocation on the common lowercase request path.
+/// canonical.
 #[must_use]
 pub fn normalize_site_host(host: &str) -> Cow<'_, str> {
     let trimmed = host.trim();

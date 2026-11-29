@@ -66,9 +66,8 @@ pub(crate) struct ImportArgs {
     #[arg(long, value_enum, default_value_t = ImportOutputFormat::Kdl)]
     pub(crate) format: ImportOutputFormat,
 
-    /// Emit blocked sites/routes and exit 0 even when source security controls
-    /// (authentication, ACLs, rate limits, mTLS) could not be translated; emitted blocked sites
-    /// are tagged with `// INSECURE:` comments and must not be deployed as-is.
+    /// Request an offline draft of the sites and routes the importer can render.
+    /// Configure the listed items before deployment.
     #[arg(long)]
     pub(crate) allow_insecure: bool,
 
@@ -207,7 +206,7 @@ pub(crate) fn run_import(args: &ImportArgs) -> ExitCode {
             let mut stderr = io::stderr().lock();
             let _ = writeln!(
                 stderr,
-                "SECURITY ERROR: refused to emit open routes from {format} config ({} untranslatable security control(s)):",
+                "SECURITY ERROR: {} migration item(s) require manual porting in {format} config. Configure the listed items before deployment.",
                 downgrades.len()
             );
             for d in &downgrades {
@@ -223,13 +222,13 @@ pub(crate) fn run_import(args: &ImportArgs) -> ExitCode {
         }
     };
 
-    // Fail closed when any security controls were dropped unless `--allow-insecure` is passed.
+    // By default, the CLI withholds output when migration items require manual porting.
     let has_security_downgrades = !report.security_downgrades.is_empty();
     if has_security_downgrades && !args.allow_insecure {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
             stderr,
-            "SECURITY ERROR: {} security directive(s) in {} config could not be auto-translated (affected routes were omitted):",
+            "SECURITY ERROR: {} migration item(s) require manual porting in {} config. Configure the listed items before deployment.",
             report.security_downgrades.len(),
             report.source_format
         );
@@ -239,7 +238,7 @@ pub(crate) fn run_import(args: &ImportArgs) -> ExitCode {
         }
         let _ = writeln!(
             stderr,
-            "Refusing to exit 0 or write output file. Re-implement the listed access controls manually, or re-run with --allow-insecure to export an INSECURE draft (including blocked sites tagged '// INSECURE:') for offline review only."
+            "Refusing to exit 0 or write output file. Configure the listed migration items manually, or re-run with --allow-insecure to export an INSECURE draft (including blocked sites tagged '// INSECURE:') for offline review only."
         );
         return ExitCode::FAILURE;
     }

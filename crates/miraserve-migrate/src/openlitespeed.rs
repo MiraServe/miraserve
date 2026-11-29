@@ -346,7 +346,7 @@ fn handle_ols_rewrite_line(
             },
         ));
         doc.push_upgrade(
-            "Converted OpenLiteSpeed front-controller rewrite rules into safe try-files route",
+            "Converted OpenLiteSpeed front-controller rewrite rules into try-files route",
         );
     }
 }

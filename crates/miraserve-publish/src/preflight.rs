@@ -1498,8 +1498,7 @@ fn is_html_rawtext_or_rcdata_tag(tag_name: &str) -> bool {
         || tag_name.eq_ignore_ascii_case("noframes")
 }
 
-/// Pre-scans HTML/XML markup before parsing to reject start tags with more than
-/// [`MAX_ATTRS_PER_ELEMENT`] attributes and XML/SVG nesting deeper than [`MAX_DOM_DEPTH`].
+/// The prescan counts start-tag attributes and tracks open XML elements.
 #[allow(clippy::too_many_lines)]
 fn prescan_markup_tag_bounds(markup: &str, is_xml: bool) -> Result<(), (usize, &'static str)> {
     let bytes = markup.as_bytes();
@@ -1712,9 +1711,7 @@ fn prescan_markup_tag_bounds(markup: &str, is_xml: bool) -> Result<(), (usize, &
             }
             // Only enter HTML5 RCDATA/RAWTEXT/PLAINTEXT modes outside `<svg>`/`<math>` foreign
             // content. Inside `<svg>`, `<script>` is a normal foreign element and
-            // its children MUST be scanned. Inside HTML `<title>`/`<textarea>`/`<style>`/etc.,
-            // `<!--` is literal text, NOT a comment, so scanning directly to `</tag_name` prevents
-            // `<title><!--</title><g a0 ...>-->` from desynchronizing prescan!
+            // its children MUST be scanned.
             if foreign_depth == 0 {
                 if tag_name.eq_ignore_ascii_case("plaintext") {
                     break;
@@ -2373,10 +2370,6 @@ fn is_forbidden_active_uri_scheme(norm: &str) -> bool {
 }
 
 /// Returns `true` when `s` starts with an RFC 3986 / WHATWG URL scheme (`^[A-Za-z][A-Za-z0-9+.-]*:`).
-///
-/// Rejecting scheme-prefixed strings unconditionally closes the WHATWG same-scheme-vs-cross-scheme
-/// divergence: `https:evil.example/x.js` is parsed as relative on an `https://` page
-/// but as cross-origin `https://evil.example/x.js` on an `http://` page (and vice versa for `http:`).
 fn has_url_scheme_prefix(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
@@ -2453,11 +2446,6 @@ fn is_same_origin_relative_url(raw: &str) -> bool {
     true
 }
 
-/// Implements WHATWG HTML §8.1.6.5 "parse a URL-like import specifier":
-/// browsers parse any importmap target that does NOT literally start with `"/"`, `"./"`, or
-/// `"../"` as an absolute URL with NO base URL (so `"https:evil.example/m.js"` loads cross-origin
-/// even on an HTTPS page!).
-///
 /// Only literal relative URL-like specifiers starting with `"/"` (excluding `"//"` and `"/\\"`),
 /// `"./"`, or `"../"` that ALSO pass [`is_same_origin_relative_url`] are accepted.
 fn is_same_origin_importmap_specifier(raw: &str) -> bool {
@@ -2647,9 +2635,7 @@ fn json_contains_executable_uri(val: &serde_json::Value) -> bool {
     }
 }
 
-/// Validates `<script type="importmap">` JSON so every mapped specifier target in `"imports"`
-/// and `"scopes"` satisfies WHATWG "parse a URL-like import specifier"
-/// and every URL key in `"scopes"` / `"integrity"` resolves strictly to the same origin.
+/// Publish preflight checks import-map targets with `is_same_origin_importmap_specifier`.
 fn validate_importmap_json(val: &serde_json::Value) -> Option<&'static str> {
     let Some(root) = val.as_object() else {
         return Some("<script type=\"importmap\"> body must be a JSON object");
@@ -2911,9 +2897,7 @@ fn check_element_security(
 
     // 4. Strictly validate every `<script>` element (both HTML and SVG/XML namespaces).
     if is_script {
-        // Inspect every `src`, `href`, and `xlink:href` attribute on `<script>` (not
-        // just the first!) so `<svg><script xlink:href="ok.js" href="https://evil.example/x.js">`
-        // and `<svg><script src="ok.js" href="https://evil.example/x.js">` are always caught!
+        // Inspect the script element's `src`, `href`, and `xlink:href` attributes.
         let mut saw_html_src = false;
         let mut saw_svg_href = false;
         for a in attrs {

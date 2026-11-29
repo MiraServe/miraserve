@@ -1156,8 +1156,7 @@ impl SandboxPolicy {
     pub fn finalize_grants(&mut self) -> Result<(), SandboxError> {
         // The public path lists are the source of truth for access class.
         // A rotating-log pin whose directory is no longer requested read-write, or a tenant pin
-        // no longer requested read-only, is dropped so installation can never grant its
-        // original (wider) permission.
+        // no longer requested read-only, is dropped.
         let writable_list = &self.read_write_paths;
         self.pinned_read_write_dirs.retain(|pin| {
             writable_list
@@ -2558,10 +2557,7 @@ fn insert_exact_path(set: &mut BTreeSet<PathBuf>, path: &Path) {
     }
 }
 
-/// Grants read access to a tenant-controlled file (absolute custom error page or WASM module)
-/// ONLY when it passes the loaders' no-follow rule, and pins the grant to the validated identity.
-/// A refused file contributes nothing, so a tenant symlink in any
-/// component can neither widen the worker's read access nor force a restart on reload.
+/// Records a validated tenant-file grant using a parent-directory or file pin.
 fn insert_validated_tenant_file(
     set: &mut BTreeSet<PathBuf>,
     fallbacks: &mut BTreeSet<PathBuf>,
@@ -5490,10 +5486,7 @@ mod tree_validation_tests {
         }
     }
 
-    /// An ancestor of the validated location is replaced by a link to the SAME directory while
-    /// validating: the object's device/inode still matches through the link, but the no-follow
-    /// open of the validated location refuses the link (the previous name-based `metadata` check
-    /// accepted this).
+    /// Checks rejection of a relinked ancestor during validation.
     #[test]
     fn ancestor_relinked_during_validation_is_refused() -> TestResult {
         let base = temp_base("ancestor")?;
