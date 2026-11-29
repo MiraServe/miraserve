@@ -118,7 +118,7 @@ pub struct CompiledRouter {
     secret_files: Arc<[(u64, u64)]>,
     /// Generation-scoped opt-in static file cache (`None` when disabled everywhere or unused).
     file_cache: Option<Arc<miraserve_static::FileCache>>,
-    /// Cached boolean mirror of `file_cache.is_some()` for ACME-probe gating.
+    /// Cached boolean mirror of `file_cache.is_some()` for setting the ACME filesystem-probe flag.
     has_file_cache: bool,
 }
 
@@ -5590,7 +5590,7 @@ fn compile_site(
     if let Some(srv) = default_static.as_mut() {
         srv.set_extra_response_headers(default_static_extra_headers);
     }
-    // Compute the site-wide maximum rule-key contribution ONCE and combine with each route's policy.
+    // Compute the site-wide maximum rule-key contribution ONCE and use it for each `try-files` route's header budget.
     let max_try_files_rule_keys = if routes
         .iter()
         .any(|r| matches!(r.handler, CompiledHandler::TryFiles { .. }))
@@ -8682,8 +8682,8 @@ impl std::ops::Deref for CombinedAcceptEncoding {
     }
 }
 
-/// Combines all valid UTF-8 `Accept-Encoding` field lines in order separated by `", "`
-/// (RFC 9110 §5.2).
+/// Combines `Accept-Encoding` field lines accepted by `HeaderValue::to_str()` in order,
+/// separated by `", "` (RFC 9110 §5.2).
 fn combined_accept_encoding(headers: &HeaderMap) -> Option<CombinedAcceptEncoding> {
     let mut iter = headers
         .get_all(ACCEPT_ENCODING)

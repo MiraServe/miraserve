@@ -346,7 +346,7 @@ impl H2StallRegistry {
 
     fn guard_inner(&self, body: StallInner, on_cancel: Option<OnCancel>) -> H2StallBody {
         let remaining_exact = body.size_hint().exact();
-        // Inspect only `front()` (oldest stream finished first, FIFO) and
+        // For recycling, inspect only `front()` (oldest stream finished first, FIFO) and
         // `back()` (newest stream finished while an older stream remains open, LIFO). Both
         // `pop_front` and `pop_back` preserve the exact registration order of every surviving
         // stream.

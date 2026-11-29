@@ -1,6 +1,6 @@
 [package]
 name = "miraserve-telemetry"
-description = "Lock-free Prometheus metrics, OTLP/HTTP JSON export, and secret-redacting access/audit logs for MiraServe"
+description = "Lock-free Prometheus metrics, OTLP/HTTP JSON export, and configurable access-log redaction and audit logging for MiraServe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

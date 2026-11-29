@@ -1649,8 +1649,7 @@ pub(crate) fn parse_apache_raw_with_path(
                     }
                 }
                 "header" => {
-                    // Catch global security headers
-                    // (default-refuse) while noting benign caching/diagnostic headers.
+                    // Classify global Apache response-header directives.
                     if let Some((hdr_name, class)) = check_apache_security_header(args) {
                         match class {
                             HeaderClassification::CoveredByStrict => {}

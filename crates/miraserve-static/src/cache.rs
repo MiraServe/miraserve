@@ -1265,7 +1265,7 @@ impl FileCache {
     ///
     /// Reserves body, owner, entry, key, header-storage, and map-growth bytes from
     /// [`FileCacheBudget`] *before* copying or allocating cache structures. On concurrent fills
-    /// of the same key, the first live entry wins without blocking any request.
+    /// of the same key, the first live entry wins.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn admit(self: &Arc<Self>, params: AdmitParams<'_>) -> Bytes {
         let mut pressure = PressureBudget::new();

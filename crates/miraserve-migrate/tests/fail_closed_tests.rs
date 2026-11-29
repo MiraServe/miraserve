@@ -49,7 +49,7 @@ fn apache_vhost(body: &str) -> String {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn nginx_untranslated_directives_fail_closed() {
+fn nginx_directive_refusal_cases() {
     let cases: &[(&str, &str)] = &[
         (
             "nginx uwsgi_pass",
@@ -162,7 +162,7 @@ fn nginx_untranslated_directives_fail_closed() {
             "location / { proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
-            "X-Forwarded-Port is not sent by the proxy",
+            "X-Forwarded-Port set to `$server_port`",
             "location / { proxy_set_header X-Forwarded-Port $server_port; proxy_pass http://127.0.0.1:9000; }",
         ),
         (
@@ -431,7 +431,7 @@ fn apache_conditionals_handlers_and_unknown_directives_fail_closed() {
             "RequestHeader unset X-Forwarded-Host\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (
-            "RequestHeader set X-Forwarded-Port is not sent by the proxy",
+            "RequestHeader sets X-Forwarded-Port to 443",
             "RequestHeader set X-Forwarded-Port \"443\"\nProxyPass / http://127.0.0.1:3000/".to_owned(),
         ),
         (

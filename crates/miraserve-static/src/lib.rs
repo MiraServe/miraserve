@@ -20187,7 +20187,7 @@ mod file_cache_policy_tests {
 
     /// Concurrency test with explicit barriers, a file change, and reverse completion:
     /// an earlier slower fill ("v1") completing AFTER a later faster fill ("v2") must not
-    /// overwrite the live "v2" entry and must still serve its own response without blocking.
+    /// overwrite the live "v2" entry and must still serve its own response.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_fills_with_barriers_file_change_and_reverse_completion() -> TestResult {
         let _epoch_guard = CRED_EPOCH_TEST_LOCK.read().await;

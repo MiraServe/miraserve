@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Observability, Prometheus metrics, OTLP/HTTP JSON export, and secret-redacting
-//! access/audit telemetry for MiraServe.
+//! Observability, Prometheus metrics, OTLP/HTTP JSON export, and configurable
+//! access-log redaction and audit telemetry for MiraServe.
 
 pub mod metrics;
 pub mod otlp;

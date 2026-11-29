@@ -718,7 +718,7 @@ mod tests {
         trimmed.starts_with("eyJ")
     }
 
-    /// Reference suffix scanner for checking the byte-read counter against its linear bound.
+    /// Reference suffix scanner for checking the byte-read counter.
     fn reference_suffix_scan_with_counter<C: ScanCounter>(value: &str, counter: &mut C) -> bool {
         let trimmed = value.trim();
         let mut scan = ScannedBytes::new(trimmed.as_bytes(), counter);
@@ -751,7 +751,6 @@ mod tests {
         let mut c_large = CountingScanner::default();
         assert!(!looks_like_secret_token_with_counter(&large, &mut c_large));
 
-        // Charging both outer byte reads and prefix comparisons keeps total reads <= 2 * len.
         assert!(
             c_large.0 <= large.len() * 2,
             "expected at most {} byte reads, got {} for len {}",

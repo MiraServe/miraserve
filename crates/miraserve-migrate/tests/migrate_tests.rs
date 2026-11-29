@@ -258,7 +258,7 @@ server {
     // The later health route parses and the conditional location is withheld.
     assert!(
         !site.routes.iter().any(|r| r.pattern == "/public/*"),
-        "a location with an untranslated `if` must be withheld, got routes: {:?}",
+        "conditional location must be withheld, got routes: {:?}",
         site.routes
     );
     assert!(
@@ -266,7 +266,7 @@ server {
             .security_downgrades
             .iter()
             .any(|d| d.directive.contains("if")),
-        "expected a downgrade naming the untranslated `if`: {:?}",
+        "expected a migration item naming `if`: {:?}",
         report.security_downgrades
     );
     Ok(())
@@ -1806,7 +1806,7 @@ extprocessor lsphp83 {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn importers_acl_scope_and_nesting_regressions() -> TestResult {
-    // --- PHP sites without a *.php FastCGI route must fail closed ---
+    // Check the PHP migration items for these Apache fixtures.
     let apache_mod_php = r"
 <VirtualHost *:80>
     ServerName shop.example.com
@@ -2749,11 +2749,9 @@ server {
     Ok(())
 }
 
-/// Untranslated response headers must be refused by default across OpenLiteSpeed
-/// (`extraHeaders` heredoc & single-line), Nginx (`add_header` & `proxy_cookie_flags`), Apache
-/// (`Header edit Set-Cookie`, `Header set Referrer-Policy`), and Caddy (`header`).
+/// Checks response-header migration cases across the four importers.
 #[test]
-fn untranslated_response_headers_default_refused_across_all_importers() -> TestResult {
+fn response_header_migration_cases_across_importers() -> TestResult {
     let ols_csp = r"
 vhDomain ols-hdr.example.com
 docRoot /var/www/ols
@@ -2847,7 +2845,7 @@ fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
     fs::create_dir_all(&conf_d)?;
 
     let direct_fifo = dir.join("direct.conf");
-    let inc_fifo = conf_d.join("00-trap.conf");
+    let inc_fifo = conf_d.join("00-fifo.conf");
     for fifo in [&direct_fifo, &inc_fifo] {
         let status = std::process::Command::new("mkfifo").arg(fifo).status()?;
         assert!(status.success(), "mkfifo failed for {}", fifo.display());

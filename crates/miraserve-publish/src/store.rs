@@ -997,8 +997,7 @@ impl ReleaseStore {
         }
     }
 
-    /// Returns the lock-free `cap-std` [`StaticServer`] for the currently active release
-    /// without performing any filesystem I/O on the HTTP hot path.
+    /// Returns the static server for the currently active release, if any.
     #[must_use]
     pub fn active_static_server(&self) -> Option<StaticServer> {
         self.active

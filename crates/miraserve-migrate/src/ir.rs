@@ -707,10 +707,8 @@ pub(crate) enum PhpLocationPattern {
 }
 
 /// Strictly classifies a PHP regex from Nginx `location ~ ...` or Apache `<FilesMatch ...>` so:
-/// - Allow-list regexes like `^/(index|wp-login|wp-cron)\.php$` emit exact paths,
-///   mapped as exact routes rather than `*.php`.
-/// - Multi-extension regexes like `\.(php|phtml|php5)$` or `.+\.ph(ar|p|tml)$` emit one route per
-///   executed extension.
+/// - `^/(index|wp-login|wp-cron)\.php$`: The allow-list example returns `ExactPaths`.
+/// - `\.(php|phtml|php5)$`, `.+\.ph(ar|p|tml)$`: The multi-extension examples return `Extensions`.
 #[must_use]
 pub(crate) fn classify_php_regex_pattern(raw_regex: &str) -> PhpLocationPattern {
     let mut s = raw_regex.trim().trim_matches('"').trim_matches('\'');

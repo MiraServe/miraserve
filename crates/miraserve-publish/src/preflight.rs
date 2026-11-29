@@ -913,9 +913,7 @@ impl ArenaState {
     }
 }
 
-/// Zero-`unsafe` arena-backed `html5ever` `TreeSink` implementing full WHATWG HTML5 parsing
-/// including SVG/MathML namespaces, HTML integration points, `<template>` fragments, script
-/// double-escaped states, bounded DOM node counts, and bounded tree depth.
+/// Arena-backed `html5ever` tree sink used by publish preflight.
 struct HtmlDomSink {
     state: Rc<RefCell<ArenaState>>,
     fallback_name: QualName,
@@ -1742,7 +1740,7 @@ fn prescan_markup_tag_bounds(markup: &str, is_xml: bool) -> Result<(), (usize, &
     Ok(())
 }
 
-/// Computes 1-based `(line, col)` lazily only when an XML violation is emitted.
+/// Computes 1-based `(line, col)`.
 fn line_col_at(text: &str, byte_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(text.len());
     let prefix = text.get(..clamped).unwrap_or("");
@@ -2150,8 +2148,7 @@ fn inspect_xml_document(
         }
     };
 
-    // Bounded pre-scan rejects >1024 attrs/tag and >512 nesting depth before
-    // `roxmltree` parses!
+    // Run the markup prescan before parsing the XML document.
     if let Err((line, reason)) = prescan_markup_tag_bounds(&sanitized_xml, true) {
         push_markup_parse_error(
             violations,
@@ -2389,9 +2386,7 @@ fn has_url_scheme_prefix(s: &str) -> bool {
 
 /// Returns `true` ONLY when `raw` has NO URL scheme prefix AND resolves strictly to the SAME
 /// origin against BOTH `https://` and `http://` probe bases across two distinct RFC 2606
-/// `.invalid` hosts under the WHATWG URL Standard (`url::Url::join`), defeating `https:host/x.js`,
-/// `https:/host/x.js`, `\/host/x.js`, `/\host`, `\\host`, `//host`, tab/CR/LF obfuscation, and
-/// scheme overrides.
+/// `.invalid` hosts under the WHATWG URL Standard (`url::Url::join`).
 fn is_same_origin_relative_url(raw: &str) -> bool {
     // WHATWG URL §4.3: trim leading/trailing ASCII C0 controls and space, then strip all ASCII
     // tab (0x09), LF (0x0A), and CR (0x0D) characters anywhere in the string.

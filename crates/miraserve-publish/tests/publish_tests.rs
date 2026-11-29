@@ -981,7 +981,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         ),
         &new_key,
     ))?;
-    // Pure lock-free hot path does NOT block on disk I/O until `sync_from_disk()` runs:
+    // Compare the observer's active release before and after disk sync.
     assert_ne!(
         observer.active_release().map(|r| r.release_id),
         Some(extra_rel.release_id.clone())

@@ -2405,8 +2405,7 @@ fn warn_unparseable_trusted_xff(proxy_peer: IpAddr, raw_token: &[u8]) {
     }
 }
 
-/// Formats an [`IpAddr`] directly into a 48-byte stack buffer (longest canonical IPv6 literal is
-/// 45 bytes) and builds a [`HeaderValue`].
+/// Formats an [`IpAddr`] directly into a 48-byte stack buffer and builds a [`HeaderValue`].
 fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
     use std::fmt::Write as _;
 
@@ -2434,7 +2433,7 @@ fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
     HeaderValue::from_bytes(out.buf.get(..out.len)?).ok()
 }
 
-/// Extracts the client's original host from the `Host` header (when valid UTF-8) or falls back to
+/// Extracts the client's original host from the `Host` header (when `HeaderValue::to_str()` succeeds) or falls back to
 /// the request URI authority, clearing any caller-marked `sensitive` flag so `X-Forwarded-Host`
 /// and `preserved_host` match `536486f`'s `HeaderValue::from_str` representation.
 fn extract_original_host(headers: &HeaderMap, uri: &Uri) -> Option<HeaderValue> {

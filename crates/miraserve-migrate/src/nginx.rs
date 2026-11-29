@@ -1655,7 +1655,7 @@ fn process_server_block(
             Some(php_line),
             "php",
             format!(
-                "Nginx server indicates PHP execution ({php_src}) but no `*.php` FastCGI route was emitted; configure `fastcgi-pass` manually before deploying"
+                "Nginx server indicates PHP execution ({php_src}) but no FastCGI route was emitted; configure `fastcgi-pass` manually before deploying"
             ),
         );
     }
