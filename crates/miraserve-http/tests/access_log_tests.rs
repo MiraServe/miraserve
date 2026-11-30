@@ -4,6 +4,8 @@
 //! - `WARN` lines on rejected requests emit clean `client_ip` with zero `Some(...)`.
 //! - Slow-reader `WriteGuardedIo` kills emit a `WARN` log line.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -215,7 +217,7 @@ site "logs.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
         up_addr,
     );
     let (cfg, _) = parse_kdl("access-log.kdl", &kdl)?;
@@ -396,7 +398,7 @@ site "access-defer.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
         up_addr,
     );
     let (cfg, _) = parse_kdl("access-defer.kdl", &kdl)?;
@@ -590,7 +592,7 @@ site "access-wire.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("access-wire.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
@@ -772,7 +774,7 @@ site "access-cancel.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("access-cancel.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
@@ -936,7 +938,7 @@ site "access-h2.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
     );
     let (cfg, _) = parse_kdl("access-h2.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(

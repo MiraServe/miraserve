@@ -1,5 +1,7 @@
 //! Tests internal rewrite targets, redirect hosts, conditions and denial rules.
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -53,7 +55,7 @@ site "rw.example.test" {{
     route "/admin/*" {{ respond 403 }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("rewrite.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -338,7 +340,7 @@ site "rw.example.test" {{
     route "*.php" {{ fastcgi-pass "tcp://127.0.0.1:{}" }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
         fcgi.port()
     );
     let (cfg, _) = parse_kdl("rewrite-php.kdl", &kdl)?;
@@ -392,7 +394,7 @@ site "rw.example.test" {{
     }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("rewrite-ext.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -492,7 +494,7 @@ site "rw.example.test" {{
     route "/docs/page.md" {{ respond 403 }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("md.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -593,7 +595,7 @@ site "rw.example.test" {{
     }}
 }}
 "#,
-            root.display()
+            common::kdl_path(&root)
         );
         let (cfg, _) = parse_kdl("mdh.kdl", &kdl)?;
         let engine =
@@ -759,7 +761,7 @@ site "rw.example.test" {{
     }}
 }}
 "#,
-        root = root.display()
+        root = common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("markdown-index.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -893,7 +895,7 @@ site "rw.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("markdown-range.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;

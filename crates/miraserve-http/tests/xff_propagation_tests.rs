@@ -2,6 +2,8 @@
 //! MCP gateway forwarding/audit, and `miraserve::access` logs, and stripping client-supplied
 //! forwarding headers from untrusted peers. The untrusted-peer case uses the socket peer address.
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -159,7 +161,7 @@ site "app.example.test" {{
     }}
 }}
 "#,
-        root_dir.display(),
+        common::kdl_path(&root_dir),
         fcgi_addr.port(),
         mcp_addr.port(),
     );

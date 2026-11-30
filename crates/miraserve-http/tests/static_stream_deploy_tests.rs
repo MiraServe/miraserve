@@ -1403,7 +1403,7 @@ async fn large_file_range_if_range_and_head_over_tcp_http1_and_http2() -> TestRe
     let (addr, shutdown) = start_tcp_server(&dir.path, false, None)?;
     let (mut h2_tx, h2_conn) = connect_h2_small_window(addr).await?;
 
-    // HEAD over HTTP/2 -> gets ETag, exact Content-Length, empty body.
+    // HTTP/2 HEAD returns the exact Content-Length and an empty body; Unix also returns an ETag.
     let head_resp = h2_tx
         .send_request(
             Request::builder()
@@ -1420,25 +1420,27 @@ async fn large_file_range_if_range_and_head_over_tcp_http1_and_http2() -> TestRe
             .and_then(|v| v.to_str().ok()),
         Some("614400")
     );
+    #[cfg(unix)]
     let etag = head_resp
         .headers()
         .get(ETAG)
         .cloned()
         .ok_or("HEAD missing ETag")?;
+    #[cfg(not(unix))]
+    assert!(head_resp.headers().get(ETAG).is_none());
     assert_eq!(
         head_resp.into_body().collect().await?.to_bytes(),
         Bytes::new()
     );
 
-    // Large non-zero Range + matching If-Range over HTTP/2 -> 206 exact slice hash.
+    // Large non-zero Range + matching If-Range (Unix) over HTTP/2 -> 206 exact slice hash.
+    let r_match_builder = Request::builder()
+        .uri("https://deploy.example.test/video.bin")
+        .header(RANGE, "bytes=70000-450000");
+    #[cfg(unix)]
+    let r_match_builder = r_match_builder.header(IF_RANGE, etag.clone());
     let r_match = h2_tx
-        .send_request(
-            Request::builder()
-                .uri("https://deploy.example.test/video.bin")
-                .header(RANGE, "bytes=70000-450000")
-                .header(IF_RANGE, etag.clone())
-                .body(Empty::new())?,
-        )
+        .send_request(r_match_builder.body(Empty::new())?)
         .await?;
     assert_eq!(r_match.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
@@ -1471,14 +1473,14 @@ async fn large_file_range_if_range_and_head_over_tcp_http1_and_http2() -> TestRe
 
     // Large non-zero Range over HTTP/1.1 -> 206 exact slice hash.
     let mut h1 = TcpStream::connect(addr).await?;
-    h1.write_all(
-        format!(
-            "GET /video.bin HTTP/1.1\r\nHost: deploy.example.test\r\nRange: bytes=70000-450000\r\nIf-Range: {}\r\nConnection: close\r\n\r\n",
-            etag.to_str()?
-        )
-        .as_bytes(),
-    )
-    .await?;
+    #[cfg(unix)]
+    let h1_req = format!(
+        "GET /video.bin HTTP/1.1\r\nHost: deploy.example.test\r\nRange: bytes=70000-450000\r\nIf-Range: {}\r\nConnection: close\r\n\r\n",
+        etag.to_str()?
+    );
+    #[cfg(not(unix))]
+    let h1_req = "GET /video.bin HTTP/1.1\r\nHost: deploy.example.test\r\nRange: bytes=70000-450000\r\nConnection: close\r\n\r\n".to_owned();
+    h1.write_all(h1_req.as_bytes()).await?;
     let (head, mut body) = read_h1_head(&mut h1).await?;
     assert!(head.starts_with("HTTP/1.1 206 Partial Content"));
     tokio::time::timeout(IO_TIMEOUT, h1.read_to_end(&mut body)).await??;

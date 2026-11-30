@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.pem -text
+*.der binary
+*.png binary
+*.ico binary
+*.br binary
+*.gz binary
+*.zst binary
+*.wasm binary

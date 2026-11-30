@@ -29,9 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH,
-    LOCATION,
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION,
 };
+#[cfg(unix)]
+use http::header::{ETAG, IF_NONE_MATCH};
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::client::conn::{http1 as h1_client, http2 as h2_client};
@@ -896,6 +897,7 @@ async fn run_h1_browser_get_batch(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn run_h1_304_batch(
     sender: &mut h1_client::SendRequest<Empty<Bytes>>,
     path: &'static str,
@@ -1421,37 +1423,40 @@ fn proxy_and_static_allocation_cost_report() -> TestResult {
             let _ = t_d3.await;
 
             // (d4) Static 304 revalidation (If-None-Match), HTTP/1.1 keep-alive
-            let (mut s_d4, t_d4) = connect_h1_get(addr, &h1_tls).await?;
-            let etag = {
-                let before = total_recorded_requests(&telemetry);
-                s_d4.ready().await?;
-                let probe_req = Request::builder()
-                    .method(Method::GET)
-                    .uri("/hello.txt")
-                    .header(HOST, "bench.test")
-                    .body(Empty::<Bytes>::new())?;
-                let probe_resp = s_d4.send_request(probe_req).await?;
-                assert_eq!(probe_resp.status(), StatusCode::OK);
-                let tag = probe_resp
-                    .headers()
-                    .get(ETAG)
-                    .cloned()
-                    .ok_or("expected ETag header on /hello.txt")?;
-                let _ = probe_resp.into_body().collect().await?;
-                wait_for_recorded_requests(&telemetry, before + 1).await?;
-                tag
-            };
-            rows.push(
-                measure_row(
-                    "static_304_h1_shared",
-                    &telemetry,
-                    &profile_filter,
-                    async |n| run_h1_304_batch(&mut s_d4, "/hello.txt", &etag, n).await,
-                )
-                .await?,
-            );
-            drop(s_d4);
-            let _ = t_d4.await;
+            #[cfg(unix)]
+            {
+                let (mut s_d4, t_d4) = connect_h1_get(addr, &h1_tls).await?;
+                let etag = {
+                    let before = total_recorded_requests(&telemetry);
+                    s_d4.ready().await?;
+                    let probe_req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/hello.txt")
+                        .header(HOST, "bench.test")
+                        .body(Empty::<Bytes>::new())?;
+                    let probe_resp = s_d4.send_request(probe_req).await?;
+                    assert_eq!(probe_resp.status(), StatusCode::OK);
+                    let tag = probe_resp
+                        .headers()
+                        .get(ETAG)
+                        .cloned()
+                        .ok_or("expected ETag header on /hello.txt")?;
+                    let _ = probe_resp.into_body().collect().await?;
+                    wait_for_recorded_requests(&telemetry, before + 1).await?;
+                    tag
+                };
+                rows.push(
+                    measure_row(
+                        "static_304_h1_shared",
+                        &telemetry,
+                        &profile_filter,
+                        async |n| run_h1_304_batch(&mut s_d4, "/hello.txt", &etag, n).await,
+                    )
+                    .await?,
+                );
+                drop(s_d4);
+                let _ = t_d4.await;
+            }
 
             // (d5) Redirect route (301), HTTP/1.1 keep-alive
             let (mut s_d5, t_d5) = connect_h1_get(addr, &h1_tls).await?;

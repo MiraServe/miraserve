@@ -346,7 +346,10 @@ async fn reload_refuses_uncovered_sandbox_path_with_restart_required_and_keeps_o
     let tmp = TempDir::new("restart-req")?;
     let tree_a = tmp.path.join("tree-a");
     let site_a1 = tree_a.join("site-a1");
+    #[cfg(unix)]
     let site_a2 = tree_a.join("site-a2");
+    #[cfg(not(unix))]
+    let site_a2 = site_a1.join("site-a2");
     let tree_b = tmp.path.join("tree-b");
     let site_b = tree_b.join("site-b");
     fs::create_dir_all(&site_a1)?;
@@ -356,8 +359,14 @@ async fn reload_refuses_uncovered_sandbox_path_with_restart_required_and_keeps_o
     fs::write(site_a2.join("index.html"), b"tree-a2-v2")?;
     fs::write(site_b.join("index.html"), b"tree-b-uncovered")?;
 
-    let cert_path = tree_a.join("server.pem");
-    let key_path = tree_a.join("server.key");
+    #[cfg(unix)]
+    let (cert_path, key_path) = (tree_a.join("server.pem"), tree_a.join("server.key"));
+    #[cfg(not(unix))]
+    let (cert_path, key_path) = {
+        let tls_dir = tmp.path.join("tls");
+        fs::create_dir_all(&tls_dir)?;
+        (tls_dir.join("server.pem"), tls_dir.join("server.key"))
+    };
     let (_, dev_pem) = miraserve_tls::generate_dev_certificate(
         &[
             "a1.example".to_owned(),
@@ -368,6 +377,14 @@ async fn reload_refuses_uncovered_sandbox_path_with_restart_required_and_keeps_o
     )?;
     fs::write(&cert_path, &dev_pem.cert_pem)?;
     fs::write(&key_path, &dev_pem.key_pem)?;
+
+    #[cfg(unix)]
+    let sandbox_tree_line = format!(
+        "\n        read-tree \"{}\"",
+        tree_a.to_string_lossy().replace('\\', "/")
+    );
+    #[cfg(not(unix))]
+    let sandbox_tree_line = String::new();
 
     let (server, tls_port, _) = start_server_with_free_port(
         "restart-req-v1.kdl",
@@ -382,8 +399,7 @@ server {{
     }}
     sandbox {{
         landlock true
-        seccomp "off"
-        read-tree "{tree_a}"
+        seccomp "off"{sandbox_tree_line}
     }}
 }}
 site "a1.example" {{
@@ -392,7 +408,6 @@ site "a1.example" {{
 "#,
                 cert = cert_path.to_string_lossy().replace('\\', "/"),
                 key = key_path.to_string_lossy().replace('\\', "/"),
-                tree_a = tree_a.to_string_lossy().replace('\\', "/"),
                 site_a1 = site_a1.to_string_lossy().replace('\\', "/"),
             )
         },
@@ -414,7 +429,7 @@ site "a1.example" {{
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "tree-a1-v1");
 
-    // 1. Reload introducing a site outside the startup `read-tree` MUST be refused with
+    // 1. Reload introducing a site outside the startup sandbox policy MUST be refused with
     //    `CoreError::RestartRequired` and keep the previous config serving!
     let kdl_uncovered = format!(
         r#"
@@ -426,8 +441,7 @@ server {{
     }}
     sandbox {{
         landlock true
-        seccomp "off"
-        read-tree "{tree_a}"
+        seccomp "off"{sandbox_tree_line}
     }}
 }}
 site "a1.example" {{
@@ -439,7 +453,6 @@ site "b.example" {{
 "#,
         cert = cert_path.to_string_lossy().replace('\\', "/"),
         key = key_path.to_string_lossy().replace('\\', "/"),
-        tree_a = tree_a.to_string_lossy().replace('\\', "/"),
         site_a1 = site_a1.to_string_lossy().replace('\\', "/"),
         site_b = site_b.to_string_lossy().replace('\\', "/"),
     );
@@ -463,7 +476,7 @@ site "b.example" {{
     let (status_b, _) = https_get(https_addr, &connector, "b.example", "/").await?;
     assert_eq!(status_b, StatusCode::MISDIRECTED_REQUEST);
 
-    // 2. Reload adding a site INSIDE the startup `read-tree` succeeds cleanly without restart!
+    // 2. Reload adding a site INSIDE the startup sandbox grant succeeds cleanly without restart!
     let kdl_covered = format!(
         r#"
 server {{
@@ -474,8 +487,7 @@ server {{
     }}
     sandbox {{
         landlock true
-        seccomp "off"
-        read-tree "{tree_a}"
+        seccomp "off"{sandbox_tree_line}
     }}
 }}
 site "a1.example" {{
@@ -487,7 +499,6 @@ site "a2.example" {{
 "#,
         cert = cert_path.to_string_lossy().replace('\\', "/"),
         key = key_path.to_string_lossy().replace('\\', "/"),
-        tree_a = tree_a.to_string_lossy().replace('\\', "/"),
         site_a1 = site_a1.to_string_lossy().replace('\\', "/"),
         site_a2 = site_a2.to_string_lossy().replace('\\', "/"),
     );
@@ -2068,6 +2079,7 @@ site "errdir.example" {{
 /// read-tree that is missing at startup is valid; if it later appears as a regular file, reload
 /// is refused (the old generation keeps serving) even though nothing else changed, and once it is
 /// a real directory the same reload succeeds.
+#[cfg(unix)]
 #[tokio::test]
 async fn reload_refuses_candidate_grant_failure_but_accepts_missing_tree() -> TestResult {
     let tmp = TempDir::new("reload-grant")?;

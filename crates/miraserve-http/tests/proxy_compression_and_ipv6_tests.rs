@@ -5,6 +5,8 @@
 //! - IPv6 literal site names (`[::1]`, `2001:db8::1`) validate cleanly and route incoming
 //!   requests regardless of IPv6 zero-compression/case formatting.
 
+mod common;
+
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -411,7 +413,7 @@ site "logs.example.test" {{
     }}
 }}
 "#,
-        root = root.path.display(),
+        root = common::kdl_path(&root.path),
     );
     let (cfg, _) = parse_kdl("proxy-stream.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -603,7 +605,7 @@ site "vary.example.test" {{
     }}
 }}
 "#,
-        root.path.display(),
+        common::kdl_path(&root.path),
     );
     let (cfg, _) = parse_kdl("proxy-vary.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -757,7 +759,7 @@ site "digest.example.test" {{
     }}
 }}
 "#,
-        root.path.display(),
+        common::kdl_path(&root.path),
     );
     let (cfg, _) = parse_kdl("proxy-digest.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -871,7 +873,7 @@ site "trailers.example.test" {{
     }}
 }}
 "#,
-        root.path.display(),
+        common::kdl_path(&root.path),
     );
     let (cfg, _) = parse_kdl("proxy-trailers.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;

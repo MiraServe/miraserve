@@ -501,12 +501,14 @@ site "redir.example.test" {{
 
 /// Captures both `miraserve::access` events and tracing warning messages for single-lookup ACME
 /// verification.
+#[cfg(unix)]
 #[derive(Clone, Default)]
 struct AccessAndWarnCapture {
     access: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
     warnings: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(unix)]
 impl AccessAndWarnCapture {
     fn access_snapshot(&self) -> Vec<BTreeMap<String, String>> {
         self.access
@@ -521,6 +523,7 @@ impl AccessAndWarnCapture {
     }
 }
 
+#[cfg(unix)]
 impl Subscriber for AccessAndWarnCapture {
     fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
         true

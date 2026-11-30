@@ -10,8 +10,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::Engine as _;
 use bytes::Bytes;
 #[cfg_attr(
@@ -24,7 +26,9 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use miraserve_config::parse_kdl;
-use miraserve_http::{CredentialSources, HttpBody, HttpEngine, ManualClock, RequestContext};
+use miraserve_http::{CredentialSources, HttpEngine, ManualClock};
+#[cfg(unix)]
+use miraserve_http::{HttpBody, RequestContext};
 use miraserve_tls::AcmeChallengeStore;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -35,6 +39,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Serializes tests that publish process-wide credentials (`CREDENTIAL_EPOCH` bumps) against
 /// sibling cache-hit/fill tests running concurrently in the same test binary.
+#[cfg(unix)]
 static CRED_EPOCH_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 fn temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
@@ -56,12 +61,14 @@ fn kdl_path(path: &Path) -> String {
     stripped.replace('\\', "/")
 }
 
+#[cfg(unix)]
 fn empty_http_body() -> HttpBody {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
 }
 
+#[cfg(unix)]
 fn req_ctx(ip: &str, is_https: bool) -> Result<RequestContext, Box<dyn std::error::Error>> {
     Ok(RequestContext {
         client_ip: Some(ip.parse()?),

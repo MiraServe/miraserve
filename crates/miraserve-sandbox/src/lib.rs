@@ -199,6 +199,7 @@ pub enum WritableGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrantFailureKind {
     OpenError,
+    #[cfg(unix)]
     PolicyRejection,
     ResourceExhausted,
 }
@@ -248,7 +249,7 @@ enum GrantState {
     /// failed — e.g. `EMFILE`, `EACCES`, `ELOOP`, an I/O error, or a `read-tree`/`socket-tree`
     /// whose opened object resolves into a forbidden directory. Startup and reload refuse every
     /// [`Self::Failed`] entry (quarantining sole tenant consumers); policy inspection
-    /// (`check --writable-set`) fails closed on [`GrantFailureKind::PolicyRejection`] and
+    /// (`check --writable-set`) fails closed on `PolicyRejection` and
     /// [`GrantFailureKind::ResourceExhausted`], and reports [`GrantFailureKind::OpenError`] on
     /// writable candidates as `writable-missing`.
     Failed {
@@ -930,6 +931,7 @@ impl SandboxPolicy {
             .collect();
 
         let mut unfinalized: Vec<String> = Vec::new();
+        #[cfg(unix)]
         let mut policy_rejected: Vec<String> = Vec::new();
         let mut resource_failed: Vec<String> = Vec::new();
         for p in self
@@ -943,6 +945,7 @@ impl SandboxPolicy {
             }
             match self.grant_states.get(p) {
                 None => unfinalized.push(sanitize_path_for_display(p)),
+                #[cfg(unix)]
                 Some(GrantState::Failed {
                     reason,
                     kind: GrantFailureKind::PolicyRejection,
@@ -993,6 +996,7 @@ impl SandboxPolicy {
                 orphan_pins.join(", ")
             )));
         }
+        #[cfg(unix)]
         if !policy_rejected.is_empty() {
             return Err(SandboxError::Landlock(format!(
                 "sandbox grant(s) failed validation: {}",
@@ -1058,6 +1062,7 @@ impl SandboxPolicy {
                         sanitize_path_for_display(p)
                     )));
                 }
+                #[cfg(unix)]
                 Some(GrantState::Failed {
                     reason,
                     kind: GrantFailureKind::PolicyRejection,
@@ -1115,6 +1120,7 @@ impl SandboxPolicy {
                         sanitize_path_for_display(p)
                     )));
                 }
+                #[cfg(unix)]
                 Some(GrantState::Failed {
                     reason,
                     kind: GrantFailureKind::PolicyRejection,
@@ -1293,11 +1299,15 @@ impl SandboxPolicy {
     pub fn policy_rejection_failures(&self) -> Vec<String> {
         self.grant_states
             .iter()
-            .filter_map(|(p, st)| match st {
-                GrantState::Failed {
-                    reason,
-                    kind: GrantFailureKind::PolicyRejection,
-                } => Some(format!("'{}': {reason}", sanitize_path_for_display(p))),
+            .filter_map(|entry| match entry {
+                #[cfg(unix)]
+                (
+                    p,
+                    GrantState::Failed {
+                        reason,
+                        kind: GrantFailureKind::PolicyRejection,
+                    },
+                ) => Some(format!("'{}': {reason}", sanitize_path_for_display(p))),
                 _ => None,
             })
             .collect()
@@ -6112,27 +6122,34 @@ site "proxy.test" { route "/*" { reverse-proxy { upstream "http://127.0.0.1:9000
             format_openat2_refused_advisory_with_static_work,
         };
 
-        let kdl = r#"
-server {
+        let owner_dir = if cfg!(windows) {
+            "C:/var/www/tenant"
+        } else {
+            "/var/www/tenant"
+        };
+        let kdl = format!(
+            r#"
+server {{
     listen "127.0.0.1:8443" protocols="h2,h1"
-    tls { cert "/etc/miraserve/c.pem"; key "/etc/miraserve/k.pem" }
-}
-site "live-proxy.test" {
-    route "/*" {
-        reverse-proxy {
+    tls {{ cert "/etc/miraserve/c.pem"; key "/etc/miraserve/k.pem" }}
+}}
+site "live-proxy.test" {{
+    route "/*" {{
+        reverse-proxy {{
             upstream "http://127.0.0.1:8080"
-        }
-    }
-}
-site "tenant-static.test" {
-    owner-dir "/var/www/tenant"
-    route "/files/*" {
-        root "/var/www/tenant/public"
-        static {}
-    }
-}
-"#;
-        let (mut cfg, _) = miraserve_config::parse_kdl("quarantine-advisory.kdl", kdl)?;
+        }}
+    }}
+}}
+site "tenant-static.test" {{
+    owner-dir "{owner_dir}"
+    route "/files/*" {{
+        root "{owner_dir}/public"
+        static {{}}
+    }}
+}}
+"#
+        );
+        let (mut cfg, _) = miraserve_config::parse_kdl("quarantine-advisory.kdl", &kdl)?;
         assert!(
             config_has_static_work(&cfg),
             "unquarantined static tenant must count as static work"

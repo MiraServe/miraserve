@@ -1,6 +1,8 @@
 //! A server that hosts sites must not answer for hostnames it does not serve (returns `421`),
 //! and must not describe itself to them.
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -54,7 +56,7 @@ site "a.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("unknown-host.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -120,7 +122,7 @@ site "a.example.test" {{
     }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("errpage.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)
@@ -164,7 +166,7 @@ site "a.example.test" {{
     security-headers "{policy}"
 }}
 "#,
-            root.display()
+            common::kdl_path(&root)
         );
         let (cfg, _) = parse_kdl("hsts.kdl", &kdl)?;
         let engine =
@@ -225,8 +227,8 @@ site "a.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
-        pages = pages.display()
+        root = common::kdl_path(&root),
+        pages = common::kdl_path(&pages)
     );
     let (cfg, _) = parse_kdl("abs-errpage.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;

@@ -2,6 +2,8 @@
 //! `idle-keepalive` rather than closing at `header-read`, while a client that starts a request
 //! head and stalls must still be cut after `header-read`.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,7 +52,7 @@ site "ka.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("keepalive.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(

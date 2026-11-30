@@ -1,6 +1,8 @@
 //! Handlers a hosting panel needs: `respond <status>` (suspended sites) and
 //! `reverse-proxy { strip-prefix #true }` (tools mounted under a path).
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -65,7 +67,7 @@ site "suspended.example.test" {{
     route "/*" {{ respond 503 }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("respond.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -201,7 +203,7 @@ site "m.example.test" {{
     route "/api/*" {{ reverse-proxy {{ upstream "http://{backend}" }} }}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("methods.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;

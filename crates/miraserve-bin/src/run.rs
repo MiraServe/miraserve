@@ -3222,7 +3222,74 @@ mod tests {
         ));
     }
 
+    #[cfg(not(windows))]
     use kdl_test_util::kdl_escape_path;
+    #[cfg(windows)]
+    use kdl_test_util::kdl_escape_str;
+
+    fn kdl_log_fixture_path(path: &Path) -> String {
+        #[cfg(not(windows))]
+        {
+            kdl_escape_path(path)
+        }
+        #[cfg(windows)]
+        {
+            let raw = path.to_string_lossy();
+            let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                if rest
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+                {
+                    format!("//{}", rest.get(4..).unwrap_or("").replace('\\', "/"))
+                } else {
+                    rest.to_owned()
+                }
+            } else if let Some(unc) = raw.strip_prefix(r"\\").filter(|s| !s.starts_with(r".\")) {
+                format!("//{}", unc.replace('\\', "/"))
+            } else {
+                raw.into_owned()
+            };
+            kdl_escape_str(&stripped)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kdl_log_fixture_path_renders_windows_unc_and_drive_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (input, expected_rendered, expected_decoded) in [
+            (
+                r"\\?\UNC\server\share\tmp\site",
+                "//server/share/tmp/site",
+                "//server/share/tmp/site",
+            ),
+            (
+                r"\\?\unc\server\share\tmp\site",
+                "//server/share/tmp/site",
+                "//server/share/tmp/site",
+            ),
+            (
+                r"\\server\share\tmp\site",
+                "//server/share/tmp/site",
+                "//server/share/tmp/site",
+            ),
+            (r"\\?\C:\tmp\site", r"C:\\tmp\\site", r"C:\tmp\site"),
+            (r"C:\tmp\site", r"C:\\tmp\\site", r"C:\tmp\site"),
+        ] {
+            let rendered = kdl_log_fixture_path(Path::new(input));
+            assert_eq!(rendered, expected_rendered, "input={input}");
+            let kdl = format!(
+                "server {{\n    listen \"127.0.0.1:8443\"\n}}\nsite \"app.example.test\" {{\n    root \"{rendered}\"\n}}\n"
+            );
+            let (cfg, _) = miraserve_config::parse_kdl("cli-log.kdl", &kdl)?;
+            assert_eq!(
+                cfg.sites.first().and_then(|s| s.root.as_deref()),
+                Some(expected_decoded),
+                "input={input}"
+            );
+        }
+        Ok(())
+    }
 
     fn cli_log_fixture(tag: &str) -> Result<CliLogFixture, Box<dyn std::error::Error>> {
         let nanos = std::time::SystemTime::now()
@@ -3247,7 +3314,7 @@ site "app.example.test" {{
     root "{}"
 }}
 "#,
-            kdl_escape_path(&www)
+            kdl_log_fixture_path(&www)
         );
         let (cfg, _) = miraserve_config::parse_kdl("cli-log.kdl", &kdl)?;
         Ok(CliLogFixture {

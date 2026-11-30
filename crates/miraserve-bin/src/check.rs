@@ -2936,11 +2936,27 @@ mod writable_set_unit_tests {
     #[test]
     fn lexical_absolute_writable_path_normalizes_and_refuses_controls()
     -> Result<(), Box<dyn std::error::Error>> {
-        let abs = lexical_absolute_writable_path(Path::new("/var/lib/miraserve/./a/../acme"), "t")?;
-        assert_eq!(abs, "/var/lib/miraserve/acme");
+        #[cfg(unix)]
+        {
+            let abs =
+                lexical_absolute_writable_path(Path::new("/var/lib/miraserve/./a/../acme"), "t")?;
+            assert_eq!(abs, "/var/lib/miraserve/acme");
 
-        let spaces = lexical_absolute_writable_path(Path::new("/var/lib/with space/dir"), "t")?;
-        assert_eq!(spaces, "/var/lib/with space/dir");
+            let spaces = lexical_absolute_writable_path(Path::new("/var/lib/with space/dir"), "t")?;
+            assert_eq!(spaces, "/var/lib/with space/dir");
+        }
+        #[cfg(windows)]
+        {
+            let abs = lexical_absolute_writable_path(
+                Path::new(r"C:\var\lib\miraserve\.\a\..\acme"),
+                "t",
+            )?;
+            assert_eq!(abs, r"C:\var\lib\miraserve\acme");
+
+            let spaces =
+                lexical_absolute_writable_path(Path::new(r"C:\var\lib\with space\dir"), "t")?;
+            assert_eq!(spaces, r"C:\var\lib\with space\dir");
+        }
 
         let rel = lexical_absolute_writable_path(Path::new(".miraserve-acme"), "t")?;
         assert!(Path::new(&rel).is_absolute());

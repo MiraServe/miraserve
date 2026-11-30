@@ -3301,6 +3301,7 @@ fn startup_is_as_strict_as_reload_and_checks_metadata_first() -> TestResult {
     );
     b.site_id = Some("live.example".to_owned());
     let live_rel = store_v1.publish(&SignedBundle::sign(b, &key))?;
+    drop(store_v1);
 
     // Upgrade config to enforce `NoInlineScripts` (which rejects third-party CDN scripts):
     // 1. Startup must NOT serve the release that no longer passes, exactly like a reload. The

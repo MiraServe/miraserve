@@ -4,6 +4,8 @@
 //! - Static directory `/dir` -> `/dir/` `301` redirect preserving query string
 //! - `POST`/`OPTIONS` on existing static files returning `405 Method Not Allowed` (`Allow: GET, HEAD`)
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -132,7 +134,7 @@ site "php.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
         fcgi_addr,
     );
     let (cfg, _) = parse_kdl("php-pathinfo.kdl", &kdl)?;
@@ -291,7 +293,7 @@ site "wp-fallback.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("static-index-order.kdl", &kdl)?;
@@ -474,7 +476,7 @@ site "wp-strict.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("php-path-info.kdl", &kdl)?;
@@ -614,7 +616,7 @@ site "html-static.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("static-index.kdl", &kdl)?;
@@ -753,7 +755,7 @@ site "rewrite-owner.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("exact-rewrite.kdl", &kdl)?;
@@ -906,7 +908,7 @@ site "override-php.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("php-override.kdl", &kdl)?;
@@ -1002,7 +1004,7 @@ site "rewrite-parity.example.test" {{
     }}
 }}
 "#,
-        root = root.display(),
+        root = common::kdl_path(&root),
         fcgi = fcgi_addr,
     );
     let (cfg, _) = parse_kdl("fcgi-rewrite.kdl", &kdl)?;
@@ -1128,7 +1130,7 @@ site "php.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
     );
     let (cfg, _) = parse_kdl("php-head.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -1244,7 +1246,7 @@ site "php.example.test" {{
     }}
 }}
 "#,
-        root.display(),
+        common::kdl_path(&root),
     );
     let (cfg, _) = parse_kdl("php-big.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;

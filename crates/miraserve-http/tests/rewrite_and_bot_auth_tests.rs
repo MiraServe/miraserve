@@ -4,6 +4,8 @@
 // `assert!(x.is_empty())` says what these tests mean.
 #![allow(unknown_lints, clippy::assert_is_empty)]
 
+mod common;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,7 +61,7 @@ site "{SITE_HOST}" {{
 {site_body}
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("rwbot.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -982,7 +984,7 @@ async fn site_basic_auth_protects_every_path_of_the_site() -> TestResult {
         try-files "{{path}}" "/vault/v.txt"
     }}
 "#,
-            users.display()
+            common::kdl_path(&users)
         ),
     )?;
     for path in ["/index.html", "/vault/v.txt", "/no-such-page", "/"] {
@@ -1059,7 +1061,7 @@ async fn site_basic_auth_with_an_unusable_users_file_answers_503() -> TestResult
     std::fs::write(&users, "old:$apr1$salt$hashhashhash\n")?;
     let s = site(
         "basic-auth-md5",
-        &format!(r#"    basic-auth "{}""#, users.display()),
+        &format!(r#"    basic-auth "{}""#, common::kdl_path(&users)),
     )?;
     assert_eq!(
         get(&s, "/index.html").await?.0,
@@ -1096,7 +1098,7 @@ async fn users_file_inside_a_served_root_refuses_the_configuration() -> TestResu
     std::fs::write(&users, format!("ann:{}\n", bcrypt::hash("s3cret", 4)?))?;
     let refused = site(
         "basic-auth-in-root",
-        &format!(r#"    basic-auth "{}""#, users.display()),
+        &format!(r#"    basic-auth "{}""#, common::kdl_path(&users)),
     );
     let err = refused.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("inside a served document root"), "{err}");
@@ -1139,7 +1141,7 @@ async fn users_file_writable_by_others_makes_the_site_unavailable() -> TestResul
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))?;
     let s = site(
         "basic-auth-owner",
-        &format!(r#"    basic-auth "{}""#, users.display()),
+        &format!(r#"    basic-auth "{}""#, common::kdl_path(&users)),
     )?;
     assert_eq!(
         send_with(&s, Method::GET, "/index.html", &basic("ann", "s3cret")?)
@@ -1151,7 +1153,7 @@ async fn users_file_writable_by_others_makes_the_site_unavailable() -> TestResul
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
     let s = site(
         "basic-auth-owner",
-        &format!(r#"    basic-auth "{}""#, users.display()),
+        &format!(r#"    basic-auth "{}""#, common::kdl_path(&users)),
     )?;
     assert_eq!(
         send_with(&s, Method::GET, "/index.html", &basic("ann", "s3cret")?)
@@ -1187,9 +1189,9 @@ site "b.example.test" {{
     root "{b}"
 }}
 "#,
-        a = base.display(),
-        users = users.display(),
-        b = public_root.display(),
+        a = common::kdl_path(&base),
+        users = common::kdl_path(&users),
+        b = common::kdl_path(&public_root),
     );
     let (cfg, _) = parse_kdl("linked.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -1261,8 +1263,8 @@ site "bob.example.test" {{
     root "{bob}/public_html"
 }}
 "#,
-        alice = alice.display(),
-        bob = bob.display(),
+        alice = common::kdl_path(&alice),
+        bob = common::kdl_path(&bob),
     );
     let (cfg, _) = parse_kdl("owner.kdl", &kdl)?;
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
@@ -1309,7 +1311,7 @@ site "{SITE_HOST}" {{
     }}
 }}
 "#,
-            root = s.root.display()
+            root = common::kdl_path(&s.root)
         );
         parse_kdl("limit-reload.kdl", &kdl).map(|(cfg, _)| cfg)
     };

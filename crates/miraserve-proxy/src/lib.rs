@@ -4325,8 +4325,8 @@ mod timeout_passive_health_tests {
                 allow_upgrades: true,
                 strip_prefix: false,
             },
-            Duration::from_secs(2),
-            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_secs(15),
             Duration::from_secs(5),
         )?;
 

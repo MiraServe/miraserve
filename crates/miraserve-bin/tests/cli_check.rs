@@ -7,9 +7,76 @@ use std::process::{Command, Stdio};
 #[path = "../../miraserve-config/tests/common/mod.rs"]
 mod kdl_test_util;
 
+#[cfg(unix)]
 use kdl_test_util::kdl_escape_path;
+#[cfg(windows)]
+use kdl_test_util::kdl_escape_str;
+
+/// Returns the Unix path's display text, or a KDL-escaped path with forward-slash UNC roots on Windows.
+fn kdl_fixture_path(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    {
+        path.display().to_string()
+    }
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+            {
+                format!("//{}", rest.get(4..).unwrap_or("").replace('\\', "/"))
+            } else {
+                rest.to_owned()
+            }
+        } else if let Some(unc) = raw.strip_prefix(r"\\").filter(|s| !s.starts_with(r".\")) {
+            format!("//{}", unc.replace('\\', "/"))
+        } else {
+            raw.into_owned()
+        };
+        kdl_escape_str(&stripped)
+    }
+}
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[cfg(windows)]
+#[test]
+fn kdl_fixture_path_renders_windows_unc_and_drive_paths() -> TestResult {
+    for (input, expected_rendered, expected_decoded) in [
+        (
+            r"\\?\UNC\server\share\tmp\site",
+            "//server/share/tmp/site",
+            "//server/share/tmp/site",
+        ),
+        (
+            r"\\?\unc\server\share\tmp\site",
+            "//server/share/tmp/site",
+            "//server/share/tmp/site",
+        ),
+        (
+            r"\\server\share\tmp\site",
+            "//server/share/tmp/site",
+            "//server/share/tmp/site",
+        ),
+        (r"\\?\C:\tmp\site", r"C:\\tmp\\site", r"C:\tmp\site"),
+        (r"C:\tmp\site", r"C:\\tmp\\site", r"C:\tmp\site"),
+    ] {
+        let rendered = kdl_fixture_path(std::path::Path::new(input));
+        assert_eq!(rendered, expected_rendered, "input={input}");
+        let kdl = format!(
+            "server {{\n    listen \"127.0.0.1:8443\"\n}}\nsite \"helper.example.test\" {{\n    root \"{rendered}\"\n}}\n"
+        );
+        let (cfg, _) = miraserve_config::parse_kdl("helper.kdl", &kdl)?;
+        assert_eq!(
+            cfg.sites.first().and_then(|s| s.root.as_deref()),
+            Some(expected_decoded),
+            "input={input}"
+        );
+    }
+    Ok(())
+}
 
 fn miraserve_bin() -> &'static str {
     env!("CARGO_BIN_EXE_miraserve")
@@ -1149,8 +1216,8 @@ site "policy.example.test" {{
     }}
 }}
 "#,
-        storage_dir.display(),
-        pub1.display()
+        kdl_fixture_path(&storage_dir),
+        kdl_fixture_path(&pub1)
     );
     std::fs::write(&cfg_path, kdl)?;
 
@@ -1479,9 +1546,9 @@ site "localhost" {{
     root "{}"
 }}
 "#,
-            missing_cert.display(),
-            key_path.display(),
-            site_root.display(),
+            kdl_fixture_path(&missing_cert),
+            kdl_fixture_path(&key_path),
+            kdl_fixture_path(&site_root),
         ),
     )?;
     let syntax_ok = Command::new(miraserve_bin())
@@ -1535,9 +1602,9 @@ site "localhost" {{
     root "{}"
 }}
 "#,
-            cert_path.display(),
-            key_path.display(),
-            site_root.display(),
+            kdl_fixture_path(&cert_path),
+            kdl_fixture_path(&key_path),
+            kdl_fixture_path(&site_root),
         ),
     )?;
     let fs_ok = Command::new(miraserve_bin())
@@ -1565,8 +1632,8 @@ site "localhost" {{
     root "etc"
 }}
 "#,
-        cert_path.display(),
-        key_path.display(),
+        kdl_fixture_path(&cert_path),
+        kdl_fixture_path(&key_path),
     );
     let mut stdin_child = Command::new(miraserve_bin())
         .args(["check", "--strict", "-"])
@@ -1699,9 +1766,9 @@ fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
         &zero_cfg,
         format!(
             "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ cert \"{}\"; key \"{}\" }}\n}}\nsite \"localhost\" {{ root \"{}\" }}\n",
-            zero_cert.display(),
-            zero_key.display(),
-            site_root.display(),
+            kdl_fixture_path(&zero_cert),
+            kdl_fixture_path(&zero_key),
+            kdl_fixture_path(&site_root),
         ),
     )?;
     let zero_out = Command::new(miraserve_bin())
@@ -1730,9 +1797,9 @@ fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
         &mismatch_cfg,
         format!(
             "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ cert \"{}\"; key \"{}\" }}\n}}\nsite \"localhost\" {{ root \"{}\" }}\n",
-            cert_a.display(),
-            key_b.display(),
-            site_root.display(),
+            kdl_fixture_path(&cert_a),
+            kdl_fixture_path(&key_b),
+            kdl_fixture_path(&site_root),
         ),
     )?;
     let mismatch_out = Command::new(miraserve_bin())
@@ -1756,10 +1823,10 @@ fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
         &split_cfg,
         format!(
             "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ key-isolation \"split-daemon\"; keyd-socket \"{}\"; cert \"{}\"; key \"{}\" }}\n}}\nsite \"localhost\" {{ root \"{}\" }}\n",
-            missing_sock.display(),
-            cert_a.display(),
-            key_a.display(),
-            site_root.display(),
+            kdl_fixture_path(&missing_sock),
+            kdl_fixture_path(&cert_a),
+            kdl_fixture_path(&key_a),
+            kdl_fixture_path(&site_root),
         ),
     )?;
     let split_out = Command::new(miraserve_bin())
@@ -1783,29 +1850,47 @@ fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
         let ro_acme = base.join("ro-acme");
         std::fs::create_dir_all(&ro_acme)?;
         std::fs::set_permissions(&ro_acme, std::fs::Permissions::from_mode(0o555))?;
-        let acme_cfg = base.join("acme.kdl");
-        std::fs::write(
-            &acme_cfg,
-            format!(
-                "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{\n        acme {{ email \"ops@example.com\" }}\n    }}\n}}\nsite \"app.example.com\" {{ root \"{}\" }}\n",
-                site_root.display(),
-            ),
-        )?;
-        let acme_out = Command::new(miraserve_bin())
-            .args(["check", "--fs", "--acme-dir"])
-            .arg(&ro_acme)
-            .arg(&acme_cfg)
-            .output()?;
-        std::fs::set_permissions(&ro_acme, std::fs::Permissions::from_mode(0o755))?;
-        assert!(
-            !acme_out.status.success(),
-            "read-only --acme-dir must fail check --fs"
-        );
-        let acme_err = String::from_utf8_lossy(&acme_out.stderr);
-        assert!(
-            acme_err.contains("not writable") && acme_err.contains("E301"),
-            "expected unwritable acme-dir E301, got: {acme_err}"
-        );
+        let probe_path = ro_acme.join(".test-write-probe");
+        let can_write_readonly = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+        {
+            Ok(f) => {
+                drop(f);
+                let _ = std::fs::remove_file(&probe_path);
+                true
+            }
+            Err(_) => false,
+        };
+        if can_write_readonly && rustix::process::geteuid().is_root() {
+            std::fs::set_permissions(&ro_acme, std::fs::Permissions::from_mode(0o755))?;
+            eprintln!("not run on this host: running as root");
+        } else {
+            let acme_cfg = base.join("acme.kdl");
+            std::fs::write(
+                &acme_cfg,
+                format!(
+                    "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{\n        acme {{ email \"ops@example.com\" }}\n    }}\n}}\nsite \"app.example.com\" {{ root \"{}\" }}\n",
+                    site_root.display(),
+                ),
+            )?;
+            let acme_out = Command::new(miraserve_bin())
+                .args(["check", "--fs", "--acme-dir"])
+                .arg(&ro_acme)
+                .arg(&acme_cfg)
+                .output()?;
+            std::fs::set_permissions(&ro_acme, std::fs::Permissions::from_mode(0o755))?;
+            assert!(
+                !acme_out.status.success(),
+                "read-only --acme-dir must fail check --fs"
+            );
+            let acme_err = String::from_utf8_lossy(&acme_out.stderr);
+            assert!(
+                acme_err.contains("not writable") && acme_err.contains("E301"),
+                "expected unwritable acme-dir E301, got: {acme_err}"
+            );
+        }
     }
 
     // 6. Broad shared system roots & `/etc/miraserve` fail validation with E202.
@@ -1815,8 +1900,8 @@ fn cli_pkg_cert_dir_mode_check_fs_and_sandbox_roots() -> TestResult {
             &cfg_path,
             format!(
                 "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ cert \"{}\"; key \"{}\" }}\n}}\nsite \"localhost\" {{ root \"{forbidden}\" }}\n",
-                cert_a.display(),
-                key_a.display(),
+                kdl_fixture_path(&cert_a),
+                kdl_fixture_path(&key_a),
             ),
         )?;
         let out = Command::new(miraserve_bin())
@@ -1930,7 +2015,7 @@ fn check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization() -> Tes
         &acme_cfg,
         format!(
             "server {{\n    listen \":443\"\n    tls {{ acme {{ email \"ops@example.com\" }} }}\n}}\nsite \"acme.example.com\" {{ root \"{}\" }}\n",
-            www.display()
+            kdl_fixture_path(&www)
         ),
     )?;
     let acme_out = Command::new(miraserve_bin())
@@ -1957,7 +2042,7 @@ fn check_fs_accepts_default_acme_dir_and_probes_keyd_peer_authorization() -> Tes
         &overlap_cfg,
         format!(
             "server {{\n    listen \":443\"\n    tls {{ acme {{ email \"ops@example.com\" }} }}\n}}\nsite \"overlap.example.com\" {{ root \"{}\" }}\n",
-            overlap_root.display()
+            kdl_fixture_path(&overlap_root)
         ),
     )?;
     let overlap_out = Command::new(miraserve_bin())
@@ -2219,8 +2304,26 @@ fn check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_exec_star
         .lines()
         .find(|l| l.starts_with("ExecReload="))
         .unwrap_or("");
-    let expected_acme_arg = format!("--acme-dir \"{}\"", custom_acme.display());
-    let expected_secret_arg = format!("--keyd-auth-secret-file \"{}\"", secret_path.display());
+    #[cfg(unix)]
+    let (expected_acme_arg, expected_secret_arg) = (
+        format!("--acme-dir \"{}\"", custom_acme.display()),
+        format!("--keyd-auth-secret-file \"{}\"", secret_path.display()),
+    );
+    #[cfg(windows)]
+    let (expected_acme_arg, expected_secret_arg) = {
+        let systemd_quote = |p: &std::path::Path| {
+            format!(
+                "\"{}\"",
+                p.to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            )
+        };
+        (
+            format!("--acme-dir {}", systemd_quote(&custom_acme)),
+            format!("--keyd-auth-secret-file {}", systemd_quote(&secret_path)),
+        )
+    };
     for (label, line) in [
         ("ExecStartPre", exec_pre),
         ("ExecStart", exec_start),
@@ -2264,9 +2367,9 @@ fn check_fs_accepts_keyd_auth_secret_file_and_service_unit_emits_it_in_exec_star
         &cfg_path,
         format!(
             "server {{\n    listen \"127.0.0.1:8443\"\n    tls {{ key-isolation \"split-daemon\"; keyd-socket \"{endpoint}\"; cert \"{}\"; key \"{}\" }}\n}}\nsite \"tcp-keyd.example.test\" {{ root \"{}\" }}\n",
-            cert_path.display(),
-            key_path.display(),
-            www.display(),
+            kdl_fixture_path(&cert_path),
+            kdl_fixture_path(&key_path),
+            kdl_fixture_path(&www),
         ),
     )?;
 
@@ -2671,9 +2774,9 @@ site "shop.example" {{
     }}
 }}
 "#,
-            good_root.display(),
-            base.join("missing.pem").display(),
-            base.join("missing.key").display(),
+            kdl_fixture_path(&good_root),
+            kdl_fixture_path(&base.join("missing.pem")),
+            kdl_fixture_path(&base.join("missing.key")),
         ),
     )?;
     let reload_out = Command::new(miraserve_bin())
@@ -2789,9 +2892,9 @@ site "json.example" {{
     root "{}"
 }}
 "#,
-            missing_cert.display(),
-            missing_key.display(),
-            root.display(),
+            kdl_fixture_path(&missing_cert),
+            kdl_fixture_path(&missing_key),
+            kdl_fixture_path(&root),
         ),
     )?;
 
@@ -4177,11 +4280,30 @@ fn check_dump_normalized_examples_byte_identical_to_v012() -> TestResult {
         .join("..")
         .join("..")
         .canonicalize()?;
+    #[cfg(unix)]
     let dev_www = repo_root
         .join("examples")
         .join("www")
         .to_string_lossy()
         .replace('\\', "/");
+    #[cfg(windows)]
+    let dev_www = {
+        let raw_dev_www = repo_root.join("examples").join("www");
+        let raw_dev_www_str = raw_dev_www.to_string_lossy();
+        let clean_dev_www = if let Some(unc) = raw_dev_www_str.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(stripped) = raw_dev_www_str.strip_prefix(r"\\?\") {
+            stripped.to_owned()
+        } else {
+            raw_dev_www_str.into_owned()
+        };
+        let dev_www_quoted = serde_json::to_string(&clean_dev_www)?;
+        dev_www_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or("serialized JSON string missing quotes")?
+            .to_owned()
+    };
 
     let expected_miraserve_json = concat!(
         "{\n",
@@ -5067,13 +5189,13 @@ site "bounded.example.test" {{
     root "{bnd}"
 }}
 "#,
-            l1 = root_off_l1.display(),
-            l2 = root_off_l2.display(),
-            l3 = root_off_l3.display(),
-            tar = root_off_standalone.display(),
-            sym = root_off_symlink.display(),
-            en = root_enabled.display(),
-            bnd = root_bounded.display(),
+            l1 = kdl_fixture_path(&root_off_l1),
+            l2 = kdl_fixture_path(&root_off_l2),
+            l3 = kdl_fixture_path(&root_off_l3),
+            tar = kdl_fixture_path(&root_off_standalone),
+            sym = kdl_fixture_path(&root_off_symlink),
+            en = kdl_fixture_path(&root_enabled),
+            bnd = kdl_fixture_path(&root_bounded),
         ),
     )?;
 
@@ -6791,20 +6913,24 @@ fn plain_check_and_service_generate_outputs_remain_byte_identical() -> TestResul
 #[test]
 #[allow(clippy::too_many_lines)]
 fn service_generate_print_writable_set_matches_parsed_unit_and_pins_no_php_dir() -> TestResult {
-    let base = std::env::temp_dir().join(format!("miraserve-svc-ws-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let existing_keyd_dir = base.join("existing-keyd");
-    std::fs::create_dir_all(&existing_keyd_dir)?;
-    let existing_keyd_sock = existing_keyd_dir.join("signer.sock");
-    let existing_keyd_sock_str = std::fs::canonicalize(&existing_keyd_dir)?
-        .join("signer.sock")
-        .to_string_lossy()
-        .into_owned();
-    let _ = existing_keyd_sock;
+    #[cfg(unix)]
+    let (base, existing_keyd_sock_str) = {
+        let base = std::env::temp_dir().join(format!("miraserve-svc-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let existing_keyd_dir = base.join("existing-keyd");
+        std::fs::create_dir_all(&existing_keyd_dir)?;
+        let existing_keyd_sock = existing_keyd_dir.join("signer.sock");
+        let existing_keyd_sock_str = std::fs::canonicalize(&existing_keyd_dir)?
+            .join("signer.sock")
+            .to_string_lossy()
+            .into_owned();
+        let _ = existing_keyd_sock;
+        (base, existing_keyd_sock_str)
+    };
 
     let example_cfg = std::fs::canonicalize(example_config_path())?;
     let example_str = example_cfg.to_string_lossy().to_string();
-    let flag_sets: Vec<Vec<String>> = vec![
+    let base_flag_sets: Vec<Vec<String>> = vec![
         vec!["--target".into(), "systemd".into()],
         vec![
             "--target".into(),
@@ -6841,12 +6967,6 @@ fn service_generate_print_writable_set_matches_parsed_unit_and_pins_no_php_dir()
             "--target".into(),
             "systemd-keyd".into(),
             "--keyd-socket".into(),
-            existing_keyd_sock_str,
-        ],
-        vec![
-            "--target".into(),
-            "systemd-keyd".into(),
-            "--keyd-socket".into(),
             "/run/custom-keyd/signer.sock".into(),
         ],
         vec![
@@ -6862,6 +6982,23 @@ fn service_generate_print_writable_set_matches_parsed_unit_and_pins_no_php_dir()
             "tcp://127.0.0.1:9443".into(),
         ],
     ];
+    let flag_sets: Vec<Vec<String>> = {
+        #[cfg(unix)]
+        {
+            let mut sets = base_flag_sets;
+            sets.push(vec![
+                "--target".into(),
+                "systemd-keyd".into(),
+                "--keyd-socket".into(),
+                existing_keyd_sock_str,
+            ]);
+            sets
+        }
+        #[cfg(not(unix))]
+        {
+            base_flag_sets
+        }
+    };
 
     for flags in &flag_sets {
         let unit_out = Command::new(miraserve_bin())
@@ -7181,6 +7318,7 @@ fn service_generate_print_writable_set_matches_parsed_unit_and_pins_no_php_dir()
         );
         assert_eq!(out.stdout, [] as [u8; 0]);
     }
+    #[cfg(unix)]
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
@@ -7327,30 +7465,54 @@ fn check_writable_set_example_configs_and_unit_coverage() -> TestResult {
 fn check_writable_set_all_writable_features_disabled_and_errors() -> TestResult {
     let base = std::env::temp_dir().join(format!("miraserve-ws-all-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let acme_existing = base.join("acme dir");
-    let sock_tree_existing = base.join("custom fpm pool");
-    let sock_parent = base.join("socks");
-    std::fs::create_dir_all(&acme_existing)?;
-    std::fs::create_dir_all(&sock_tree_existing)?;
-    std::fs::create_dir_all(&sock_parent)?;
+    #[cfg(unix)]
+    let (
+        acme_existing,
+        sock_tree_existing,
+        canon_base,
+        canon_acme,
+        canon_sock_tree,
+        missing_publish,
+        existing_fcgi_sock,
+        _fcgi_listener,
+        canon_fcgi_sock,
+        existing_keyd_sock,
+        _keyd_listener,
+        canon_keyd_sock,
+    ) = {
+        let acme_existing = base.join("acme dir");
+        let sock_tree_existing = base.join("custom fpm pool");
+        let sock_parent = base.join("socks");
+        std::fs::create_dir_all(&acme_existing)?;
+        std::fs::create_dir_all(&sock_tree_existing)?;
+        std::fs::create_dir_all(&sock_parent)?;
 
-    let canon_base = std::fs::canonicalize(&base)?;
-    let canon_acme = std::fs::canonicalize(&acme_existing)?;
-    let canon_sock_tree = std::fs::canonicalize(&sock_tree_existing)?;
-    let missing_publish = canon_base.join("releases/with space/app");
+        let canon_base = std::fs::canonicalize(&base)?;
+        let canon_acme = std::fs::canonicalize(&acme_existing)?;
+        let canon_sock_tree = std::fs::canonicalize(&sock_tree_existing)?;
+        let missing_publish = canon_base.join("releases/with space/app");
 
-    #[cfg(unix)]
-    let existing_fcgi_sock = sock_parent.join("live.sock");
-    #[cfg(unix)]
-    let _fcgi_listener = std::os::unix::net::UnixListener::bind(&existing_fcgi_sock)?;
-    #[cfg(unix)]
-    let canon_fcgi_sock = std::fs::canonicalize(&existing_fcgi_sock)?;
-    #[cfg(unix)]
-    let existing_keyd_sock = sock_parent.join("keyd.sock");
-    #[cfg(unix)]
-    let _keyd_listener = std::os::unix::net::UnixListener::bind(&existing_keyd_sock)?;
-    #[cfg(unix)]
-    let canon_keyd_sock = std::fs::canonicalize(&existing_keyd_sock)?;
+        let existing_fcgi_sock = sock_parent.join("live.sock");
+        let fcgi_listener = std::os::unix::net::UnixListener::bind(&existing_fcgi_sock)?;
+        let canon_fcgi_sock = std::fs::canonicalize(&existing_fcgi_sock)?;
+        let existing_keyd_sock = sock_parent.join("keyd.sock");
+        let keyd_listener = std::os::unix::net::UnixListener::bind(&existing_keyd_sock)?;
+        let canon_keyd_sock = std::fs::canonicalize(&existing_keyd_sock)?;
+        (
+            acme_existing,
+            sock_tree_existing,
+            canon_base,
+            canon_acme,
+            canon_sock_tree,
+            missing_publish,
+            existing_fcgi_sock,
+            fcgi_listener,
+            canon_fcgi_sock,
+            existing_keyd_sock,
+            keyd_listener,
+            canon_keyd_sock,
+        )
+    };
 
     // 1. Disabled Landlock prints `landlock disabled` on Linux and `landlock unavailable` on
     //    non-Linux, with zero writable lines.
@@ -7684,19 +7846,20 @@ site "legacy.example.com" {
 fn writable_set_refuses_control_characters_and_resolves_symlinks() -> TestResult {
     let base = std::env::temp_dir().join(format!("miraserve-ws-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let real_acme = base.join("real-acme-dir");
-    std::fs::create_dir_all(&real_acme)?;
-    let canon_base = std::fs::canonicalize(&base)?;
-    let canon_acme = std::fs::canonicalize(&real_acme)?;
-    let canon_acme_str = canon_acme
-        .to_str()
-        .ok_or("non-utf8 canonical temp dir")?
-        .to_owned();
 
     // 1. Symlink, ACME private-dir validation, unopenable candidates, and control-bearing targets.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+
+        let real_acme = base.join("real-acme-dir");
+        std::fs::create_dir_all(&real_acme)?;
+        let canon_base = std::fs::canonicalize(&base)?;
+        let canon_acme = std::fs::canonicalize(&real_acme)?;
+        let canon_acme_str = canon_acme
+            .to_str()
+            .ok_or("non-utf8 canonical temp dir")?
+            .to_owned();
 
         let link_acme = canon_base.join("link-acme");
         std::os::unix::fs::symlink(&real_acme, &link_acme)?;
@@ -9555,6 +9718,8 @@ site "php-b.example" {{
 
     let is_root = rustix::process::geteuid().is_root();
     if is_root {
+        const EUID_ZERO_NOTE: &str =
+            "FastCGI Unix socket access: run the check as the service account (current euid 0)";
         let root_text = Command::new(miraserve_bin())
             .args(["check", "--fs", "--strict", "--dev-tls"])
             .arg(&multi_sock_cfg)
@@ -9572,7 +9737,7 @@ site "php-b.example" {{
         let root_stdout = String::from_utf8_lossy(&root_text.stdout);
         let note_lines: Vec<&str> = root_stdout
             .lines()
-            .filter(|l| l.starts_with("note:") && l.contains("root"))
+            .filter(|l| l.starts_with("note:") && l.contains(EUID_ZERO_NOTE))
             .collect();
         assert_eq!(
             note_lines.len(),
@@ -9602,7 +9767,7 @@ site "php-b.example" {{
             .map(|a| {
                 a.iter()
                     .filter_map(serde_json::Value::as_str)
-                    .filter(|n| n.contains("root"))
+                    .filter(|n| *n == EUID_ZERO_NOTE)
                     .collect()
             })
             .unwrap_or_default();
@@ -9645,7 +9810,7 @@ site "php-root-fail.example" {{
         let fail_stderr = String::from_utf8_lossy(&root_fail.stderr);
         let fail_notes: Vec<&str> = fail_stderr
             .lines()
-            .filter(|l| l.starts_with("note:") && l.contains("root"))
+            .filter(|l| l.starts_with("note:") && l.contains(EUID_ZERO_NOTE))
             .collect();
         assert_eq!(
             fail_notes.len(),

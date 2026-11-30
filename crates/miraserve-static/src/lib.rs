@@ -1235,7 +1235,7 @@ impl Lookup {
 /// builds).
 #[derive(Clone, Default)]
 struct SiblingProbeLog {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     probed: Arc<std::sync::Mutex<Vec<ContentEncoding>>>,
 }
 
@@ -1248,16 +1248,16 @@ impl std::fmt::Debug for SiblingProbeLog {
 impl SiblingProbeLog {
     #[allow(clippy::unused_self)]
     fn record(&self, enc: ContentEncoding) {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         self.probed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(enc);
-        #[cfg(not(test))]
+        #[cfg(not(all(test, unix)))]
         let _ = enc;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn take(&self) -> Vec<ContentEncoding> {
         let mut guard = self
             .probed
@@ -5590,7 +5590,7 @@ impl StaticServer {
 
     /// Returns and clears the encodings probed as pre-compressed siblings on this server (tests
     /// only).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn take_sibling_probes(&self) -> Vec<ContentEncoding> {
         self.sibling_probes.take()
     }
@@ -12402,7 +12402,7 @@ impl EtagBuf {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -12411,7 +12411,7 @@ impl EtagBuf {
         self.bytes.get(..self.len).unwrap_or(&[])
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn as_str(&self) -> &str {
         std::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
@@ -25648,11 +25648,14 @@ mod large_stream_tests {
                     .and_then(|v| v.to_str().ok()),
                 Some("460800")
             );
+            #[cfg(unix)]
             let etag = head_resp
                 .headers()
                 .get(ETAG)
                 .cloned()
                 .ok_or("HEAD missing ETag")?;
+            #[cfg(not(unix))]
+            assert!(head_resp.headers().get(ETAG).is_none());
             let lm = head_resp
                 .headers()
                 .get(LAST_MODIFIED)
@@ -25663,17 +25666,20 @@ mod large_stream_tests {
             assert_eq!(head_hooks.stream_pool_chunks.load(Ordering::Relaxed), 0);
 
             // Matching ETag If-Range -> 206
-            let mut hdrs_match = HeaderMap::new();
-            hdrs_match.insert(RANGE, HeaderValue::from_static("bytes=70000-400000"));
-            hdrs_match.insert(IF_RANGE, etag);
-            let r_match = srv_plain
-                .serve_canonical(&Method::GET, "/large.bin", &hdrs_match)
-                .await;
-            assert_eq!(r_match.status(), StatusCode::PARTIAL_CONTENT);
-            assert_eq!(
-                Some(read_body(r_match).await?.as_slice()),
-                large_a.get(70_000..=400_000)
-            );
+            #[cfg(unix)]
+            {
+                let mut hdrs_match = HeaderMap::new();
+                hdrs_match.insert(RANGE, HeaderValue::from_static("bytes=70000-400000"));
+                hdrs_match.insert(IF_RANGE, etag);
+                let r_match = srv_plain
+                    .serve_canonical(&Method::GET, "/large.bin", &hdrs_match)
+                    .await;
+                assert_eq!(r_match.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(
+                    Some(read_body(r_match).await?.as_slice()),
+                    large_a.get(70_000..=400_000)
+                );
+            }
 
             // Mismatching ETag If-Range -> 200 full streamed body
             let mut hdrs_miss = HeaderMap::new();
@@ -26593,6 +26599,7 @@ mod root_read_policy_tests {
     #[allow(clippy::too_many_lines)]
     async fn pre_epoch_and_far_future_mtime_succeed_fresh_or_cached()
     -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
         use http_body_util::BodyExt as _;
         use std::time::{Duration, UNIX_EPOCH};
 

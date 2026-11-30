@@ -358,12 +358,15 @@ impl TempDir {
             let rand_hex = random_hex_16()?;
             let suffix = rand_hex.get(..12).unwrap_or(&rand_hex);
             let path = base.join(format!("mk-{n}-{suffix}"));
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = fs::DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}

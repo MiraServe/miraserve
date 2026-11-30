@@ -1,6 +1,8 @@
 //! Access-log field quoting tests: verifies client-supplied fields (`host`, `method`, `target`,
 //! `user_agent`, `referer`) arrive as string values.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -91,7 +93,7 @@ site "logq.example.test" {{
     root "{}"
 }}
 "#,
-        root.display()
+        common::kdl_path(&root)
     );
     let (cfg, _) = parse_kdl("logq.kdl", &kdl)?;
     let engine = Arc::new(HttpEngine::from_config(
