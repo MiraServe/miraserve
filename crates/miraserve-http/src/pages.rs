@@ -712,7 +712,7 @@ fn parse_qvalue_milli(raw: &str) -> Option<u16> {
     None
 }
 
-/// Determines a safe `Content-Type` for a per-site custom error page based on file extension.
+/// Determines a `Content-Type` for a per-site custom error page based on file extension.
 #[must_use]
 pub fn custom_page_content_type(path: &str) -> &'static str {
     let Some(ext) = std::path::Path::new(path)
@@ -825,8 +825,7 @@ fn accepts_custom_error_page(
     allows_wildcard && !custom_forbidden
 }
 
-/// Validates that an action `href` (such as a configured `login-url`) uses a safe scheme
-/// (`/` site-relative without `//`, `https://`, or `http://`) and contains no control chars.
+/// Checks the supported action-link forms and rejects whitespace and control characters.
 #[must_use]
 pub fn is_safe_action_href(href: &str) -> bool {
     if href.is_empty() {
@@ -1415,7 +1414,7 @@ fn build_custom_error_response(
     resp
 }
 
-/// Strips control characters and caps Unicode scalar length for safe display of untrusted request inputs.
+/// Removes control characters, retains up to `max_chars` input characters, and appends an ellipsis on truncation.
 fn sanitize_display_value(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars));
     let mut count = 0_usize;

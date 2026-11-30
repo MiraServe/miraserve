@@ -134,7 +134,7 @@ pub fn stream_pool_debug_stats() -> StreamPoolDebugStats {
 }
 
 thread_local! {
-    /// Worker-loop marker for the current OS thread. Set while a WorkerLoopThreadGuard is active.
+    /// Worker-loop marker for the current OS thread.
     static ON_WORKER_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Set while the current thread is in a non-blocking inline context, including in-task HTTP/2
@@ -184,8 +184,8 @@ impl Drop for WorkerLoopThreadGuard {
     }
 }
 
-/// Marks the current OS thread as a single-threaded worker event loop until the returned guard
-/// drops. Blocking-pool threads started by this thread's runtime do not inherit this flag.
+/// Sets the current thread's worker-loop marker and returns a guard that restores the previous value on drop.
+/// Blocking-pool threads started by this thread's runtime do not inherit this flag.
 #[must_use]
 pub fn enter_worker_loop_thread() -> WorkerLoopThreadGuard {
     let prev = ON_WORKER_LOOP.with(|flag| flag.replace(true));
@@ -213,7 +213,7 @@ impl Drop for NonblockingInlineContextGuard {
     }
 }
 
-/// Marks the current thread as inside a non-blocking inline context until the guard drops.
+/// Sets the current thread's inline-context marker and returns a guard that restores the previous value on drop.
 ///
 /// Prefer [`with_nonblocking_inline_context`] for synchronous poll scopes so the guard cannot be
 /// held across an `.await` point.
@@ -8225,7 +8225,7 @@ pub fn test_openat2_latches_guard(
 /// with `openat` where `openat2` is refused. When `nonblocking` is `true` (on a dedicated worker
 /// event loop), `RESOLVE_CACHED` is added and `fast_open_walk` is never used: `EAGAIN`,
 /// `EINVAL` (Linux < 5.12, latched), or unavailable `openat2` returns [`FastOpen::Unknown`] so
-/// the caller falls back to the blocking pool without ever blocking the loop thread.
+/// the caller falls back to the blocking pool.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn fast_open(root: &Dir, rel: &Path, nonblocking: bool) -> FastOpen {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
@@ -22578,7 +22578,7 @@ mod file_cache_worker_intersection_tests {
     /// classification (symlink / `RESOLVE_CACHED` `EAGAIN`), deferred Markdown paths
     /// (`serve_canonical_unfused` + `serve_canonical_choosing` under `RWF_NOWAIT` `WouldBlock`),
     /// and cold on-the-fly compression hand-offs (cache-off and cache-on) all recover on the
-    /// worker's blocking pool without blocking the worker loop thread, while preserving 0.1.4's
+    /// worker's blocking pool, while preserving 0.1.4's
     /// script-vs-static decision and retained-descriptor semantics on Linux.
     #[test]
     #[allow(clippy::too_many_lines)]

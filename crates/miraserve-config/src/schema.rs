@@ -694,8 +694,8 @@ pub struct AiPublishConfig {
 /// Per-site custom error page overrides and `401` sign-in URL (`site.error-pages { ... }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ErrorPagesConfig {
-    /// Optional sign-in URL rendered in the built-in `401 Unauthorized` page's Sign in action
-    /// (must be a safe site-relative path such as `"/login"` or an `https://` URL).
+    /// Optional sign-in URL rendered in the built-in `401 Unauthorized` page's Sign in action.
+    /// Use a site-relative path or an HTTPS URL. A plaintext HTTP URL produces W019.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_url: Option<String>,
     /// Optional map of HTTP error status codes (`400..=599`) to replacement page file paths.

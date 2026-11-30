@@ -292,7 +292,7 @@ fn error_pages_escape_values_and_select_login_links() -> TestResult {
     assert!(!welcome_html.contains("<script>"));
     assert!(welcome_html.contains("peer.com&quot;&lt;script&gt;alert(1)&lt;/script&gt;"));
 
-    // 7. Safe action href validator
+    // 7. Action-link input checks
     assert!(is_safe_action_href(""));
     assert!(is_safe_action_href("/login"));
     assert!(is_safe_action_href("/auth/login?next=/app"));

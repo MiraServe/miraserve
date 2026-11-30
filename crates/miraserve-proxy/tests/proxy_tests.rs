@@ -896,7 +896,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "peer={peer}");
     }
 
-    // 1b. Check the second body frame and the guard count after dropping the body.
+    // 1b. Check the second body frame, drop the body, then check the guard count.
     let sse_req = Request::builder().uri("/stream").body(empty_body())?;
     let sse_resp = proxy.forward(sse_req, None, "https").await;
     assert_eq!(sse_resp.status(), StatusCode::OK);

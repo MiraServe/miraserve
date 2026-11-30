@@ -1395,7 +1395,7 @@ site "bad-bounds.example.test" {
 
 #[test]
 fn parses_and_validates_site_error_pages_and_login_url() -> TestResult {
-    // 1. Valid site `error-pages` block with safe login-url and relative/absolute overrides
+    // 1. Valid site `error-pages` block with a login-url and relative/absolute overrides
     let ok_kdl = r#"
 server {
     listen ":443"

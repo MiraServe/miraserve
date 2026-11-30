@@ -182,9 +182,7 @@ impl tracing::Subscriber for SpinOnEnableSubscriber {
 /// `latency_us` covers the redaction work
 /// performed on request metadata before dispatch, matching v0.1.2.
 ///
-/// Calibrates a redactable `Referer` query string with pure CPU work (no sleeps) so its true
-/// minimum redaction cost is several milliseconds, then verifies the emitted `latency_us`
-/// includes that redaction work instead of sampling `started.elapsed()` before redaction.
+/// Compares the logged latency with three timed redactions of the same Referer.
 #[tokio::test(flavor = "current_thread")]
 async fn access_log_latency_us_covers_redaction_work() -> TestResult {
     let _serial = SINK_SERIAL.lock().await;
@@ -192,8 +190,7 @@ async fn access_log_latency_us_covers_redaction_work() -> TestResult {
     let engine = test_engine()?;
     let ctx = test_ctx();
 
-    // Size a percent-encoded query-bearing Referer until the minimum of 3 direct redactions
-    // takes at least 5 ms of real CPU (works identically in debug and release builds, no sleep).
+    // Grow the query until the shortest of three elapsed times reaches 5 ms or the query reaches 512 KiB.
     let mut pairs = 512_usize;
     let (referer, min_redact_us) = loop {
         let mut s = String::from("https://ref.example/p?");
@@ -225,8 +222,7 @@ async fn access_log_latency_us_covers_redaction_work() -> TestResult {
         .finish();
     let _guard = tracing::subscriber::set_default(info_sub);
 
-    // Warm up one-time lazy initializers (PRNG / tracing callsite) on a plain request first so
-    // the measured request reflects only per-request work.
+    // Warm up one-time lazy initializers (PRNG / tracing callsite) on a plain request first.
     let warmup_req = Request::builder()
         .method(Method::GET)
         .uri("/go?q=ok")
@@ -275,7 +271,7 @@ async fn access_log_latency_us_covers_redaction_work() -> TestResult {
 
     assert!(
         latency_us.saturating_mul(2) >= min_redact_us,
-        "latency_us={latency_us} did not cover redaction work (calibrated min_redact_us={min_redact_us})"
+        "expected twice latency_us={latency_us} to reach the calibration sample of {min_redact_us} us"
     );
     Ok(())
 }
