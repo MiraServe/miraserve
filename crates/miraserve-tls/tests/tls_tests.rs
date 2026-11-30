@@ -317,7 +317,7 @@ fn ech_rfc9849_config_is_accepted_by_rustls_and_supports_hpke_and_rotation() -> 
     assert!(snap1.dns_https_record.contains("alpn=\"h3,h2\""));
     assert!(snap1.dns_https_record.contains("ech=\""));
 
-    // Prove byte-for-byte RFC 9849 compliance directly with rustls's ECH parser!
+    // Parse the generated ECHConfigList with rustls.
     let wire_list = mgr.active_ech_config_list()?;
     let _parsed_by_rustls = EchConfig::new(wire_list, ALL_SUPPORTED_SUITES)?;
 
@@ -328,7 +328,7 @@ fn ech_rfc9849_config_is_accepted_by_rustls_and_supports_hpke_and_rotation() -> 
     let pt = active_v1.hpke_open(&enc, b"tls ech\0", b"outer-ch", &ct)?;
     assert_eq!(pt, b"inner-sni:secret.example.com");
 
-    // Rotate to config_id = 2; verify config_id = 1 remains decryptable during DNS TTL grace window!
+    // Rotate to config ID 2 and open the existing ciphertext with the retained config ID 1 key.
     let snap2 = mgr.rotate()?;
     assert_eq!(snap2.active_config_id, 2);
     assert_eq!(snap2.retained_key_count, 2);
@@ -1497,7 +1497,7 @@ async fn acme_ari_bounded_concurrency_timeout_and_exponential_backoff() -> TestR
 
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "bounded ARI batch should not hang on a single stalled query"
+        "ARI batch reached or exceeded two seconds"
     );
     let observed_peak = peak.load(Ordering::SeqCst);
     assert!(
@@ -1524,8 +1524,7 @@ async fn acme_ari_bounded_concurrency_timeout_and_exponential_backoff() -> TestR
 /// threshold.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
-async fn keyd_current_thread_runtime_unix_connect_does_not_panic_and_enforces_timeout() -> TestResult
-{
+async fn keyd_current_thread_runtime_checks_stalled_and_live_unix_probes() -> TestResult {
     let provider = build_crypto_provider(true);
     let (ck, _) = generate_dev_certificate(&["ct-keyd.example.test".to_owned()], &provider)?;
     // The fixture owns its socket directory. It is made sticky + world-writable

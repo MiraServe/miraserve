@@ -931,8 +931,8 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
     );
     sse_task.abort();
 
-    // 2. `GET` against an `https://` upstream that accepts TCP and stalls
-    //    the TLS handshake MUST fail at `connect_timeout` (150ms), NOT `response_timeout` (10s)!
+    // 2. Check GET forwarding to a stalled TLS listener with a 150 ms connect timeout and a
+    //    ten-second response timeout.
     let tls_stall_listener = TcpListener::bind("127.0.0.1:0").await?;
     let tls_stall_addr = tls_stall_listener.local_addr()?;
     let tls_stall_task = tokio::spawn(async move {
@@ -976,7 +976,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
     assert_eq!(get_resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "GET TLS handshake should time out at connect_timeout, elapsed={:?}",
+        "GET forwarding reached or exceeded two seconds, elapsed={:?}",
         started.elapsed()
     );
     tls_stall_task.abort();
@@ -993,7 +993,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn proxy_dead_backend_ejected_under_load_and_legacy_latin1_uri() -> TestResult {
-    // 1. Backend accepts TCP and hangs TLS handshake forever while another request
+    // 1. Backend accepts TCP and leaves the TLS handshake unanswered while another request
     //    already holds an `InFlightGuard` (`in_flight() == 2 > 1` during the POST!).
     let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
     let dead_addr = dead_listener.local_addr()?;
@@ -2614,8 +2614,8 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
     );
 
     // 2. Cancelled streaming upload: start uploading, wait for upstream to receive the first
-    //    chunk, then abort the proxy forward future and drop the body sender. Upstream must
-    //    observe stream cancellation rather than hanging.
+    //    chunk, then abort the proxy forward future and drop the body sender. Wait for the
+    //    upstream body-frame error notification.
     let (cancel_tx, cancel_rx) = mpsc::channel(4);
     cancel_tx
         .send(Ok(Bytes::from(vec![0x77_u8; 1_024])))

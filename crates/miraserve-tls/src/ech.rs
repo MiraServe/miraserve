@@ -161,7 +161,7 @@ pub struct EchPublicSnapshot {
 struct EchKeyRing {
     /// Currently advertised key (published in DNS `HTTPS` record).
     active: Arc<EchKeyEntry>,
-    /// Previous key kept during DNS TTL grace window so cached clients can still decrypt.
+    /// Previous key retained until the next rotation.
     previous: Option<Arc<EchKeyEntry>>,
 }
 
@@ -203,7 +203,7 @@ impl EchRotationManager {
     }
 
     /// Generates a new active ECH key with an incremented `config_id`, moving the prior active
-    /// key into the grace slot so in-flight DNS-cached clients continue working seamlessly.
+    /// key into the grace slot.
     ///
     /// # Errors
     /// Returns [`TlsError::CertGeneration`] if HPKE key generation fails.

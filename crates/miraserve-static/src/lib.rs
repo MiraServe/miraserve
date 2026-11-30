@@ -135,7 +135,7 @@ pub fn stream_pool_debug_stats() -> StreamPoolDebugStats {
 
 thread_local! {
     /// `true` only on OS threads running MiraServe's dedicated single-threaded worker event
-    /// loops (`server { workers ... }`). Always `false` on the shared multi-thread runtime and
+    /// loops (`server { workers ... }`). Always `false` on the shared runtime and
     /// on blocking-pool threads.
     static ON_WORKER_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
@@ -528,7 +528,7 @@ impl Drop for SpeculativeReservation {
 enum InlineMode {
     /// Blocking pool thread: complete lookup (following confined symlinks) and blocking reads.
     BlockingPool,
-    /// Inline on the shared multi-thread runtime: v0.1.2 inline path for lookups and small files.
+    /// Inline on the shared runtime: v0.1.2 inline path for lookups and small files.
     SharedInline,
     /// Inline on a dedicated worker event loop: non-blocking `openat2(RESOLVE_CACHED)`,
     /// `statx(AT_EMPTY_PATH | AT_STATX_DONT_SYNC)`, and (on Linux 5.9–6.11 for small files

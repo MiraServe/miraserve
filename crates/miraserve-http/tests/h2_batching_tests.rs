@@ -1946,7 +1946,9 @@ async fn blocked_flush_error_write_zero_and_gated_shutdown_impl() -> TestResult 
             ctrl.set_flush_mode(FlushMode::Error(io::ErrorKind::BrokenPipe));
             let res = tokio::time::timeout(Duration::from_secs(5), server_task)
                 .await
-                .map_err(|_| "timed out waiting for the server task after the flush error")??;
+                .map_err(
+                    |_| "timed out waiting for the server task with the flush-error mode selected",
+                )??;
             assert!(
                 res.is_err(),
                 "flush BrokenPipe must terminate connection with error (vectored={vectored})"
@@ -1954,7 +1956,7 @@ async fn blocked_flush_error_write_zero_and_gated_shutdown_impl() -> TestResult 
             assert!(ctrl.stats().2 >= 1, "expected at least one flush error");
         }
 
-        // Subcase B: WriteZero on nonempty write AND terminal write error fail cleanly (no spin).
+        // Subcase B: WriteZero on nonempty write AND terminal write error fail cleanly.
         for mode in [
             WriteMode::WriteZero,
             WriteMode::Error(io::ErrorKind::BrokenPipe),
@@ -3414,7 +3416,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PacedWriteIo<T> {
         if let Some(cap) = this.stop_after
             && this.written >= cap
         {
-            // Stopped reader: stay pending until WriteGuardedIo cuts the connection.
+            // Return Pending after the configured write cap.
             return Poll::Pending;
         }
         let now = Instant::now();
@@ -3558,7 +3560,7 @@ site "mixed.example.test" {{
         shut_rx.clone(),
     ));
 
-    // Connection C: stopped reader cut by WriteGuardedIo while A & B remain unaffected.
+    // Connection C uses a capped writer and a write guard.
     let c_bytes_written = Arc::new(AtomicUsize::new(0));
     let c_progress_notify = Arc::new(Notify::new());
     let (client_c, server_c) = tokio::io::duplex(256 * 1024);
@@ -3761,7 +3763,7 @@ site "mixed.example.test" {{
         slow_started.elapsed()
     );
 
-    // Stopped Connection C must be cut by WriteGuardedIo without disturbing B.
+    // Check for an error or a short response on C.
     let c_body_outcome = tokio::time::timeout(Duration::from_secs(4), async {
         match c_req.await {
             Ok(resp) => resp.into_body().collect().await.map(|c| c.to_bytes().len()),
@@ -3769,7 +3771,7 @@ site "mixed.example.test" {{
         }
     })
     .await
-    .map_err(|_| "timed out waiting for connection C's response body")?;
+    .map_err(|_| "timed out waiting for connection C's request and body collection to finish")?;
     assert!(
         c_body_outcome.is_err() || c_body_outcome.is_ok_and(|len| len < large0.len()),
         "stopped Connection C must fail or end short"
@@ -3778,7 +3780,7 @@ site "mixed.example.test" {{
         .await
         .map_err(|_| "stopped Connection C server task did not exit")??;
 
-    // Unrelated Connection B remains healthy after Connection C was cut.
+    // Check B's follow-up response after C's server task exits.
     let follow_resp = tokio::time::timeout(
         Duration::from_secs(2),
         sender_b.send_request(mk_req("/small0.txt")?),

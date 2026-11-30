@@ -3,7 +3,7 @@
 //! and dedicated worker event loops).
 //!
 //! # Invariants
-//! - **Single active drainer:** at most one blocking-pool drainer task owns the queue at a time
+//! - **Single active drainer:** At most one drainer owns the queue at a time
 //!   (`state.draining == true`). Ownership is released **exactly once**, under the queue mutex,
 //!   before the retiring drainer returns, and the unwind guard ([`DrainerToken`]) is disarmed on
 //!   the normal exit path so a retiring drainer can never clear a successor's ownership.

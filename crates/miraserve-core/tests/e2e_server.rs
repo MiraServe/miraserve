@@ -929,8 +929,9 @@ site "cap.example.test" {{
     // Give the server a brief moment to release the closed QUIC connection slot before TCP cap test.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-    // 2. `max-connections-per-ip 2` holds 2 active (non-idle) TLS connections from
-    //    127.0.0.1, checks that the third TLS handshake does not succeed within two seconds, and accepts a new connection after one slot closes and the test waits 100 ms!
+    // 2. With max-connections-per-ip set to 2, hold two active TLS connections from 127.0.0.1 and
+    //    check that a third handshake does not succeed within two seconds. Drop one connection,
+    //    wait 100 ms, and check that a new request returns 200.
     //    (Idle keep-alive connections are instead eligible for oldest-idle eviction.)
     let mut h1_cfg = ClientConfig::builder_with_provider(build_crypto_provider(true))
         .with_protocol_versions(&[&rustls::version::TLS13])?

@@ -1659,10 +1659,8 @@ impl FileCache {
         }
     }
 
-    /// Lazily spawns a lightweight bounded background sweeper holding only a `Weak<Self>` on the
-    /// **shared** Tokio runtime (never on a dedicated worker event loop) when running on the real
-    /// system clock, so idle sites release expired memory without delaying worker event loops and
-    /// the task exits automatically once this generation is dropped.
+    /// Starts the periodic cache sweep on the system clock, using the captured runtime handle when
+    /// available. The task holds a weak reference between sweeps.
     fn maybe_start_sweeper(self: &Arc<Self>) {
         if !self.clock.is_system() {
             return;

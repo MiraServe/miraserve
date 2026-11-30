@@ -10,7 +10,7 @@
 //!      destination unlink-and-recreate -> complete old file)
 //! - HTTP/2 flow control (synchronized zero-window read-count bound: at most one 4-chunk /
 //!   256 KiB batch while the window is closed, plus budget release on completion and `RST_STREAM`)
-//! - HTTP/1.1 `WriteGuardedIo` cuts a stalled reader on a large streamed file
+//! - Check the bytes drained after pausing an HTTP/1.1 reader with the write guard enabled.
 //! - Large non-zero `Range`, `If-Range`, and `HEAD` over real TCP (HTTP/1.1 and HTTP/2)
 
 use std::io::{Seek as _, SeekFrom, Write as _};
@@ -349,7 +349,7 @@ async fn drain_h1_until_eof_or_len(
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             return Err(format!(
-                "HTTP/1.1 read timed out at {} / {expected_len} bytes",
+                "HTTP/1.1 drain deadline reached at {} / {expected_len} bytes",
                 body.len()
             )
             .into());
@@ -1347,9 +1347,9 @@ async fn http2_closed_stream_window_reads_at_most_one_batch() -> TestResult {
     Ok(())
 }
 
-/// Verifies `WriteGuardedIo` cuts a stalled HTTP/1.1 reader on a large streamed static file.
+/// Check the bytes drained after pausing an HTTP/1.1 reader with the write guard enabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http1_write_guard_cuts_stalled_reader_on_large_streamed_file() -> TestResult {
+async fn http1_stalled_reader_drains_less_than_four_mib_after_pause() -> TestResult {
     let _stream_guard = STREAM_COUNTER_LOCK.read().await;
     let dir = TempDir::new("h1-write-guard")?;
     std::fs::write(dir.path.join("huge.bin"), vec![0x55_u8; 8 * 1024 * 1024])?;
@@ -1364,17 +1364,17 @@ async fn http1_write_guard_cuts_stalled_reader_on_large_streamed_file() -> TestR
     let (head, _initial) = read_h1_head(&mut client).await?;
     assert!(head.starts_with("HTTP/1.1 200 OK"));
 
-    // Stop reading for > 3x `response-write-idle` so `WriteGuardedIo` trips on backpressure.
+    // Pause reads for three configured write-idle intervals.
     let started = Instant::now();
     tokio::time::sleep(idle * 3).await;
 
-    // Drain any already-queued loopback bytes; connection MUST hit EOF/reset far short of 8 MiB.
+    // Drain until EOF or a read error.
     let mut drained = Vec::new();
     let mut buf = vec![0_u8; 32 * 1024];
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "stalled HTTP/1.1 connection did not close");
+        assert!(!rem.is_zero(), "stalled HTTP/1.1 drain deadline reached");
         match tokio::time::timeout(rem, client.read(&mut buf)).await {
             Ok(Ok(0) | Err(_)) => break,
             Ok(Ok(n)) => drained.extend_from_slice(buf.get(..n).unwrap_or(&[])),
@@ -1383,7 +1383,7 @@ async fn http1_write_guard_cuts_stalled_reader_on_large_streamed_file() -> TestR
     }
     assert!(
         drained.len() < 4 * 1024 * 1024,
-        "WriteGuardedIo must cut stalled 8 MiB stream well before completion (got {} bytes in {:?})",
+        "expected fewer than 4 MiB after resuming reads, got {} bytes in {:?}",
         drained.len(),
         started.elapsed()
     );

@@ -1179,17 +1179,17 @@ site "wasm.h2it.test" {{
 
 /// On Linux with non-blocking static capability, for a stream on a suitable (`atime_free`) root whose
 /// static lookup, small-file read, or nested-mount `mount_id` mismatch hits the blocking-pool path,
-/// a warm sibling HEAD completes before the cold request is released.
+/// a warm sibling HEAD completes before the test signals release of the cold request.
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_warm_head_completes_before_cold_static_release() -> TestResult {
+fn h2_tls_warm_head_completes_before_cold_static_release_signal() -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _kernel = miraserve_static::test_nowait_kernel_in_range_override_guard(Some(true));
         let support = miraserve_core::probe_nonblocking_static_support();
         if support != miraserve_core::NonblockingStaticSupport::Available {
             eprintln!(
-                "SKIP h2_tls_warm_head_completes_before_cold_static_release: host lacks non-blocking static support ({:?}: {})",
+                "SKIP h2_tls_warm_head_completes_before_cold_static_release_signal: host lacks non-blocking static support ({:?}: {})",
                 support,
                 support.reason()
             );
@@ -1314,7 +1314,7 @@ site "cold.h2it.test" {{
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
             });
 
-            // Wait until `/cold.txt` is parked inside the blocking pool.
+            // Wait for the hook-entry notification.
             tokio::time::timeout(Duration::from_secs(5), entered_pool.notified())
                 .await
                 .map_err(|_| format!("{case}: cold.txt did not enter blocking pool"))?;
@@ -1327,17 +1327,13 @@ site "cold.h2it.test" {{
                 );
             }
 
-            // Re-enable non-blocking fast path so the sibling `/warm.txt` runs completely inline while
-            // `/cold.txt` remains blocked on its pool thread.
+            // Remove the forced fallback before sending the warm HEAD requests.
             drop(force_lookup);
             drop(force_read);
             drop(force_mnt);
 
             let pool_entries_before = miraserve_static::static_blocking_pool_entries();
-            // `HEAD /warm.txt` exercises `openat2(RESOLVE_CACHED)` + `statx(AT_STATX_DONT_SYNC)`
-            // inline on every Linux filesystem (including container `overlayfs`/`tmpfs`, which lack
-            // `FMODE_NOWAIT` for `preadv2(RWF_NOWAIT)` on `GET`) with 0 blocking-pool entries while
-            // `/cold.txt` remains parked on the pool.
+            // Check four warm HEAD responses and the blocking-pool entry count.
             for _ in 0..4 {
                 sender.ready().await?;
                 let head_resp = tokio::time::timeout(
@@ -1364,7 +1360,7 @@ site "cold.h2it.test" {{
             );
             assert!(
                 !cold_handle.is_finished(),
-                "{case}: cold stream must still be blocked on its pool barrier"
+                "{case}: cold request completed before the release signal"
             );
 
             let _ = release_tx.send(());
@@ -1494,9 +1490,7 @@ site "compress.h2it.test" {{
         let (mut sender, conn_task) =
             connect_h2_tls::<Empty<Bytes>>(https_addr, "compress.h2it.test", &tls_cfg).await?;
 
-        // Part A: Rewritten `/rw-buffered` -> `/big-buffered` is classified in-task (safety net):
-        // 4 MiB buffered proxied compression parks on the blocking pool via hook while sibling
-        // streams on the same connection finish.
+        // Check sibling responses after the buffered-compression hook is entered.
         let compress_entered = Arc::new(Notify::new());
         let entered_c = Arc::clone(&compress_entered);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1556,7 +1550,7 @@ site "compress.h2it.test" {{
         }
         assert!(
             !big_handle.is_finished(),
-            "4 MiB compression stream must still be parked on its pool barrier"
+            "buffered compression request completed before the release signal"
         );
 
         let _ = release_tx.send(());
@@ -2222,12 +2216,12 @@ impl tracing::Subscriber for AccessLogEnableSubscriber {
 }
 
 /// For an interrupted response mid-body (both upstream mid-body truncation via `finish_now` AND
-/// client `RST_STREAM` mid-body via `AccessLogBody::drop`) on an in-task HTTP/2 connection while
-/// the access-log sink is blocked, sibling responses complete before the access-log sink is
-/// released, and the interrupted records are delivered once the sink unblocks.
+/// client `RST_STREAM` mid-body via `AccessLogBody::drop`) on an in-task HTTP/2 connection,
+/// sibling responses complete before the test signals release of the access-log sink,
+/// and the interrupted records are delivered once the sink unblocks.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_sibling_completes_before_access_log_sink_release() -> TestResult {
+fn h2_tls_sibling_completes_before_access_log_release_signal() -> TestResult {
     use tokio::io::AsyncWriteExt as _;
 
     run_h2_tls_multi_thread(2, async {
@@ -2317,7 +2311,7 @@ site "log.h2it.test" {{
         let (mut sender, conn_task) =
             connect_h2_tls::<Empty<Bytes>>(https_addr, "log.h2it.test", &tls_cfg).await?;
 
-        // Install a test access-log sink that blocks on the FIRST interrupted line until we release it.
+        // Install a timed gate on the first interrupted access-log line.
         let sink_blocked = Arc::new(Notify::new());
         let sink_blocked_c = Arc::clone(&sink_blocked);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -2357,12 +2351,12 @@ site "log.h2it.test" {{
         assert_eq!(trunc_resp.status(), StatusCode::OK);
         let _ = trunc_resp.into_body().collect().await; // errors mid-body
 
-        // Wait until the offloaded drainer is actively parked inside the blocked test sink.
+        // Wait for the hook-entry notification.
         tokio::time::timeout(Duration::from_secs(5), sink_blocked.notified())
             .await
             .map_err(|_| "interrupted access-log record did not enter blocked test sink")?;
 
-        // 2. Also trigger a client RST_STREAM mid-body (`AccessLogBody::drop`) while sink is blocked.
+        // 2. Also trigger a client RST_STREAM mid-body (`AccessLogBody::drop`).
         sender.ready().await?;
         let mut stall_resp = sender
             .send_request(
@@ -2379,8 +2373,7 @@ site "log.h2it.test" {{
         assert!(first_frame.data_ref().is_some_and(|d| !d.is_empty()));
         drop(stall_resp); // client sends RST_STREAM mid-body
 
-        // 3. While the sink is STILL blocked on the interrupted record, sibling in-task static and
-        //    spawned proxy streams on the EXACT same HTTP/2 connection MUST complete.
+        // 3. Check four sibling static responses before signaling release.
         for _ in 0..4 {
             sender.ready().await?;
             let sib = tokio::time::timeout(
@@ -2442,12 +2435,11 @@ site "log.h2it.test" {{
 }
 
 /// An upstream connect failure inside an in-task HTTP/2 proxy stream emits `warn!` during
-/// the stream poll; when the runtime diagnostic sink blocks, a sibling stream on the EXACT same
-/// HTTP/2 connection MUST complete while the diagnostic sink is held, and the
-/// warning line arrives once the sink unblocks.
+/// the stream poll; sibling streams on the same HTTP/2 connection complete before the test
+/// signals release of the diagnostic sink, and the warning line arrives once the sink unblocks.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_sibling_completes_before_diagnostic_sink_release() -> TestResult {
+fn h2_tls_sibling_completes_before_diagnostic_release_signal() -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _mode = enter_in_task_h2_test_mode();
         let _ = tracing::subscriber::set_global_default(AccessLogEnableSubscriber);
@@ -2564,13 +2556,13 @@ site "diag.h2it.test" {{
         assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
         let _ = fail_resp.into_body().collect().await?;
 
-        // Confirm the off-thread diagnostic drainer is actively parked inside the blocked sink.
+        // Wait for the hook-entry notification.
         tokio::time::timeout(Duration::from_secs(5), diag_blocked.notified())
             .await
             .map_err(|_| "upstream failure warning did not enter blocked diagnostic sink")?;
 
-        // 2. While the diagnostic sink is STILL held, sibling in-task static AND spawned proxy
-        //    streams on the EXACT same connection must complete.
+        // 2. Sibling in-task static and spawned proxy streams on the same connection complete
+        //    before the test signals release of the diagnostic sink.
         for _ in 0..4 {
             sender.ready().await?;
             let sib_static = tokio::time::timeout(
@@ -2605,7 +2597,7 @@ site "diag.h2it.test" {{
             );
         }
 
-        // Confirm shutdown drain sees the held diagnostic record as outstanding while blocked.
+        // Check the outstanding diagnostic count before signaling release.
         let mid = miraserve_core::flush_offloaded_diagnostic_logs(Duration::from_millis(25)).await;
         assert!(!mid.drained && mid.remaining >= 1);
 
@@ -2633,7 +2625,7 @@ site "diag.h2it.test" {{
 /// On an in-task HTTP/2 TLS connection serving an unsuitable (`relatime`) root:
 /// - `GET` spawns a `SharedInline` static task (without blocking-pool hop and without inheriting
 ///   `NONBLOCKING_INLINE_CONTEXT`); sibling HEAD, file-cache and respond requests complete before
-///   the GET is released;
+///   the test signals release of the GET;
 /// - `RST_STREAM` cancels the spawned static task via `AbortOnDrop`;
 /// - On a suitable (`atime_free`) root, the first `EOPNOTSUPP` latches `nowait_refused` so the
 ///   second `GET` skips `preadv2` completely (`0` syscall attempts) and spawns a `SharedInline`

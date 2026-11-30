@@ -3549,8 +3549,9 @@ pub fn find_unsafe_docroots_with_secret_files(
     violations
 }
 
-/// Polls the child for exit. If it is still running when the deadline is checked, attempts to
-/// kill and reap it. Returns UTF-8 stdout on successful exit.
+/// Polls the child for exit. If a poll finds the child still running at or after the deadline,
+/// attempts to kill and reap it. On successful exit, returns the captured bytes as a string if
+/// they are valid UTF-8. Captures at most 4,096 bytes.
 #[must_use]
 pub fn run_command_stdout_with_timeout(
     program: &str,

@@ -54,7 +54,7 @@ pub struct ServerConfig {
 
 /// How HTTPS connections over TCP are run (`workers` in `server`).
 ///
-/// `Shared` is one multi-thread runtime whose threads pass connections between them. On Linux with
+/// `Shared` runs HTTPS connections on the server's shared runtime. On Linux with
 /// in-process signing, `Auto` and `Count` run one event loop per worker thread. Other systems and
 /// split-daemon signing use `Shared`. A change takes effect when the server is restarted, not on
 /// reload.

@@ -490,7 +490,7 @@ async fn body_rate_window_and_header_limits() -> TestResult {
         std::future::poll_fn(|cx| Pin::new(&mut burst_stall).poll_frame(cx)),
     )
     .await
-    .map_err(|_| "BoundedBody allowed burst-then-stall peer to hang")?;
+    .map_err(|_| "test timed out waiting for the body poll after the initial burst")?;
     assert!(matches!(
         stall_res,
         Some(Err(BodyGuardError::SlowBodyRate { min_rate_bps: 1024 }))
@@ -1413,9 +1413,7 @@ fn rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1() -> Test
 
 /// Checks that the upload completes eight cycles with 576 ms of scheduled pauses and a 160 ms
 /// pause budget.
-// Runs on tokio's paused clock: the 72 ms stall against an 80 ms idle gap leaves an 8 ms margin
-// that real sleeps cannot hold on a loaded or emulated machine (it failed there with the
-// minimum-rate error although the guard was right). Virtual time makes the timings exact.
+// The test uses Tokio's paused clock with a 72 ms pause and an 80 ms idle gap.
 #[tokio::test(start_paused = true)]
 async fn repeatedly_paused_upload_above_rate_survives_via_surplus_credit() -> TestResult {
     let limits = LimitsConfig::default();

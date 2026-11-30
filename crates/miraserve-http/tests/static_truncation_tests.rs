@@ -6,7 +6,7 @@
 //! - the HTTP/1.1 connection is closed, or the HTTP/2 stream fails, within a short timeout (the
 //!   body ends early as in v0.1.3: hyper closes an HTTP/1.1 connection whose body is shorter than
 //!   its `Content-Length`, and an HTTP/2 client rejects a stream that ends short of it),
-//! - every byte in the surviving prefix (`0..TRUNCATED_LEN`) and on the follow-up request is an
+//! - every received byte in the surviving prefix (`0..TRUNCATED_LEN`) and on the follow-up request is an
 //!   exact byte of the file, and
 //! - received bytes are checked against the truncation fixture.
 

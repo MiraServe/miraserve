@@ -387,8 +387,7 @@ impl WasmPluginRuntime {
             classify_wasmtime_error(&err, self.config.max_fuel, max_mem, timeout_ms)
         })?;
 
-        // Run guest handler CONCURRENTLY with bounded streaming response collection so
-        // outgoing-body backpressure (buffer_chunks=1) never deadlocks AND host memory stays capped.
+        // Poll the guest handler and the bounded response-body collector concurrently.
         let handle_fut = async move {
             let call_res = proxy
                 .wasi_http_incoming_handler()
