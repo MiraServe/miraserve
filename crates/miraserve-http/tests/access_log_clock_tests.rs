@@ -190,7 +190,7 @@ async fn access_log_latency_us_covers_redaction_work() -> TestResult {
     let engine = test_engine()?;
     let ctx = test_ctx();
 
-    // Grow the query until the shortest of three elapsed times reaches 5 ms or the query reaches 512 KiB.
+    // Grow the query until the shortest of three elapsed times reaches 5 ms or the full Referer is at least 512 KiB.
     let mut pairs = 512_usize;
     let (referer, min_redact_us) = loop {
         let mut s = String::from("https://ref.example/p?");

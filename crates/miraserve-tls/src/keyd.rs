@@ -764,8 +764,7 @@ impl RunningKeyd {
         self.signatures_served.load(Ordering::Acquire)
     }
 
-    /// Shuts down the signing daemon gracefully and removes its Unix socket file ONLY if
-    /// it is still a real Unix socket (never unlinking symlinks or regular files).
+    /// Requests shutdown, waits for the daemon task, and attempts Unix socket cleanup.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
@@ -1672,7 +1671,7 @@ impl KeydClient {
     }
 
     /// Fetches all public certificate chains from `keyd` and wraps each in a
-    /// [`CertifiedKey`] backed by [`RemoteSigningKey`] (zero private key bytes in worker memory).
+    /// [`CertifiedKey`] backed by [`RemoteSigningKey`].
     ///
     /// # Errors
     /// Returns [`TlsError`] if IPC communication or DER decoding fails.

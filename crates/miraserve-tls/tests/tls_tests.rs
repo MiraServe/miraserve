@@ -929,10 +929,8 @@ async fn tls_acme_ari_rollback_dir_mode_and_keyd_peer_uid() -> TestResult {
 /// TLS, ACME, and keyd checks:
 /// - `write_secret_file` preserves an existing `0750` parent directory mode.
 /// - Crash-atomic `.bundle.pem` survives corrupted `.crt`/`.key` pairs on reload.
-/// - Runs the `run_renewal_loop_with_reload_check` supervisor verifying (a) a fresh in-memory
-///   cert suppresses re-ordering over a stale disk cert, (b) a fresher disk cert over an older
-///   in-memory cert does NOT busy-loop, and (c) `reload_notify` + `config_changed_fn` cleanly
-///   wakes and exits the supervisor for rebuild.
+/// - Checks renewal decisions, counts supervisor passes after a 200 ms sleep, and checks that a
+///   configuration-change notification ends the supervisor.
 /// - Live Unix `KeydServer` with `ExactPeerUid` rejects an unauthorized UID via kernel
 ///   `SO_PEERCRED`/`LOCAL_PEERCRED` while admitting the exact authorized UID.
 #[tokio::test]

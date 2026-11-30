@@ -567,7 +567,7 @@ pub fn populate_resolver_from_config_with_keyd_secret(
 }
 
 /// Builds a `rustls` [`ClientConfig`] for upstream HTTPS reverse-proxy, MCP gateway, and OTLP
-/// connections enforcing TLS 1.3 + `X25519MLKEM768` PQC by default (Threat Model T3), with
+/// connections using TLS 1.3 and preferring `X25519MLKEM768` (Threat Model T3), with
 /// bounded PEM reads for custom CA bundles and upstream mutual TLS (mTLS).
 ///
 /// # Errors
@@ -594,7 +594,6 @@ pub fn build_upstream_client_config(
         let (_added, _ignored) = roots.add_parsable_certificates(native.certs);
     }
 
-    // Threat Model T3: Enforce TLS 1.3 + X25519MLKEM768 PQC on outbound connections.
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| TlsError::Rustls(err.to_string()))?

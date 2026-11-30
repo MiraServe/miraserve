@@ -87,8 +87,8 @@ pub(crate) fn validate_config(
         }
     }
 
-    // `acme` with `key-isolation "split-daemon"` disables worker ACME issuance so keys
-    // never enter worker memory. Fail closed unless manual cert/key pairs cover all sites.
+    // `acme` with `key-isolation "split-daemon"` disables worker ACME issuance.
+    // Fail closed unless manual cert/key pairs cover all sites.
     if config.server.tls.acme.is_some()
         && config.server.tls.key_isolation == KeyIsolation::SplitDaemon
     {

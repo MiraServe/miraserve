@@ -835,10 +835,7 @@ impl AcmeManager {
         parse_cert_validity_unix(&raw)
     }
 
-    /// Single unified validity source for BOTH `needs_renewal` and `next_renewal_delay_for`:
-    /// returns the fresher (`later not_after`) validity between the
-    /// live in-memory certificate and the valid on-disk bundle/pair, so a disk persistence failure
-    /// never triggers duplicate CA orders AND a fresher on-disk cert never causes a spin loop!
+    /// Returns the available certificate validity interval with the later expiry when both are present.
     fn effective_cert_validity(&self, domain: &str) -> Option<(i64, i64)> {
         let mem = self.in_memory_validity(domain);
         let disk = self.disk_cert_validity(domain);

@@ -142,9 +142,7 @@ fn run_generate_dev(hosts: &[String], cert_path: &Path, key_path: &Path, force: 
         }
     };
 
-    // Write the private key FIRST (`0600` atomic temp+rename) and then atomically write
-    // the certificate via a sibling temp file + rename (rolling back the key on failure) so a
-    // failed run never leaves a half-written cert without its matching private key!
+    // Write the private key first, then write the certificate to a sibling temporary file and rename it into place.
     if let Err(err) = write_secret_file(key_path, generated.key_pem.as_bytes()) {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
