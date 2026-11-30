@@ -1,4 +1,4 @@
-//! Bounded, single-drainer off-thread log queue shared by interrupted HTTP/2 access records
+//! Bounded, single-drainer log queue shared by interrupted HTTP/2 access records
 //! and runtime tracing diagnostics emitted from non-blocking contexts (in-task HTTP/2 streams
 //! and dedicated worker event loops).
 //!
@@ -52,7 +52,7 @@ pub(crate) trait OffloadLogItem: Send + 'static {
     fn emit_now(self);
 }
 
-/// Outcome of draining one off-thread log queue until a caller-supplied deadline.
+/// Outcome of draining one log queue until a caller-supplied deadline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OffloadDrainOutcome {
     /// `true` iff the queue is empty and no drainer is active.
@@ -155,7 +155,7 @@ impl<T> QueueState<T> {
     }
 }
 
-/// Generic bounded single-drainer off-thread queue.
+/// Generic bounded single-drainer queue.
 pub(crate) struct OffloadLogQueue<T: OffloadLogItem> {
     state: Mutex<QueueState<T>>,
     drained: Condvar,
@@ -622,7 +622,7 @@ fn report_offloaded_diagnostic_log_drops(dropped: u64) {
     );
 }
 
-/// Enqueues one already-formatted runtime diagnostic log line onto the bounded off-thread
+/// Enqueues one already-formatted runtime diagnostic log line onto the bounded
 /// diagnostic queue.
 pub fn enqueue_offloaded_diagnostic_log(bytes: Vec<u8>, sink: DiagnosticLogSink) {
     if bytes.is_empty() {
@@ -632,7 +632,7 @@ pub fn enqueue_offloaded_diagnostic_log(bytes: Vec<u8>, sink: DiagnosticLogSink)
 }
 
 /// Writes `bytes` synchronously via `sink` when outside a non-blocking context, or enqueues a
-/// copy onto the bounded off-thread diagnostic queue when
+/// copy onto the bounded diagnostic queue when
 /// [`miraserve_static::inline_work_must_not_block`] is active.
 pub fn write_or_offload_diagnostic_line(bytes: &[u8], sink: &DiagnosticLogSink) {
     if bytes.is_empty() {
@@ -706,18 +706,9 @@ mod tests {
 
     fn noop_report(_: u64) {}
 
-    /// Deterministic retiring-drainer handover test.
-    ///
-    /// Parks Drainer A via `after_release_hook` AFTER it releases `draining = false` and disarms
-    /// its guard, BEFORE it returns (and runs `DrainerToken::drop`). While A is parked there,
-    /// enqueues a batch `[2, 3, 4]` that starts Drainer B and blocks B inside item 2's sink,
-    /// then lets A return and run `Drop`. Verifies:
-    /// 1. Drainer A's return does NOT clear B's ownership (`drained` remains `false` with `3`
-    ///    records outstanding while B's batch is inside the sink).
-    /// 2. Enqueuing item 5 while B is blocked does NOT start a second concurrent drainer
-    ///    (`max_concurrent == 1`), and `remaining` reflects `3 (batch) + 1 (queue) = 4`.
-    /// 3. Once B unblocks, all records emit in exact FIFO order `[1, 2, 3, 4, 5]` and drain
-    ///    reports clean.
+    /// Checks retiring-drainer handover using two timed gates. Before signaling B, the test checks
+    /// outstanding counts of three and four. After draining, it checks the emission order and peak
+    /// concurrent sink calls.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn retiring_drainer_does_not_clear_successor_ownership()
@@ -796,8 +787,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| "Drainer A did not reach after_release_hook")?;
 
-            // 2. While A is parked between release and return, enqueue [2, 3, 4].
-            //    Item 2 starts Drainer B and parks B inside the sink with [2, 3, 4] in its batch.
+            // 2. Enqueue item 2, wait for sink entry, then enqueue items 3 and 4.
             q.enqueue(make_item(2, true));
             b_entered_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -805,23 +795,16 @@ mod tests {
             q.enqueue(make_item(3, false));
             q.enqueue(make_item(4, false));
 
-            // 3. Let Drainer A return and run `DrainerToken::drop` while B is still inside item 2.
+            // 3. Signal A to resume.
             let _ = a_resume_tx.send(());
             tokio::time::sleep(Duration::from_millis(30)).await;
 
-            // 4. Shutdown's drained predicate MUST remain false (B holds item 2 in its local batch,
-            //    and items 3, 4 are queued -> 3 outstanding total).
+            // 4. Check the first drain snapshot.
             let mid = q.flush_until_blocking(Instant::now() + Duration::from_millis(25));
-            assert!(
-                !mid.drained,
-                "shutdown drained predicate must be false while Drainer B is inside sink"
-            );
-            assert_eq!(
-                mid.remaining, 3,
-                "outstanding count must include item 2 in B's local batch plus queued items 3 and 4"
-            );
+            assert!(!mid.drained, "expected an incomplete drain");
+            assert_eq!(mid.remaining, 3, "expected three outstanding records");
 
-            // 5. Enqueue item 5 while B is STILL inside item 2 -> MUST NOT start a 2nd drainer!
+            // 5. Enqueue item 5 before signaling B.
             q.enqueue(make_item(5, false));
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert_eq!(
@@ -833,7 +816,7 @@ mod tests {
             assert!(!mid2.drained);
             assert_eq!(mid2.remaining, 4);
 
-            // 6. Release Drainer B and verify clean drain + exact FIFO order.
+            // 6. Signal B and check the final drain and FIFO order.
             let _ = b_release_tx.send(());
             let done = q
                 .flush_until_async(Instant::now() + Duration::from_secs(5))

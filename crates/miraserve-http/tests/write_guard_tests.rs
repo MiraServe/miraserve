@@ -257,8 +257,8 @@ dual_runtime_test!(
     -> Result<(), String>
 );
 
-async fn reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl() -> Result<(), String> {
-    // One burst, then nothing. Expected cut: WRITE_IDLE + SEND_BUFFER / MIN_RATE = 0.84 s.
+async fn stalled_writer_returns_write_timeout_impl() -> Result<(), String> {
+    // Check the write error and elapsed time after the initial burst.
     let io = guarded(vec![Phase {
         lasts: Duration::from_millis(50),
         interval: Duration::from_millis(400),
@@ -269,15 +269,15 @@ async fn reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl() -> Resu
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(
         lived >= Duration::from_millis(600) && lived <= Duration::from_secs(3),
-        "expected the cut near 0.84 s (idle limit + one send buffer), got {lived:?}"
+        "expected elapsed time from 600 ms through 3 s, got {lived:?}"
     );
     Ok(())
 }
 
 dual_runtime_test!(
-    reader_that_stops_is_cut_after_idle_plus_one_send_buffer,
-    reader_that_stops_is_cut_after_idle_plus_one_send_buffer_multi_thread,
-    reader_that_stops_is_cut_after_idle_plus_one_send_buffer_impl,
+    stalled_writer_returns_write_timeout,
+    stalled_writer_returns_write_timeout_multi_thread,
+    stalled_writer_returns_write_timeout_impl,
     -> Result<(), String>
 );
 
@@ -415,7 +415,7 @@ dual_runtime_test!(
 );
 
 #[cfg(target_os = "linux")]
-async fn real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_impl() -> Result<(), String> {
+async fn real_socket_stalled_reader_returns_write_timeout_impl() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
@@ -449,14 +449,12 @@ async fn real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_impl() -> Resu
         })
         .await;
         let lived = started.elapsed();
-        let err = outcome.map_err(|_| {
-            "a reader that does not read must be cut well inside 20 s, whatever the send buffer"
-                .to_owned()
-        })?;
+        let err = outcome
+            .map_err(|_| "the 20-second test deadline elapsed before a write error".to_owned())?;
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         assert!(
             lived >= Duration::from_millis(900) && lived <= Duration::from_secs(8),
-            "expected the cut near 1.5 s (idle limit + 32 KiB at 64 KiB/s), got {lived:?}"
+            "expected elapsed time from 900 ms through 8 s, got {lived:?}"
         );
         lowat
     };
@@ -467,9 +465,9 @@ async fn real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_impl() -> Resu
 
 #[cfg(target_os = "linux")]
 dual_runtime_test!(
-    real_socket_reader_that_stops_is_cut_on_a_fixed_schedule,
-    real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_multi_thread,
-    real_socket_reader_that_stops_is_cut_on_a_fixed_schedule_impl,
+    real_socket_stalled_reader_returns_write_timeout,
+    real_socket_stalled_reader_returns_write_timeout_multi_thread,
+    real_socket_stalled_reader_returns_write_timeout_impl,
     -> Result<(), String>
 );
 
@@ -540,8 +538,8 @@ async fn burst_before_the_first_blocked_write_counts_as_lead_impl() {
 #[tokio::test]
 async fn record_write_progress_skips_clock_when_idle_flush_or_zero_min_rate_and_preserves_enforcement()
 -> Result<(), String> {
-    // 1. min_response_rate_bps == 0: unblocked writes and flushes succeed without backpressure,
-    //    and once the kernel blocks, write_idle_timeout still cuts the connection on schedule.
+    // 1. min_response_rate_bps == 0: unblocked writes and flushes succeed without backpressure.
+    //    Check the write-idle error after the initial writes.
     let mut zero_rate = WriteGuardedIo::new(
         BurstyKernel::new(vec![Phase {
             lasts: Duration::from_millis(50),
@@ -560,11 +558,11 @@ async fn record_write_progress_skips_clock_when_idle_flush_or_zero_min_rate_and_
         .await
         .map_err(|e| format!("initial unblocked flush failed: {e}"))?;
     let (lived, err) = pump(zero_rate, Duration::from_secs(3)).await;
-    let err = err.ok_or_else(|| "stopped reader with min_rate=0 must still be cut".to_owned())?;
+    let err = err.ok_or_else(|| "expected a write error with min_rate=0".to_owned())?;
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(
         lived >= WRITE_IDLE && lived <= Duration::from_secs(2),
-        "expected write-idle cut near {WRITE_IDLE:?}, got {lived:?}"
+        "expected elapsed time from 200 ms through 2 s, got {lived:?}"
     );
 
     // 2. min_response_rate_bps > 0: unblocked flushes between writes do not clear or corrupt
@@ -861,7 +859,7 @@ async fn vectored_writes_forward_all_slices_and_report_is_write_vectored() -> io
 
 #[tokio::test]
 async fn vectored_writes_preserve_stall_detection_min_rate_and_burst_lead() -> Result<(), String> {
-    // 1. Reader that stops is cut on write-idle + one send buffer via `poll_write_vectored`.
+    // 1. Check the write error and elapsed time after the initial burst.
     let stalled = WriteGuardedIo::new(
         VectoredBurstyKernel::new(vec![Phase {
             lasts: Duration::from_millis(50),
@@ -879,7 +877,7 @@ async fn vectored_writes_preserve_stall_detection_min_rate_and_burst_lead() -> R
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(
         lived >= Duration::from_millis(600) && lived <= Duration::from_secs(3),
-        "expected vectored stall cut near 0.84 s, got {lived:?}"
+        "expected elapsed time from 600 ms through 3 s, got {lived:?}"
     );
 
     // 2. Reader below min_response_rate_bps is cut by the rate rule.

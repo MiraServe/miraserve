@@ -457,7 +457,7 @@ impl Body for BurstThenStallBody {
 
 /// `BoundedBody`, flood-guard strike decay, and header-keyed GCRA checks:
 /// - `BoundedBody` starts timing on first poll (delayed poll does not falsely abort ready POST)
-/// - `BoundedBody` terminates peer that blasts 1 MiB fast then stalls (idle-gap guard)
+/// - `BoundedBody` returns `SlowBodyRate` after an initial 1 MiB frame and a stalled body poll
 /// - `ConnectionFloodGuard::record_bad_request_at` decays strikes across 60s windows
 /// - Header-keyed GCRA rate limiter enforces a per-IP baseline alongside header keys.
 #[tokio::test]
@@ -479,7 +479,7 @@ async fn body_rate_window_and_header_limits() -> TestResult {
         "delayed first poll must NOT falsely abort ready POST: {first_frame:?}"
     );
 
-    // 1b. Scenario B: Peer blasts 1 MiB immediately then stalls -> MUST terminate!
+    // 1b. Poll the burst-then-stall body and check the second result.
     let mut burst_stall =
         BoundedBody::new(BurstThenStallBody { sent_burst: false }, &limits, &timeouts)
             .with_grace_period(Duration::from_millis(80));

@@ -7,7 +7,7 @@
 //! - Strict linear memory & WASI host-resource ceilings (`StoreLimits`, `ResourceTable` cap,
 //!   field-size & outgoing-body chunk caps, concurrent streaming response collection)
 //! - Framing, hop-by-hop, `Host`, and `Alt-Svc` header sanitization on all plugin responses
-//! - Safe scratch-page / pull-import marshaling (never overwriting guest linear memory offset 0)
+//! - Core-module request marshaling through guest buffers or newly grown linear memory
 //! - Zero ambient filesystem, environment, CLI argument, or outbound network capabilities
 
 use std::fmt;
@@ -490,7 +490,7 @@ impl WasmPluginRuntime {
 
         let mut linker: CoreLinker<CoreHostState> = CoreLinker::new(&self.engine);
 
-        // Safe pull host imports so guest modules can read request method/path into their own buffers.
+        // The pull imports copy the request method and path into guest-provided buffers.
         linker
             .func_wrap(
                 "miraserve",
@@ -609,9 +609,8 @@ impl WasmPluginRuntime {
             WasmError::Trap("core WASM module missing required exported 'memory'".to_owned())
         })?;
 
-        // Marshal method + path into a dedicated freshly grown scratch page ABOVE all guest
-        // static/stack data (NEVER overwriting linear memory offset 0!), or via guest-exported
-        // `miraserve_alloc(len) -> ptr` if provided. Fail closed on any allocation/write failure.
+        // Write the method and path into the buffer returned by miraserve_alloc, or grow linear
+        // memory and use the added pages. Fail closed on any allocation/write failure.
         let total_input = method_bytes.len().saturating_add(path_bytes.len());
         let (method_ptr, path_ptr) = if total_input == 0 {
             (0_i32, 0_i32)

@@ -2319,9 +2319,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingMakeWriter {
 /// writer, `stderr`, or `stdout`) so events emitted inside a non-blocking context (in-task
 /// HTTP/2 stream poll/drop or dedicated worker event loops, where
 /// [`miraserve_core::inline_work_must_not_block`] is `true`) are buffered per event and enqueued
-/// onto the bounded off-thread diagnostic queue instead of locking or writing through on the
-/// connection/worker thread. Outside non-blocking contexts (default spawned mode, HTTP/1.1,
-/// startup, shutdown, panics) it delegates directly and synchronously to `W` exactly as in v0.1.4.
+/// onto the bounded diagnostic queue. When the marker is false, the writer delegates
+/// synchronously to W.
 #[derive(Clone)]
 struct NonBlockingRuntimeMakeWriter<W> {
     inner: Arc<W>,
@@ -2739,8 +2738,8 @@ mod tests {
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.generation, Some(3));
 
-        // Report the daemon's on-disk configuration error immediately, including when the CLI
-        // prevalidated a different configuration.
+        // Check the daemon's on-disk configuration error when the CLI prevalidated a different
+        // configuration.
         fs::write(
             &status_path,
             "seq=4\nstatus=error\nconfig_sha256=cccccccccccccccc\nerror=broken on-disk KDL\n",
@@ -2755,11 +2754,11 @@ mod tests {
         );
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "must surface server reload error immediately without waiting timeout"
+            "reload error check reached or exceeded one second"
         );
         let broken_err = broken_res
             .err()
-            .ok_or("expected immediate error on server status=error")?;
+            .ok_or("expected an error on server status=error")?;
         assert!(
             broken_err.to_string().contains("broken on-disk KDL"),
             "expected server validation error message, got: {broken_err}"
@@ -3772,65 +3771,65 @@ mod nonblocking_runtime_writer_tests {
         );
 
         rt.block_on(async {
-            tracing::subscriber::with_default(subscriber, || -> Result<(), Box<dyn std::error::Error>> {
-                // Measure diagnostic emission with the in-task HTTP/2 marker set.
-                let t0 = Instant::now();
-                miraserve_core::with_nonblocking_inline_context(|| {
-                    tracing::warn!("blocked-in-h2-stream");
-                });
-                assert!(
-                    t0.elapsed() < Duration::from_secs(1),
-                    "diagnostic emission in nonblocking context must not wait for blocked sink"
-                );
-                entered_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| "offloaded diagnostic drainer did not enter blocked sink")?;
-
-                // Measure diagnostic emission with the worker-loop marker set.
-                {
-                    let _worker = miraserve_core::enter_worker_loop_thread();
-                    let t1 = Instant::now();
-                    tracing::warn!("queued-from-worker-loop");
+            tracing::subscriber::with_default(
+                subscriber,
+                || -> Result<(), Box<dyn std::error::Error>> {
+                    // Measure diagnostic emission with the in-task HTTP/2 marker set.
+                    let t0 = Instant::now();
+                    miraserve_core::with_nonblocking_inline_context(|| {
+                        tracing::warn!("blocked-in-h2-stream");
+                    });
                     assert!(
-                        t1.elapsed() < Duration::from_secs(1),
-                        "worker-loop diagnostic emission reached or exceeded the test threshold"
+                        t0.elapsed() < Duration::from_secs(1),
+                        "in-task diagnostic emission reached or exceeded one second"
                     );
-                }
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| "offloaded diagnostic drainer did not enter blocked sink")?;
 
-                // 3. Outside non-blocking context: writes synchronously BEFORE warn! returns
-                //    (preserving default spawned/startup/shutdown/panic behavior).
-                tracing::warn!("sync-outside-context");
-                assert!(
-                    lines
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .iter()
-                        .any(|l| l.contains("sync-outside-context")),
-                    "outside nonblocking context, diagnostic line must write synchronously"
-                );
+                    // Measure diagnostic emission with the worker-loop marker set.
+                    {
+                        let _worker = miraserve_core::enter_worker_loop_thread();
+                        let t1 = Instant::now();
+                        tracing::warn!("queued-from-worker-loop");
+                        assert!(
+                            t1.elapsed() < Duration::from_secs(1),
+                            "worker-loop diagnostic emission reached or exceeded the test threshold"
+                        );
+                    }
 
-                // While the offloaded sink is still blocked, shutdown drain reports incomplete
-                // with both offloaded lines counted as outstanding.
-                let mid = miraserve_core::flush_offloaded_diagnostic_logs_blocking(
-                    Duration::from_millis(25),
-                );
-                assert!(!mid.drained);
-                assert!(
-                    mid.remaining >= 2,
-                    "both blocked in-flight line and queued worker line must count as outstanding (got {})",
-                    mid.remaining
-                );
-                Ok(())
-            })?;
+                    // 3. Outside non-blocking context: writes synchronously BEFORE warn! returns
+                    //    (preserving default spawned/startup/shutdown/panic behavior).
+                    tracing::warn!("sync-outside-context");
+                    assert!(
+                        lines
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .iter()
+                            .any(|l| l.contains("sync-outside-context")),
+                        "outside nonblocking context, diagnostic line must write synchronously"
+                    );
 
-            // Release the blocked sink and confirm both offloaded lines drain cleanly with timestamps.
+                    // Check the drain snapshot before sending the release signal.
+                    let mid = miraserve_core::flush_offloaded_diagnostic_logs_blocking(
+                        Duration::from_millis(25),
+                    );
+                    assert!(!mid.drained);
+                    assert!(
+                        mid.remaining >= 2,
+                        "expected at least two outstanding diagnostic records, got {}",
+                        mid.remaining
+                    );
+                    Ok(())
+                },
+            )?;
+
+            // Signal release, drain the queue, and check for both diagnostic messages.
             let _ = release_tx.send(());
-            let done = miraserve_core::flush_offloaded_diagnostic_logs(Duration::from_secs(5)).await;
+            let done =
+                miraserve_core::flush_offloaded_diagnostic_logs(Duration::from_secs(5)).await;
             assert!(done.drained && done.remaining == 0);
-            let got = lines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let got = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
             assert!(
                 got.iter().any(|l| l.contains("blocked-in-h2-stream")),
                 "expected offloaded H2 diagnostic line, got: {got:?}"

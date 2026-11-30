@@ -2392,8 +2392,7 @@ site "log.h2it.test" {{
             );
         }
 
-        // 4. Unblock the sink, drain the offloaded access-log queue, and confirm BOTH interrupted
-        //    records (`/rw/trunc` and `/rw/stall`) were delivered intact.
+        // 4. Signal release, drain the queue, and check for an interrupted record for each path.
         let _ = release_tx.send(());
         assert!(
             miraserve_core::flush_offloaded_access_logs(Duration::from_secs(5)).await,
@@ -2601,7 +2600,7 @@ site "diag.h2it.test" {{
         let mid = miraserve_core::flush_offloaded_diagnostic_logs(Duration::from_millis(25)).await;
         assert!(!mid.drained && mid.remaining >= 1);
 
-        // 3. Release the blocked sink and confirm the warning drains cleanly.
+        // 3. Signal release and check for the upstream warning after draining.
         let _ = release_tx.send(());
         let drained = miraserve_core::flush_offloaded_diagnostic_logs(Duration::from_secs(5)).await;
         assert!(drained.drained && drained.remaining == 0);

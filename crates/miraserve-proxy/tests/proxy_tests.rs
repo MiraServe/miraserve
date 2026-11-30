@@ -844,13 +844,12 @@ async fn proxy_413_stalled_upload_timeout_and_separate_health_counters() -> Test
     Ok(())
 }
 
-/// Verifies upstream response-body idle timeout guard release, GET stalled TLS handshake
-/// bounded by `connect_timeout`, and `%uXXXX` / overlong UTF-8 rejection before upstream.
+/// Checks upstream body errors and guard release, GET forwarding to a stalled TLS listener, and
+/// rejection of two URI encodings.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> TestResult {
-    // 1. Upstream sends 200 headers + first chunk then stalls forever -> `body_idle_timeout`
-    //    must terminate the body stream cleanly and release `backend.in_flight()` back to 0!
+    // 1. Send one body chunk, then pause the upstream for 30 seconds.
     let sse_listener = TcpListener::bind("127.0.0.1:0").await?;
     let sse_addr = sse_listener.local_addr()?;
     let sse_task = tokio::spawn(async move {
@@ -863,7 +862,6 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello\n\r\n",
                     )
                     .await;
-                // Intentionally hold connection open forever without sending another chunk!
                 tokio::time::sleep(Duration::from_secs(30)).await;
             });
         }
@@ -898,7 +896,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "peer={peer}");
     }
 
-    // 1b. Stalled upstream body chunk triggers idle timeout error and drops InFlightGuard!
+    // 1b. Check the second body frame and the guard count after dropping the body.
     let sse_req = Request::builder().uri("/stream").body(empty_body())?;
     let sse_resp = proxy.forward(sse_req, None, "https").await;
     assert_eq!(sse_resp.status(), StatusCode::OK);
@@ -927,7 +925,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
     assert_eq!(
         backend.in_flight(),
         0,
-        "InFlightGuard must be released when response body times out"
+        "expected zero in-flight requests after dropping the body"
     );
     sse_task.abort();
 
@@ -993,8 +991,8 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn proxy_dead_backend_ejected_under_load_and_legacy_latin1_uri() -> TestResult {
-    // 1. Backend accepts TCP and leaves the TLS handshake unanswered while another request
-    //    already holds an `InFlightGuard` (`in_flight() == 2 > 1` during the POST!).
+    // 1. The listener accepts TCP and leaves the TLS handshake unanswered. The test holds a
+    //    separate backend guard during POST forwarding.
     let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
     let dead_addr = dead_listener.local_addr()?;
     let dead_task = tokio::spawn(async move {
@@ -2420,7 +2418,7 @@ fn established_client_ip_rejects_malformed_decisive_hops() -> Result<(), Box<dyn
 ///    through the same proxy completes byte-for-byte.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestResult {
+async fn h2_upstream_uploads_complete_and_cancelled_upload_reports_body_error() -> TestResult {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::pin::Pin;
@@ -2474,8 +2472,8 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
 
     let cancel_started = Arc::new(tokio::sync::Notify::new());
     let cancel_started_up = Arc::clone(&cancel_started);
-    let cancel_cleaned = Arc::new(tokio::sync::Notify::new());
-    let cancel_cleaned_up = Arc::clone(&cancel_cleaned);
+    let cancel_body_error = Arc::new(tokio::sync::Notify::new());
+    let cancel_body_error_up = Arc::clone(&cancel_body_error);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -2483,7 +2481,7 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
         while let Ok((stream, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             let cancel_started = Arc::clone(&cancel_started_up);
-            let cancel_cleaned = Arc::clone(&cancel_cleaned_up);
+            let cancel_body_error = Arc::clone(&cancel_body_error_up);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(stream).await else {
                     return;
@@ -2493,7 +2491,7 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
                 }
                 let svc = service_fn(move |mut req: Request<Incoming>| {
                     let cancel_started = Arc::clone(&cancel_started);
-                    let cancel_cleaned = Arc::clone(&cancel_cleaned);
+                    let cancel_body_error = Arc::clone(&cancel_body_error);
                     async move {
                         let is_h2 = req.version() == http::Version::HTTP_2;
                         if req.uri().path() == "/upload-cancel" {
@@ -2505,7 +2503,7 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
                                         cancel_started.notify_one();
                                     }
                                 } else {
-                                    cancel_cleaned.notify_one();
+                                    cancel_body_error.notify_one();
                                     break;
                                 }
                             }
@@ -2640,11 +2638,9 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
         .map_err(|_| "upstream did not receive first chunk of cancelled H2 upload")?;
     forward_handle.abort();
     drop(cancel_tx);
-    tokio::time::timeout(Duration::from_secs(5), cancel_cleaned.notified())
+    tokio::time::timeout(Duration::from_secs(5), cancel_body_error.notified())
         .await
-        .map_err(
-            |_| "cancelled H2 upstream upload did not clean up within the test timeout on upstream",
-        )?;
+        .map_err(|_| "timed out waiting for the upstream body-frame error notification")?;
 
     // 3. Follow-up upload on the same pooled H2 ReverseProxy still completes byte-for-byte intact.
     let expected_follow: Vec<u8> = (0_usize..2_048)

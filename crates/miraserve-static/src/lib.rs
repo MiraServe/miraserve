@@ -134,21 +134,15 @@ pub fn stream_pool_debug_stats() -> StreamPoolDebugStats {
 }
 
 thread_local! {
-    /// `true` only on OS threads running MiraServe's dedicated single-threaded worker event
-    /// loops (`server { workers ... }`). Always `false` on the shared runtime and
-    /// on blocking-pool threads.
+    /// Worker-loop marker for the current OS thread. Set while a WorkerLoopThreadGuard is active.
     static ON_WORKER_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
-    /// `true` while the current thread is polling an in-task HTTP/2 stream future where
-    /// synchronous storage I/O or unbounded compression would stall sibling streams on the same
-    /// connection. Always `false` outside those polls (including HTTP/1.1 connections, spawned
-    /// HTTP/2 stream tasks, and blocking-pool threads).
+    /// Set while the current thread is in a non-blocking inline context, including in-task HTTP/2
+    /// stream polling, drop, and panic logging.
     static NONBLOCKING_INLINE_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Returns `true` when the current OS thread is one of MiraServe's single-threaded worker event
-/// loops (`server { workers ... }`). Always `false` on the shared runtime and on blocking-pool
-/// threads.
+/// Returns the current thread's worker-loop marker.
 ///
 /// Use this only for properties of dedicated worker event loops themselves (such as avoiding
 /// placing background cache sweeps onto a single-thread worker runtime). Code deciding whether
@@ -158,9 +152,7 @@ pub fn is_worker_loop_thread() -> bool {
     ON_WORKER_LOOP.with(std::cell::Cell::get)
 }
 
-/// Returns `true` while the current thread is inside [`enter_nonblocking_inline_context`] (polling
-/// an in-task HTTP/2 stream future). Always `false` for HTTP/1.1 requests, spawned HTTP/2 stream
-/// tasks, and blocking-pool threads.
+/// Returns the current thread's non-blocking inline-context marker.
 #[must_use]
 pub fn in_nonblocking_inline_context() -> bool {
     NONBLOCKING_INLINE_CONTEXT.with(std::cell::Cell::get)
@@ -170,8 +162,7 @@ pub fn in_nonblocking_inline_context() -> bool {
 /// bursts because other connections (dedicated worker event loop) or sibling HTTP/2 streams
 /// (in-task HTTP/2 driver) share this thread/task.
 ///
-/// Always `false` on shared-runtime HTTP/1.1 connections, spawned HTTP/2 stream tasks, and
-/// blocking-pool threads.
+/// Returns false when neither thread-local marker is set.
 #[must_use]
 pub fn inline_work_must_not_block() -> bool {
     ON_WORKER_LOOP.with(std::cell::Cell::get)
@@ -222,9 +213,7 @@ impl Drop for NonblockingInlineContextGuard {
     }
 }
 
-/// Marks the current thread as polling an in-task HTTP/2 stream future until the returned guard
-/// drops, so inline static lookups/reads and proxied-response compression take their non-blocking
-/// paths without claiming to be a dedicated worker event loop.
+/// Marks the current thread as inside a non-blocking inline context until the guard drops.
 ///
 /// Prefer [`with_nonblocking_inline_context`] for synchronous poll scopes so the guard cannot be
 /// held across an `.await` point.
@@ -237,8 +226,8 @@ pub fn enter_nonblocking_inline_context() -> NonblockingInlineContextGuard {
     }
 }
 
-/// Runs synchronous closure `f` with the current thread marked as polling an in-task HTTP/2
-/// stream future, restoring the previous thread-local state on return or panic unwind.
+/// Runs the synchronous closure with the inline-context marker set, restoring its previous value
+/// on return or unwind.
 ///
 /// Because the scope ends synchronously when `f` returns, the non-blocking marker cannot leak
 /// across an `.await` point onto unrelated tasks sharing the thread.

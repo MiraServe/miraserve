@@ -159,7 +159,7 @@ pub struct EchPublicSnapshot {
 
 #[derive(Debug)]
 struct EchKeyRing {
-    /// Currently advertised key (published in DNS `HTTPS` record).
+    /// Active key included in the generated DNS HTTPS record.
     active: Arc<EchKeyEntry>,
     /// Previous key retained until the next rotation.
     previous: Option<Arc<EchKeyEntry>>,

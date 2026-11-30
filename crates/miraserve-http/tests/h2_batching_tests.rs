@@ -3356,7 +3356,7 @@ dual_runtime_test!(
 
 // ---------------------------------------------------------------------------
 // 8. Mixed large + small responses on one connection under a slow reader,
-//    concurrently with an unrelated fast connection and a stopped reader
+//    concurrently with an unrelated fast connection and a connection with a capped writer
 // ---------------------------------------------------------------------------
 
 struct PacedWriteIo<T> {
@@ -3694,7 +3694,7 @@ site "mixed.example.test" {{
         "Connection A must already be in flight and incomplete when Connection B starts (written={a_written_at_b_start})"
     );
 
-    // Start stopped reader on Connection C simultaneously.
+    // Start the request on connection C.
     let c_req = sender_c.send_request(mk_req("/large0.bin")?);
 
     // While Connection A is actively backpressured in flight, run a full mixed burst on unrelated
@@ -3774,11 +3774,11 @@ site "mixed.example.test" {{
     .map_err(|_| "timed out waiting for connection C's request and body collection to finish")?;
     assert!(
         c_body_outcome.is_err() || c_body_outcome.is_ok_and(|len| len < large0.len()),
-        "stopped Connection C must fail or end short"
+        "expected an error or a short response on connection C"
     );
     tokio::time::timeout(Duration::from_secs(4), srv_c)
         .await
-        .map_err(|_| "stopped Connection C server task did not exit")??;
+        .map_err(|_| "timed out waiting for connection C's server task to exit")??;
 
     // Check B's follow-up response after C's server task exits.
     let follow_resp = tokio::time::timeout(
