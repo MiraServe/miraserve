@@ -2178,7 +2178,7 @@ fn security_rejected_padded_publish_and_root_siblings_neither_provisioned_grante
         "expected E202 in reload preflight errors, got: {rld_json}"
     );
 
-    // 4. `miraserve run <cand>`: fails immediately at config load (bounded timeout so a
+    // 4. `miraserve run <cand>`: fails at config load (bounded timeout so a
     //    regression that starts serving fails fast); NEVER creates `fresh `!
     let (run_code, _, run_stderr) = run_bin_with_timeout(
         &bin,

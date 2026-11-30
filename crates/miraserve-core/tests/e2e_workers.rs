@@ -416,7 +416,7 @@ site "sse.workers.test" {{
     );
     assert!(
         elapsed < std::time::Duration::from_millis(2_300),
-        "shutdown exceeded drain_deadline + 2s bound: {elapsed:?}"
+        "shutdown reached or exceeded drain_deadline + 2s bound: {elapsed:?}"
     );
 
     // The interrupted SSE access-log record MUST already be written synchronously BEFORE

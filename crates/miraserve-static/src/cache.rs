@@ -1709,8 +1709,7 @@ pub(crate) struct SiteFileCache {
     pub(crate) server_id: u64,
     pub(crate) window_nanos: u64,
     /// `true` while [`crate::UNIDENTIFIED_CREDENTIAL`] is present in the server's `secret_files`;
-    /// disables all file-cache hits and admissions on this server. Stored here rather than on
-    /// `StaticServer` so cache-less servers never scan `secret_files`.
+    /// disables all file-cache hits and admissions on this server.
     pub(crate) has_unidentified_credential: bool,
     pub(crate) try_files_candidates: Option<Arc<[String]>>,
     pub(crate) try_files_uses_query_in_path: bool,

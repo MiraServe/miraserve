@@ -331,7 +331,7 @@ pub fn kernel_supports_h2_intask_static() -> bool {
 /// kernel is in Linux 5.12–6.11 (intended to run at startup or reload only when HTTP/2 and static
 /// file work are configured), then returns the resulting [`NonblockingStaticSupport`].
 ///
-/// Outside Linux 5.12–6.11 (or on non-Linux platforms) this returns immediately WITHOUT issuing
+/// Outside Linux 5.12–6.11 (or on non-Linux platforms) this returns WITHOUT issuing
 /// `openat2(2)`.
 #[must_use]
 pub fn probe_nonblocking_static_support() -> NonblockingStaticSupport {
@@ -10202,8 +10202,7 @@ struct FillContext {
     before_admit_hook: Option<BeforeAdmitHook>,
 }
 
-/// Canonical cache key string for `(rel, trailing_slash)`, borrowing `path_input` with zero
-/// allocation whenever `path_input` is already canonical.
+/// Returns the canonical cache key for `(rel, trailing_slash)`.
 fn canonical_cache_path<'a>(
     path_input: &'a str,
     rel: &Path,

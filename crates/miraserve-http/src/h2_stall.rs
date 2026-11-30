@@ -1529,7 +1529,7 @@ mod tests {
         assert!(!transport.has_delivery_accounting());
 
         // 1. Hold `transport.delivery()` on this thread and verify another thread's
-        //    `idle_since_ms()` returns immediately without touching the mutex — both while
+        //    `idle_since_ms()` returns without touching the mutex — both while
         //    writable (`since > 0`) and while socket-blocked (`0`).
         let guard = transport.delivery();
         let idle_for_thread = Arc::clone(&idle);

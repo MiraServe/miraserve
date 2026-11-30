@@ -829,15 +829,15 @@ site "rw.example.test" {{
         assert_eq!(again.status(), revalidated, "{path}");
     }
 
-    // No route runs /plain/index.php: the next index is served. /app/ is a try-files route
-    // and /app/* a FastCGI route (a prefix pattern), which runs /app/index.php: the script
-    // index is handed to it (nothing listens there: 502 or 504).
+    // /plain/index.php has no FastCGI route: the next index is served. /app/ is a try-files
+    // route and /app/* a FastCGI route (a prefix pattern); the route selects /app/index.php:
+    // the script index is handed to it (nothing listens there: 502 or 504).
     let (status, _, body) = send(&s, Method::GET, "/plain/", &[]).await?;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "HTML INDEX"));
     let (status, _, body) = send(&s, Method::GET, "/app/", &[]).await?;
     assert!(status.is_server_error(), "{status}");
     assert!(!body.contains("HTML INDEX"));
-    // Of several script indexes the one a route runs is chosen, not the first nor none.
+    // Of several script indexes the one that has a FastCGI route is chosen, not the first nor none.
     let (status, _, _) = send(&s, Method::GET, "/multi/", &[]).await?;
     assert!(status.is_server_error(), "{status}");
     // A script index with a route of its own that is not FastCGI (a reverse proxy, here a

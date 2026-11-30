@@ -318,7 +318,7 @@ site "::1" {{
 }
 
 /// Unknown-length proxied text streams do not buffer until EOF before returning
-/// headers. The client must receive response headers and the decoded first chunk immediately
+/// headers. The client must receive response headers and the decoded first chunk
 /// while the upstream remains open, then receive subsequent chunks until EOF.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -431,7 +431,7 @@ site "logs.example.test" {{
             .header(ACCEPT_ENCODING, accept_enc)
             .body(empty_http_body())?;
 
-        // Headers MUST return promptly while upstream is still blocked on `gate`!
+        // Headers MUST return while upstream is still blocked on `gate`!
         let resp = tokio::time::timeout(Duration::from_secs(2), engine.handle_request(req, &ctx))
             .await
             .map_err(|_| format!("headers delayed until EOF for Accept-Encoding: {accept_enc}"))?;
@@ -445,7 +445,7 @@ site "logs.example.test" {{
         );
 
         let mut body = resp.into_body();
-        // First chunk MUST arrive immediately while upstream is still open!
+        // First chunk MUST arrive while upstream is still open!
         let first_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
             .map_err(|_| {

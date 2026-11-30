@@ -183,7 +183,7 @@ site "php.example.test" {{
         "got:\n{body_plain}"
     );
 
-    // 3. Nonexistent scripts and `wordpress-hardened` PATH_INFO paths do not invoke PHP-FPM.
+    // 3. Nonexistent scripts and `wordpress-hardened` PATH_INFO paths do not invoke the mock FastCGI backend.
     let hits_before_peer = hits.load(Ordering::Acquire);
     for peer in [
         "/uploads/photo.jpg/peer.php",
@@ -205,7 +205,7 @@ site "php.example.test" {{
     assert_eq!(
         hits.load(Ordering::Acquire),
         hits_before_peer,
-        "blocked/nonexistent PATH_INFO requests must not reach PHP-FPM"
+        "blocked/nonexistent PATH_INFO requests must not reach the mock FastCGI backend"
     );
 
     fcgi_task.abort();
@@ -312,7 +312,7 @@ site "wp-fallback.example.test" {{
             let body = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
             assert!(
                 body.contains(&format!("SCRIPT_NAME={expected_script}\n")),
-                "{host}{uri} must execute {expected_script}, got:\n{body}"
+                "{host}{uri} must route {expected_script} to the mock FastCGI backend, got:\n{body}"
             );
         }
     }
@@ -493,7 +493,7 @@ site "wp-strict.example.test" {{
     let body1 = String::from_utf8(resp1.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         body1.contains("SCRIPT_NAME=/wp-login.php\n") && body1.contains("PATH_INFO=/extra\n"),
-        "expected exact route to execute /wp-login.php with PATH_INFO=/extra, got:\n{body1}"
+        "expected exact route to route /wp-login.php to the mock FastCGI backend with PATH_INFO=/extra, got:\n{body1}"
     );
 
     // 2. Second request to `/wp-login.php/other` hits 429 Too Many Requests from the exact
@@ -520,7 +520,7 @@ site "wp-strict.example.test" {{
     assert_eq!(
         resp_secret.status(),
         StatusCode::NOT_FOUND,
-        "PATH_INFO must not allow *.php to execute a script owned by a non-FastCGI exact route"
+        "PATH_INFO must not allow *.php to route a script owned by a non-FastCGI exact route to the mock FastCGI backend"
     );
 
     // 4. General `/info.php/extra` still works normally via `*.php`.
@@ -621,8 +621,8 @@ site "html-static.example.test" {{
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
-    // 1. Explicit `static` route omitting `index` inherits PHP-first `site.index` -> executes
-    //    `/inherited/index.php` via FastCGI instead of serving `index.html`!
+    // 1. Explicit `static` route omitting `index` inherits PHP-first `site.index` -> routes
+    //    `/inherited/index.php` to the mock FastCGI backend instead of serving `index.html`!
     let r_inh = engine
         .handle_request(
             Request::builder()
@@ -760,7 +760,7 @@ site "rewrite-owner.example.test" {{
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
-    // 1. Exact-only site: `/wp-login.php` executes, `/wp-login.php/extra` is rejected (404)!
+    // 1. Exact-only site: `/wp-login.php` is routed, `/wp-login.php/extra` is rejected (404)!
     let r_exact = engine
         .handle_request(
             Request::builder()
@@ -787,7 +787,7 @@ site "rewrite-owner.example.test" {{
     );
 
     // 2. Internal rewrite ownership: direct `/protected/index.php`, directory `/protected/`, and
-    //    `try-files` fallback `/missing-page` MUST ALL be blocked (404), never reaching PHP-FPM!
+    //    `try-files` fallback `/missing-page` MUST ALL be blocked (404), never reaching the mock FastCGI backend!
     let hits_before = hits.load(Ordering::Acquire);
     for uri in ["/protected/index.php", "/protected/", "/missing-page"] {
         let resp = engine
@@ -808,7 +808,7 @@ site "rewrite-owner.example.test" {{
     assert_eq!(
         hits.load(Ordering::Acquire),
         hits_before,
-        "PHP-FPM must not be invoked for protected/index.php via direct, dir, or try-files URL"
+        "The mock FastCGI backend must not be invoked for protected/index.php via direct, dir, or try-files URL"
     );
 
     // 3. Rate-limited exact PHP index `/gated/index.php` is enforced via directory `/gated/`!
@@ -845,9 +845,9 @@ site "rewrite-owner.example.test" {{
 /// Explicit PHP-first override: when a site defaults to HTML-first (`index "index.html"
 /// "index.php"`), an explicit `static { index "index.php" "index.html" }` route override on a
 /// directory containing BOTH `index.php` and `index.html` MUST use the unified directory-index
-/// resolver and execute `index.php` via FastCGI instead of silently serving `index.html`.
+/// resolver and route `index.php` to the mock FastCGI backend instead of silently serving `index.html`.
 #[tokio::test]
-async fn explicit_php_first_override_on_static_route_executes_php_over_html() -> TestResult {
+async fn explicit_php_first_override_selects_php_index() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fcgi_addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -913,7 +913,7 @@ site "override-php.example.test" {{
     let engine = HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
     let ctx = test_ctx();
 
-    // 1. Explicit `static { index "index.php" "index.html" }` executes PHP over HTML when `*.php`
+    // 1. Explicit `static { index "index.php" "index.html" }` selects the PHP index when `*.php`
     //    owns `/php-override/index.php`.
     let r_php = engine
         .handle_request(
@@ -928,7 +928,7 @@ site "override-php.example.test" {{
     let b_php = String::from_utf8(r_php.into_body().collect().await?.to_bytes().to_vec())?;
     assert!(
         b_php.contains("SCRIPT_NAME=/php-override/index.php\n"),
-        "explicit PHP-first static route override must execute index.php over index.html, got:\n{b_php}"
+        "explicit PHP-first static route override must route index.php to the mock FastCGI backend over index.html, got:\n{b_php}"
     );
 
     // 2. When an earlier route blocks `/blocked-override/index.php`, the unified route-ownership

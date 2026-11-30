@@ -269,14 +269,8 @@ struct ProxyHeaderOutcome {
     allow_upgrades: bool,
 }
 
-/// Decides whether the `proxy_set_header` rules in effect for a proxied location are reproduced
-/// by MiraServe's reverse proxy, checking the VALUE each header would carry to the backend.
-///
-/// Returns the outcome when every rule is reproduced, or `Err((line, label))` naming the first
-/// rule that is not.
-///
-/// Anything else, including an identity header the source blanks or overwrites and a `Host`
-/// pinned to a fixed name, withholds the location.
+/// Classifies the effective `proxy_set_header` directives for a proxied location. Returns the
+/// proxy options or the line and label of the first unsupported directive.
 fn evaluate_proxy_header_rules(
     rules: &ProxyHeaderRules,
     connection_upgrade_is_stock: bool,

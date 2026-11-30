@@ -2574,7 +2574,7 @@ site "diag.h2it.test" {{
             .map_err(|_| "upstream failure warning did not enter blocked diagnostic sink")?;
 
         // 2. While the diagnostic sink is STILL held, sibling in-task static AND spawned proxy
-        //    streams on the EXACT same connection must complete promptly without blocking.
+        //    streams on the EXACT same connection must complete.
         for _ in 0..4 {
             sender.ready().await?;
             let sib_static = tokio::time::timeout(

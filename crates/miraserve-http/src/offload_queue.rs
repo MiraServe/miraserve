@@ -7,14 +7,12 @@
 //!   (`state.draining == true`). Ownership is released **exactly once**, under the queue mutex,
 //!   before the retiring drainer returns, and the unwind guard ([`DrainerToken`]) is disarmed on
 //!   the normal exit path so a retiring drainer can never clear a successor's ownership.
-//! - **Panic recovery without stranding:** if a sink panics inside [`OffloadLogItem::emit_now`],
+//! - **Panic recovery:** if a sink panics inside [`OffloadLogItem::emit_now`],
 //!   [`DrainerToken::drop`] runs during stack unwind, locks the queue mutex, restores any
 //!   un-emitted items remaining in the local batch back to the front of the queue in FIFO order,
 //!   clears in-flight accounting, and either releases ownership (if the queue is now empty) or
-//!   transfers ownership directly to a freshly scheduled replacement drainer so queued records are
-//!   never stranded. If a scheduled closure is dropped unexecuted (e.g. runtime shutdown), the
-//!   unstarted token releases `draining = false` and notifies waiters without attempting to
-//!   respawn.
+//!   transfers ownership directly to a freshly scheduled replacement drainer. An unstarted token
+//!   handles ownership in `DrainerToken::drop`.
 //! - **Bounded memory with drop-oldest overflow:** queued items are bounded by both record count
 //!   and approximate byte size (excluding allocator overhead and the drainer's single local batch
 //!   of up to 64 items). Overflow evicts oldest queued items, increments the queue's monotonic
@@ -270,8 +268,7 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // Tokio `spawn_blocking` tasks are best-effort: if `handle`'s runtime is shutting
             // down (e.g. a worker runtime or embedded runtime dropping), Tokio drops the closure
-            // unexecuted. Enable a single detached-thread fallback in `DrainerToken::drop` so
-            // queued records are never stranded on runtime teardown.
+            // unexecuted. Enable a single detached-thread fallback in `DrainerToken::drop`.
             token.fallback_to_thread = true;
             drop(handle.spawn_blocking(move || queue.drain_loop(token)));
         } else if allow_inline_fallback {
@@ -437,7 +434,7 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
     }
 
     /// Awaits until this queue is drained or `deadline` (measured by the caller BEFORE scheduling
-    /// any blocking-pool waiter) is reached. Returns immediately without spawning a blocking-pool
+    /// any blocking-pool waiter) is reached. Returns without spawning a blocking-pool
     /// job when the queue is already drained.
     #[must_use]
     pub(crate) async fn flush_until_async(
@@ -503,13 +500,13 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
 /// - If a Tokio `spawn_blocking` closure is dropped unexecuted during Tokio runtime shutdown
 ///   (`started == false && fallback_to_thread == true`) while items remain queued, `Drop` keeps
 ///   `draining = true` and hands ownership atomically to a single detached OS thread
-///   (`fallback_to_thread = false`) so records enqueued during runtime teardown are never
-///   stranded. If OS thread creation itself fails (`fallback_to_thread == false`), `Drop` simply
+///   (`fallback_to_thread = false`).
+///   If OS thread creation itself fails (`fallback_to_thread == false`), `Drop` simply
 ///   sets `draining = false` and notifies `drained` without attempting to respawn.
 /// - If a sink panics inside `emit_now` (`started == true`), `Drop` runs during unwind, restores
 ///   any un-emitted items still in `self.batch` back to the front of the queue in FIFO order,
 ///   clears `inflight_records`, and either clears `draining` (if empty) or hands ownership
-///   atomically to a replacement drainer so queued records are never stranded.
+///   atomically to a replacement drainer.
 struct DrainerToken<T: OffloadLogItem> {
     queue: Arc<OffloadLogQueue<T>>,
     batch: VecDeque<T>,
@@ -568,8 +565,7 @@ impl<T: OffloadLogItem> Drop for DrainerToken<T> {
                 Replacement::Schedule(DrainerToken::new(Arc::clone(&self.queue), false))
             } else if !self.started && self.fallback_to_thread && has_work {
                 // Tokio rejected/dropped an unstarted `spawn_blocking` drainer during runtime
-                // shutdown: hand ownership to one detached OS thread (`fallback_to_thread = false`)
-                // so records enqueued during runtime teardown are never stranded.
+                // shutdown: hand ownership to one detached OS thread (`fallback_to_thread = false`).
                 Replacement::DetachedThread(DrainerToken::new(Arc::clone(&self.queue), false))
             } else {
                 state.draining = false;
@@ -628,9 +624,7 @@ fn report_offloaded_diagnostic_log_drops(dropped: u64) {
 }
 
 /// Enqueues one already-formatted runtime diagnostic log line onto the bounded off-thread
-/// diagnostic queue so handlers running in a non-blocking context (in-task HTTP/2 streams or
-/// dedicated worker event loops) never block on log file locks, rotation, or slow stderr/stdout
-/// pipes.
+/// diagnostic queue.
 pub fn enqueue_offloaded_diagnostic_log(bytes: Vec<u8>, sink: DiagnosticLogSink) {
     if bytes.is_empty() {
         return;
@@ -861,8 +855,7 @@ mod tests {
         })
     }
 
-    /// A panic inside a sink releases ownership cleanly under the lock, preserves
-    /// un-emitted batch and queued records, and restart draining so nothing is stranded.
+    /// Checks delivery of the remaining records after a sink panic.
     #[test]
     fn sink_panic_releases_ownership_and_restarts_draining_for_remaining_records()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1042,8 +1035,7 @@ mod tests {
                 OffloadDrainOutcome::clean()
             );
 
-            // With one blocked item in the drainer's local batch, an already-expired deadline
-            // returns immediately with `drained: false, remaining: 1`.
+            // With one item held by the drainer, check the outcome for a 30 ms deadline.
             let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let release_rx = Arc::new(Mutex::new(Some(release_rx)));
@@ -1083,16 +1075,10 @@ mod tests {
         })
     }
 
-    /// Reproduces the runtime-teardown enqueue sequence: an async task dropped during
-    /// `tokio::runtime::Runtime::drop` enqueues a record while `Handle::try_current()` still
-    /// returns the shutting-down runtime whose blocking pool rejects `spawn_blocking`
-    /// (`SpawnError::ShuttingDown`). Because `flush_until_blocking` is called immediately after
-    /// `drop(rt)` before observing delivery, this test proves eventual clean delivery (never
-    /// stranding) through either recovery path (`DrainerToken::drop`'s detached-thread hand-off or
-    /// `flush_until_blocking`'s orphan rescue).
+    /// Enqueues during Tokio runtime teardown, then flushes the queue and checks delivery.
     #[test]
-    fn enqueue_during_tokio_runtime_shutdown_does_not_strand_records()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn enqueue_during_tokio_runtime_shutdown_then_flush() -> Result<(), Box<dyn std::error::Error>>
+    {
         struct EnqueueOnDrop {
             q: Arc<OffloadLogQueue<TestItem>>,
             emitted: Arc<AtomicUsize>,
@@ -1139,7 +1125,7 @@ mod tests {
             assert_eq!(
                 outcome,
                 OffloadDrainOutcome::clean(),
-                "record enqueued during Tokio runtime shutdown must drain cleanly without stranding"
+                "expected a clean drain after Tokio runtime shutdown"
             );
         }
 

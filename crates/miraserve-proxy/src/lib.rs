@@ -310,8 +310,7 @@ enum ProxyResponseBodyInner {
     Incoming(GuardedIncoming),
 }
 
-/// Concrete streaming response body returned by [`ReverseProxy::forward_concrete`], avoiding
-/// per-request heap boxing of upstream response streams and single-chunk error bodies.
+/// Concrete streaming response body returned by [`ReverseProxy::forward_concrete`].
 pub struct ProxyResponseBody {
     inner: ProxyResponseBodyInner,
 }
@@ -2171,8 +2170,7 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap, preserve_upgrade: bool, is_
                 if name.is_empty() || (preserve_upgrade && name.eq_ignore_ascii_case("upgrade")) {
                     continue;
                 }
-                // `HeaderMap::contains_key(&str)` validates and probes on the stack without
-                // allocating a `HeaderName`. Removing an absent key is a pure no-op on
+                // Removing an absent key is a pure no-op on
                 // `HeaderMap`, so skipping absent tokens preserves the exact `swap_remove`
                 // removal sequence (and surviving iteration order) for every present key.
                 if !headers.contains_key(name) {

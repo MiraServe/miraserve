@@ -8140,8 +8140,7 @@ fn weaken_etag_if_strong(headers: &mut HeaderMap) {
 const WORKER_LOOP_COMPRESS_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Incremental chunk-by-chunk compressed body wrapper for unknown-length proxied responses on the
-/// shared runtime so response headers and early chunks flush immediately while the upstream
-/// remains open. Keeps the compact 4-field layout without worker-loop yield fields.
+/// shared runtime. Keeps the compact 4-field layout without worker-loop yield fields.
 struct StreamingCompressedBody {
     inner: HttpBody,
     compressor: StreamCompressor,
@@ -8937,12 +8936,8 @@ enum ProxyCompressPath {
 ///   - `BufferedUnsaturated`: `{zstd, br, gzip}`
 ///   - `Streamed` and `Saturated`: `{br, gzip}`
 ///
-/// If and only if that intersection is empty (streamed or saturated with only `zstd` acceptable,
-/// or no supported coding acceptable), the upstream response goes out uncompressed with
-/// `Vary: Accept-Encoding`.
-///
-/// Therefore, `"identity excluded and a coding this path can produce is acceptable => never
-/// identity"` holds for every header by construction.
+/// When identity is excluded, the decision selects the first acceptable coding available on the
+/// selected path, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProxyEncodingDecision {
     identity_acceptable: bool,
@@ -9127,8 +9122,7 @@ fn proxied_response_fails_instance_guards<B: http_body::Body>(
 /// Synchronous header-stage half of proxied-response compression: handles categorical guards,
 /// `Vary: Accept-Encoding`, instance guards, encoding negotiation, and unknown-length incremental
 /// streaming without awaiting, returning `ControlFlow::Continue` only when a known-length body
-/// must be buffered and compressed asynchronously (so bypassed/streaming responses skip async
-/// future state inside `execute_route` and zero boxing).
+/// must be buffered and compressed asynchronously.
 #[allow(clippy::too_many_lines)]
 fn try_compress_proxied_response_sync(
     req_accept_encoding: Option<&str>,
@@ -9207,8 +9201,7 @@ fn try_compress_proxied_response_sync(
         // Unknown-length response (e.g. chunked plain-text log or NDJSON stream).
         // NEVER buffer waiting for EOF before returning headers! Compress incrementally with a
         // flush-capable encoder (`br`/`gzip`), or pass through uncompressed (`Vary` already set
-        // above) if only `zstd` is accepted so headers and the first chunk reach the client
-        // immediately.
+        // above) if only `zstd` is accepted.
         let Some(stream_enc) = decision.encoding_for(ProxyCompressPath::Streamed) else {
             return std::ops::ControlFlow::Break(resp);
         };
@@ -12260,7 +12253,7 @@ site "acme.nb.test" {{
             );
 
             // Second 256 KiB request while permits are saturated: 512 KiB > 300 KiB budget ->
-            // must return immediately uncompressed with `Vary: Accept-Encoding`.
+            // must return uncompressed with `Vary: Accept-Encoding`.
             let resp_b = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 maybe_compress_proxied_response(

@@ -2145,7 +2145,7 @@ async fn keyd_client_uid_pin_isolates_warm_pool_and_clones() -> TestResult {
         "cloned keyd client pinned to a different UID must reject and not reuse the warm pool"
     );
 
-    // 2. Pinning the warmed client itself to a wrong UID MUST fail immediately.
+    // 2. Probe a clone of the warmed client with a different expected UID.
     let self_wrong = warm_client.clone().with_expected_server_uid(wrong_uid);
     let self_wrong_res = tokio::task::spawn_blocking(move || self_wrong.probe_access()).await?;
     assert!(

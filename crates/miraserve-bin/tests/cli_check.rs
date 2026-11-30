@@ -1236,7 +1236,7 @@ site "policy.example.test" {{
 /// Starter certificate boot, exclusive PID locking, and clean shutdown:
 /// - Starter certificate generated via `cert generate-dev` allows `miraserve run` (without `--dev-tls`)
 ///   to boot cleanly, write `--log-file`, and hold an exclusive OS lock on `--pid-file`.
-/// - A concurrent second instance using the same `--pid-file` fails immediately.
+/// - A concurrent second instance using the same `--pid-file` fails.
 /// - Clean shutdown leaves the PID file in place with length zero.
 #[cfg(unix)]
 #[test]
@@ -1361,7 +1361,7 @@ site "localhost" {{
         );
     }
 
-    // Second concurrent instance with the same --pid-file MUST fail immediately
+    // Second concurrent instance with the same --pid-file MUST fail
     let second = Command::new(miraserve_bin())
         .args(["run"])
         .arg(&cfg_path)

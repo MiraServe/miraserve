@@ -2100,8 +2100,7 @@ fn push_rfc3339_micros(out: &mut String, now: std::time::SystemTime) {
     out.push('Z');
 }
 
-/// Inline formatted IP address (`Ipv4Addr` <= 15 bytes, `Ipv6Addr` <= 45 bytes), avoiding
-/// per-request heap `String` allocations for `client_ip` and `peer_ip`.
+/// Inline formatted IP address (`Ipv4Addr` <= 15 bytes, `Ipv6Addr` <= 45 bytes).
 #[derive(Clone, Copy)]
 struct IpText {
     buf: [u8; 46],
@@ -3346,11 +3345,7 @@ struct ConnShared {
     redirect_only: bool,
 }
 
-/// Concrete response body returned to hyper so H1 and empty H2 responses skip `BoxBody`
-/// allocations for `AccessLogBody` and `InFlightResponseBody`.
-///
-/// `Direct` is the hot variant used by almost every request; keeping it unboxed avoids a heap
-/// allocation per request.
+/// Concrete response body returned to hyper.
 #[allow(clippy::large_enum_variant)]
 enum HyperResponseBody {
     Direct(AccessLogBody),

@@ -567,7 +567,7 @@ fn enforced_landlock_denies_symlink_dir_regular_file_and_fifo() -> TestResult {
                 let fifo_path = base.join("pipe.fifo");
                 child_run_non_socket_case(&base, &fifo_path, None, "FIFO", || {
                     // O_NONBLOCK read open on a FIFO succeeds with no writer when permitted by
-                    // Landlock, and fails immediately with EACCES when denied by Landlock.
+                    // Landlock, and fails with EACCES when denied by Landlock.
                     let res = OpenOptions::new()
                         .read(true)
                         .custom_flags(0o4000) // O_NONBLOCK on Linux (x86_64 & aarch64)

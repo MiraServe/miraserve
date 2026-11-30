@@ -2478,7 +2478,7 @@ context /secret {
     assert_eq!(rep_perf.migrated_sites, 1);
     assert!(
         elapsed < std::time::Duration::from_secs(2),
-        "20k binds exceeded the test threshold: {elapsed:?}"
+        "20k binds reached or exceeded the test threshold: {elapsed:?}"
     );
 
     Ok(())

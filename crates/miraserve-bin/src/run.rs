@@ -364,7 +364,7 @@ pub(crate) fn run_server(args: &RunArgs) -> ExitCode {
     };
 
     // Acquire an OS-backed exclusive lock on `--pid-file` BEFORE spawning worker threads
-    // or binding ports so a duplicate instance fails immediately without overwriting or deleting a
+    // or binding ports so a duplicate instance fails without overwriting or deleting a
     // live server's PID file!
     let pid_guard = match args.pid_file.as_ref() {
         Some(path) => match PidFileGuard::create(path) {
@@ -3680,7 +3680,7 @@ mod nonblocking_runtime_writer_tests {
 
     /// `NonBlockingRuntimeMakeWriter` offloads formatted tracing events when
     /// `inline_work_must_not_block()` is true (both in-task HTTP/2 context AND dedicated worker
-    /// loops) so a blocked sink never blocks the emitter, while writing synchronously when false.
+    /// loops), while writing synchronously when false.
     #[test]
     fn nonblocking_runtime_make_writer_offloads_in_context_and_syncs_outside()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3708,7 +3708,7 @@ mod nonblocking_runtime_writer_tests {
 
         rt.block_on(async {
             tracing::subscriber::with_default(subscriber, || -> Result<(), Box<dyn std::error::Error>> {
-                // Measure diagnostic emission in the in-task HTTP/2 context.
+                // Measure diagnostic emission with the in-task HTTP/2 marker set.
                 let t0 = Instant::now();
                 miraserve_core::with_nonblocking_inline_context(|| {
                     tracing::warn!("blocked-in-h2-stream");
@@ -3721,14 +3721,14 @@ mod nonblocking_runtime_writer_tests {
                     .recv_timeout(Duration::from_secs(5))
                     .map_err(|_| "offloaded diagnostic drainer did not enter blocked sink")?;
 
-                // Measure diagnostic emission on a dedicated worker loop.
+                // Measure diagnostic emission with the worker-loop marker set.
                 {
                     let _worker = miraserve_core::enter_worker_loop_thread();
                     let t1 = Instant::now();
                     tracing::warn!("queued-from-worker-loop");
                     assert!(
                         t1.elapsed() < Duration::from_secs(1),
-                        "worker-loop diagnostic emission exceeded the test threshold"
+                        "worker-loop diagnostic emission reached or exceeded the test threshold"
                     );
                 }
 

@@ -1522,8 +1522,7 @@ fn check_readable_file(
     path_str: &str,
 ) {
     let p = Path::new(path_str);
-    // Never block: a FIFO or device at this path would stall the check (and with it service
-    // start or reload). Look at the type first, then open without blocking.
+    // Check the file type before opening. On Unix, set `O_NONBLOCK` for the open.
     let opened = std::fs::metadata(p).and_then(|md| {
         if !md.is_file() {
             return Ok(md);

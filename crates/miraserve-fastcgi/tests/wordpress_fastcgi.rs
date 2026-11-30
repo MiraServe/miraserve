@@ -100,7 +100,7 @@ async fn spawn_tcp_php_fpm() -> Result<(SocketAddr, tokio::task::AbortHandle), s
 }
 
 #[tokio::test]
-async fn tcp_fastcgi_executes_wordpress_post_strips_httpoxy_and_parses_cgi_status() -> TestResult {
+async fn tcp_fastcgi_sends_wordpress_post_strips_httpoxy_and_parses_cgi_status() -> TestResult {
     let (addr, abort) = spawn_tcp_php_fpm().await?;
     let client = FastCgiClient::new(
         FastCgiTarget::Tcp {
@@ -184,7 +184,7 @@ async fn tcp_fastcgi_executes_wordpress_post_strips_httpoxy_and_parses_cgi_statu
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unix_socket_fastcgi_executes_wordpress_request() -> TestResult {
+async fn unix_socket_fastcgi_sends_wordpress_request() -> TestResult {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());

@@ -149,7 +149,7 @@ async fn live_wordpress_hardened_fastcgi_and_rate_limiting() -> TestResult {
     fs::create_dir_all(docroot.path.join("wp-content/uploads"))?;
     fs::write(
         docroot.path.join("wp-content/uploads/index.php"),
-        b"<?php /* TOP_SECRET_PHP_SOURCE */ system($_GET['c']);",
+        b"<?php /* TOP_SECRET_PHP_SOURCE */ echo 'fixture';",
     )?;
     fs::write(docroot.path.join(".env"), b"WP_SECRET=nope")?;
     fs::write(
@@ -262,7 +262,7 @@ site "static-only-index-php.example.test" {{
         let _ = conn.await;
     });
 
-    // 1. Static asset hits cap-std directly (mock FastCGI backend untouched)
+    // 1. Check the static CSS response and mock FastCGI hit count.
     let css_resp = sender
         .send_request(
             Request::builder()
@@ -278,7 +278,7 @@ site "static-only-index-php.example.test" {{
     );
     assert_eq!(fpm_hits.load(Ordering::Acquire), 0);
 
-    // 2. Restricted paths MUST be blocked by wordpress-hardened BEFORE the mock FastCGI backend!
+    // 2. Check restricted-path responses and the mock FastCGI hit count.
     for (peer_path, expected_status) in [
         ("/xmlrpc.php", StatusCode::FORBIDDEN),
         (

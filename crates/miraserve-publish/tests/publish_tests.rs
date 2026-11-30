@@ -1499,7 +1499,7 @@ fn publish_preflight_site_binding_jti_replay_and_sync_hardening() -> TestResult 
     assert!(!quad_v.is_empty());
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(200),
-        "unclosed <style> scan took {:?} (elapsed time exceeded the test threshold)",
+        "unclosed <style> scan took {:?} (elapsed time reached or exceeded the test threshold)",
         t0.elapsed()
     );
 
@@ -1857,7 +1857,7 @@ fn publish_html5ever_roxmltree_scanner_regressions() {
         assert!(!v.is_empty(), "malformed '{name}' must fail");
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(200),
-            "'{name}' took {:?} (elapsed time exceeded the test threshold)",
+            "'{name}' took {:?} (elapsed time reached or exceeded the test threshold)",
             t0.elapsed()
         );
     }
@@ -2540,7 +2540,7 @@ fn publish_scanner_perf_false_positives_script_policy_and_refresh() {
     let foster_elapsed = t1.elapsed();
     assert!(
         foster_elapsed < std::time::Duration::from_secs(10),
-        "foster-parented table took {foster_elapsed:?} (elapsed time exceeded the test threshold)"
+        "foster-parented table took {foster_elapsed:?} (elapsed time reached or exceeded the test threshold)"
     );
 
     // 1c. `max-size` failure short-circuits markup scanning.

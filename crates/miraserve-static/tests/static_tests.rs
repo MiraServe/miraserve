@@ -828,7 +828,7 @@ async fn default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> TestResu
     fs::write(root.join("index.html"), b"<h1>Safe HTML</h1>")?;
     fs::write(root.join("index.php"), b"<?php echo 'SECRET_INDEX'; ?>")?;
     fs::write(root.join("config.php"), b"<?php $pw = 'SECRET_CFG'; ?>")?;
-    fs::write(root.join("shell.phtml"), b"<?php system($_GET['c']); ?>")?;
+    fs::write(root.join("entry.phtml"), b"<?php echo 'fixture'; ?>")?;
     fs::write(root.join("pkg.phar"), b"<?php __HALT_COMPILER(); ?>")?;
     fs::write(root.join("view.phps"), b"<?php echo 'SECRET_PHPS'; ?>")?;
 
@@ -843,7 +843,7 @@ async fn default_refuses_php_phtml_phar_phps_without_fastcgi_route() -> TestResu
     for path in [
         "/config.php",
         "/index.php",
-        "/shell.phtml",
+        "/entry.phtml",
         "/pkg.phar",
         "/view.phps",
     ] {

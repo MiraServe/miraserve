@@ -283,8 +283,7 @@ enum StreamCompressorInner {
 
 /// Incremental chunk-by-chunk compressor for unknown-length HTTP response streams (`gzip` / `br`).
 ///
-/// Flushes every input chunk immediately so live plain-text logs and NDJSON streams deliver
-/// response headers and early chunks while the upstream remains open.
+/// Flushes the encoder after each input chunk.
 pub struct StreamCompressor {
     inner: std::sync::Mutex<Option<StreamCompressorInner>>,
 }

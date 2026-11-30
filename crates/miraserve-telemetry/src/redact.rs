@@ -10,8 +10,7 @@ use serde::Serialize;
 
 const REDACTED: &str = "[REDACTED]";
 
-/// Sensitive HTTP header substrings (matched after lowercasing and stripping `-`/`_`)
-/// whose values are always replaced with `[REDACTED]`.
+/// Header-name substrings checked by `is_sensitive_header_name` after normalization.
 const SENSITIVE_HEADER_TOKENS: &[&str] = &[
     "authorization",
     "cookie",
@@ -421,8 +420,7 @@ pub fn redact_header_value(name: &HeaderName, raw_value: &str) -> String {
 
 /// Produces a sanitized header map suitable for structured audit/access logs.
 ///
-/// Duplicate header names are joined with `", "` (preserving all values instead of
-/// overwriting earlier occurrences), and control characters are always escaped.
+/// Sanitizes each header value and joins values for the same name with `", "`.
 #[must_use]
 pub fn sanitize_headers_for_log(headers: &HeaderMap, redact: bool) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();

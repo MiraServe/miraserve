@@ -649,7 +649,7 @@ site "wasm-fifo.example" {{
     .map_err(|_| "WASM FIFO route stalled")??;
     assert_eq!(s_wasm, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Reload with the exact same FIFO config MUST also finish promptly without blocking!
+    // Check the five-second timeout for reloading the FIFO configuration.
     let reload_handle = tokio::task::spawn_blocking(move || {
         let res = server.reload_from_str("tenant-fifo-reload.kdl", &kdl);
         (server, res)

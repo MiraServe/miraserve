@@ -477,7 +477,7 @@ MiraServe runs PHP strictly out-of-process over FastCGI (`php-fpm`) and pairs wi
   5. **Anti-replay cache (`<storage>/replay-cache.json`) & recovery:** Signed MCP publish requests persist SHA-256 signature fingerprints in `<storage>/replay-cache.json` (bounded to 8,192 entries, 2 MiB max file size, and 720 s max entry TTL; abnormally distant timestamps are automatically clamped on load). Genuine duplicate requests receive HTTP `401 Unauthorized`; corrupt, oversized, locked, or saturated caches fail closed with HTTP `503 Service Unavailable` and log an error/warning. If `<storage>/replay-cache.json` is corrupted on disk (or you need to clear a saturated cache immediately rather than waiting up to 720 s for entries to expire), stop or restart `miraserve` after removing the file (`rm <storage>/replay-cache.json && systemctl restart miraserve` — restarting is required to clear in-memory fingerprints).
 - **MCP Security Gateway (`miraserve-ai`):**
   - Always configure `jwt-public-key "ed25519:/path/to/pub"` (or `oauth-resource-metadata #true` + verifier) alongside `allow-tools` / `deny-tools`.
-  - Keep `audit-log "structured-json"` enabled; secret headers and tokens are redacted automatically.
+  - Keep `audit-log "structured-json"` enabled.
 - **RFC 9421 Web Bot Auth:**
   - After a committed reload, the new bot-key registry contains the configured key IDs.
 
