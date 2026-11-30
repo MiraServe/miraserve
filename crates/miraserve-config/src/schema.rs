@@ -56,8 +56,8 @@ pub struct ServerConfig {
 ///
 /// `Shared` is one multi-thread runtime whose threads pass connections between them. The
 /// other two run one event loop per worker thread, each with its own listening socket
-/// (`SO_REUSEPORT`); a connection stays on the thread that accepted it, so one core does not
-/// wake another for it. That is Linux only; other systems use `Shared` whatever is set. A
+/// (`SO_REUSEPORT`); a connection stays on the thread that accepted it.
+/// That is Linux only; other systems use `Shared` whatever is set. A
 /// change takes effect when the server is restarted, not on reload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -65,7 +65,7 @@ pub enum Workers {
     /// One shared runtime (the default).
     #[default]
     Shared,
-    /// One event loop per available core.
+    /// Choose the worker count from available parallelism.
     Auto,
     /// This many event loops (1 to 256).
     Count(u32),
@@ -1534,7 +1534,7 @@ pub struct McpGatewayConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StreamingFlushMode {
-    /// Set `X-Accel-Buffering: no` on forwarded responses.
+    /// Set `X-Accel-Buffering: no` on forwarded non-upgrade responses.
     Immediate,
     /// Standard buffered forwarding.
     Buffered,

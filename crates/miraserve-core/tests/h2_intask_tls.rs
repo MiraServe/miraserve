@@ -957,7 +957,7 @@ site "fair.h2it.test" {{
             }
         });
 
-        // Wait until A has completed at least one saturated 80-stream burst, failing promptly if the
+        // Wait until A has completed at least one saturated 80-stream burst, failing if the
         // producer exits early.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_done.load(Ordering::Relaxed) < 80 {
@@ -2699,7 +2699,7 @@ site "rel.h2it.test" {{
             connect_h2_tls::<Empty<Bytes>>(https_addr, "rel.h2it.test", &tls_cfg).await?;
 
         // Part 1: Unsuitable (`relatime`) root spawns `SharedInline` task for `GET` and keeps `HEAD` and
-        // warm `file-cache` hits in-task with 0 spawns.
+        // warm `file-cache` hits in-task with 0 additional static task spawns.
         {
             let _force_relatime =
                 miraserve_static::test_root_atime_free_override_guard(Some(false));
@@ -2780,7 +2780,7 @@ site "rel.h2it.test" {{
                 "relatime GET must make 0 preadv2 attempts"
             );
 
-            // Sibling HEAD, file-cache hit, and respond streams finish with 0 extra spawns.
+            // Sibling HEAD, file-cache hit, and respond streams finish with 0 additional static task spawns.
             let spawned_mid = miraserve_static::test_static_spawned_count();
             for (method, uri, expected_status, expected) in [
                 (
@@ -3313,9 +3313,7 @@ site "forced.h2it.test" {{
         // Keep `resp` (and its open H2 response stream) alive past `graceful-drain = 150ms`.
         let report = tokio::time::timeout(Duration::from_secs(5), server.shutdown_with_report())
             .await
-            .map_err(
-                |_| "forced shutdown did not complete within the test timeout after graceful-drain expired",
-            )?;
+            .map_err(|_| "timed out waiting for forced shutdown to complete")?;
         assert!(
             report.connections_forced_closed && !report.workers_join_timed_out,
             "shutdown report must record connections_forced_closed=true (and workers_join_timed_out=false) when deadline expires with an open stream (got {report:?})"

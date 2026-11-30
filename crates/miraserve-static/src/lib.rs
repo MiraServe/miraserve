@@ -26252,7 +26252,7 @@ mod root_read_policy_tests {
                     "spawned static task must execute in SharedInline mode outside nonblocking context"
                 );
 
-                // HEAD on unsuitable root stays in-task (0 spawns).
+                // HEAD on unsuitable root stays in-task (0 additional static task spawns).
                 let spawned_before_head = test_static_spawned_count();
                 let head_resp = {
                     let mut fut = std::pin::pin!(srv.serve_canonical(
@@ -26269,10 +26269,10 @@ mod root_read_policy_tests {
                 assert_eq!(
                     test_static_spawned_count(),
                     spawned_before_head,
-                    "HEAD on unsuitable root must stay in-task without spawning"
+                    "HEAD on unsuitable root must stay in-task without an additional static task spawn"
                 );
 
-                // Warm file-cache hit on unsuitable root stays in-task (0 spawns).
+                // Warm file-cache hit on unsuitable root stays in-task (0 additional static task spawns).
                 if fc.counters().fills() > 0 {
                     let spawned_before_hit = test_static_spawned_count();
                     let hit_resp = {
@@ -26294,7 +26294,7 @@ mod root_read_policy_tests {
                     assert_eq!(
                         test_static_spawned_count(),
                         spawned_before_hit,
-                        "file-cache hit on unsuitable root must stay in-task with 0 spawns"
+                        "file-cache hit on unsuitable root must stay in-task with 0 additional static task spawns"
                     );
                 }
                 Ok::<_, Box<dyn std::error::Error>>(())

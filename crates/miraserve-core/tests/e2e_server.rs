@@ -930,7 +930,7 @@ site "cap.example.test" {{
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
     // 2. `max-connections-per-ip 2` holds 2 active (non-idle) TLS connections from
-    //    127.0.0.1, drops the 3rd concurrent connection, and recovers immediately once 1 slot closes!
+    //    127.0.0.1, drops the 3rd concurrent connection, and accepts a new connection after one slot closes and the test waits 100 ms!
     //    (Idle keep-alive connections are instead eligible for oldest-idle eviction.)
     let mut h1_cfg = ClientConfig::builder_with_provider(build_crypto_provider(true))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -1790,8 +1790,7 @@ site "h3-limits.example.test" {{
     }
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-    // 4. Single TLS handshake deadline: a raw TCP peer that waits past 400ms
-    //    `tls-handshake` is closed promptly within one deadline (not 2x).
+    // 4. Check the stalled TCP read and the 900 ms elapsed-time threshold with `tls-handshake` set to 400 ms.
     let mut stalled_tcp = TcpStream::connect(target_addr).await?;
     let hs_start = std::time::Instant::now();
     let mut buf = [0_u8; 64];
@@ -1802,7 +1801,7 @@ site "h3-limits.example.test" {{
     .await;
     assert!(
         matches!(read_res, Ok(Ok(0) | Err(_))),
-        "stalled TLS peer must be closed by server at tls-handshake deadline, got {read_res:?}"
+        "expected EOF or a read error from the stalled TLS peer, got {read_res:?}"
     );
     assert!(
         hs_start.elapsed() < std::time::Duration::from_millis(900),

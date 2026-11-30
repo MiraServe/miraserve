@@ -2416,8 +2416,8 @@ fn established_client_ip_rejects_malformed_decisive_hops() -> Result<(), Box<dyn
 /// reverse-proxy client (`ReverseProxy` over TLS ALPN `h2`). Verify that:
 /// 1. A multi-chunk streaming request upload spanning both copied (`< 4096`) and chained
 ///    (`>= 4096`) chunks completes byte-for-byte over HTTP/2.
-/// 2. Cancelling an in-flight streaming upload cleans up on the upstream HTTP/2
-///    stream without poisoning the pooled connection for subsequent uploads.
+/// 2. After cancellation, the upstream observes a body error and a follow-up HTTP/2 upload
+///    through the same proxy completes byte-for-byte.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestResult {

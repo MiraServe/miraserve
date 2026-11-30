@@ -516,8 +516,7 @@ site "a2.example" {{
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn tenant_fifos_in_error_pages_and_wasm_do_not_stall_startup_or_sibling_sites() -> TestResult
-{
+async fn tenant_fifo_paths_check_startup_responses_and_reload() -> TestResult {
     use std::process::Command;
     use std::time::Duration;
 
@@ -624,14 +623,14 @@ site "wasm-fifo.example" {{
     assert_eq!(s_ok, StatusCode::OK);
     assert_eq!(b_ok, "healthy-sibling-ok");
 
-    // Both FIFO error-page sites return built-in 404 without stalling.
+    // Both FIFO error-page sites return built-in 404.
     for host in ["rel-fifo.example", "abs-fifo.example"] {
         let (s_404, b_404) = tokio::time::timeout(
             Duration::from_secs(3),
             https_get(https_addr, &connector, host, "/missing"),
         )
         .await
-        .map_err(|_| format!("request to {host} stalled on FIFO"))??;
+        .map_err(|_| format!("timed out waiting for the response from {host}"))??;
         assert_eq!(s_404, StatusCode::NOT_FOUND, "{host}");
         assert!(
             b_404.contains("404") || b_404.contains("Not Found"),
@@ -639,13 +638,13 @@ site "wasm-fifo.example" {{
         );
     }
 
-    // Live request directly targeting the FIFO inside docroot ALSO returns 404 without stalling!
+    // Live request directly targeting the FIFO inside docroot ALSO returns 404!
     let (s_direct, _) = tokio::time::timeout(
         Duration::from_secs(3),
         https_get(https_addr, &connector, "rel-fifo.example", "/404.html"),
     )
     .await
-    .map_err(|_| "direct static request to FIFO stalled")??;
+    .map_err(|_| "timed out waiting for the direct FIFO-path response")??;
     assert_eq!(s_direct, StatusCode::NOT_FOUND);
 
     // FIFO WASM plugin route fails isolated with 503 Service Unavailable.
@@ -654,7 +653,7 @@ site "wasm-fifo.example" {{
         https_get(https_addr, &connector, "wasm-fifo.example", "/plugin/run"),
     )
     .await
-    .map_err(|_| "WASM FIFO route stalled")??;
+    .map_err(|_| "timed out waiting for the WASM route response")??;
     assert_eq!(s_wasm, StatusCode::SERVICE_UNAVAILABLE);
 
     // Check the five-second timeout for reloading the FIFO configuration.
@@ -664,7 +663,7 @@ site "wasm-fifo.example" {{
     });
     let (server, reload_res) = tokio::time::timeout(Duration::from_secs(5), reload_handle)
         .await
-        .map_err(|_| "reload stalled on tenant FIFO")??;
+        .map_err(|_| "timed out waiting for the FIFO configuration reload")??;
     assert!(reload_res.is_ok(), "reload failed: {reload_res:?}");
 
     server.shutdown().await;

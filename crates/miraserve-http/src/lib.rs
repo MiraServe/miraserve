@@ -612,7 +612,7 @@ pub struct PreparedReload {
     settings: Arc<RuntimeHttpSettings>,
 }
 
-/// Lock-free, hot-reloadable HTTP request engine shared across H1, H2, and H3 listeners.
+/// Hot-reloadable HTTP request engine shared across H1, H2, and H3 listeners.
 #[derive(Debug)]
 pub struct HttpEngine {
     router: ArcSwap<CompiledRouter>,

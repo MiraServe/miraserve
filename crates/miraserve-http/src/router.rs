@@ -1,5 +1,5 @@
 //! Virtual-host (`Host` / `:authority`) and route matcher compiling [`Config`] into
-//! lock-free runtime handlers (`StaticServer`, `ReverseProxy`, `FastCgiClient`, `McpGateway`,
+//! runtime handlers (`StaticServer`, `ReverseProxy`, `FastCgiClient`, `McpGateway`,
 //! `ReleaseStore`, `BotAuthGuard`, GCRA rate limiters, and `SitePresetGuard` WAF presets).
 
 use std::borrow::Cow;
@@ -8914,7 +8914,7 @@ enum ProxyCompressPath {
     BufferedUnsaturated,
     /// Unknown-length incremental streaming path (`StreamCompressor`): can produce `{br, gzip}`.
     Streamed,
-    /// Known-length path at blocking-pool saturation (permits and waiter byte budget full):
+    /// Known-length path at blocking-pool saturation (all permits are busy and the waiter reservation would exceed the byte budget):
     /// sheds compression when `identity` is acceptable; otherwise falls back to incremental
     /// `YieldingStreamingCompressedBody` over `{br, gzip}`.
     Saturated,
@@ -13408,7 +13408,7 @@ site "h1only.test" {{
         Ok(())
     }
 
-    /// At compression saturation (all permits busy AND waiter byte budget full):
+    /// At compression saturation (all permits are busy and the waiter reservation would exceed the byte budget):
     /// - When `identity` is excluded (`identity;q=0` or `*;q=0`) and `br`/`gzip` is accepted
     ///   (including across multiple `Accept-Encoding` field lines or via positive wildcard `*;q>0`),
     ///   MiraServe compresses via `YieldingStreamingCompressedBody` over the buffered body;

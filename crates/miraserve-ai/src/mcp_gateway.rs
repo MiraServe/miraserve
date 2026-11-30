@@ -1809,7 +1809,7 @@ fn filter_tools_list_sse(gateway: &McpGateway, sse_text: &str) -> Result<Vec<u8>
 
 /// Streaming SSE response body wrapper that filters `tools/list` events incrementally on GET
 /// Streamable HTTP SSE stream resumptions, stripping a leading UTF-8 BOM
-/// and supporting `\r\n`, `\n`, and bare `\r\r` terminators without stalling.
+/// and supporting `\r\n`, `\n`, and bare `\r\r` terminators.
 struct SseToolsFilterBody {
     inner: ProxyBody,
     allow_tools: Vec<String>,
@@ -1837,9 +1837,8 @@ impl SseToolsFilterBody {
     /// `\r\n`, `\n`, or bare `\r`).
     ///
     /// Returns `(end_offset, ended_with_bare_trailing_cr)`. When a blank line ends at the end of
-    /// `buf` with a bare `\r` (e.g. `data: {...}\r\r` or `data: {...}\r\n\r`), the event is
-    /// emitted immediately and `ended_with_bare_trailing_cr == true` tells the caller
-    /// to consume a single following `\n` if the next chunk completes a split `\r\n`.
+    /// `buf` with a bare `\r`, the flag tells the caller to consume a following `\n` if it
+    /// completes a split `\r\n`.
     fn find_complete_event_end(buf: &[u8]) -> Option<(usize, bool)> {
         let mut i = 0_usize;
         let mut line_start = 0_usize;
@@ -1849,8 +1848,6 @@ impl SseToolsFilterBody {
                     let line_empty = i == line_start;
                     if i + 1 == buf.len() {
                         if line_empty {
-                            // Blank line completed by bare `\r` (e.g. `data: {...}\r\r` or
-                            // `data: {...}\r\n\r`): emit immediately without stalling.
                             return Some((i + 1, true));
                         }
                         // Ambiguous trailing `\r` after non-empty line (could be `\r\n` split

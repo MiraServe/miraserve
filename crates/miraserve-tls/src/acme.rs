@@ -1743,9 +1743,7 @@ impl VerifiedPrivateDir {
             use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
             use rustix::io::Errno;
 
-            // Include `O_NONBLOCK` so a stale FIFO with no writer returns
-            // immediately and is rejected by the `fstat` regular-file check instead of blocking
-            // startup or reload.
+            // Open with `O_NONBLOCK` and check the descriptor type with `fstat`.
             let file_fd = match openat(
                 &self.fd,
                 file_name,

@@ -847,7 +847,7 @@ site "proxy.workers.test" {{
     Ok(())
 }
 
-/// Large static files (> 256 KiB) streamed over real TLS + HTTP/1.1 and HTTP/2 on per-core
+/// Large static files (> 256 KiB) streamed over real TLS + HTTP/1.1 and HTTP/2 on
 /// worker loops (`workers 2`): full GET, large non-zero `Range` (positional, no seek), and `HEAD`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]

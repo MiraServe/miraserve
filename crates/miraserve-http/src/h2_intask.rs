@@ -1886,7 +1886,7 @@ mod tests {
             }
         });
 
-        // Let A reach full burst saturation first, failing promptly if the producer exits early or
+        // Let A reach full burst saturation first, failing if the producer exits early or
         // times out instead of spinning indefinitely.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_total.load(Ordering::Relaxed) < 96 {

@@ -1889,7 +1889,7 @@ async fn mcp_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -> Tes
     Ok(())
 }
 
-/// Checks a bare-CR SSE event before upstream release and a split event boundary afterward.
+/// Checks a bare-CR SSE event before upstream release and the second event after release.
 #[tokio::test]
 async fn mcp_get_sse_emits_bare_cr_cr_event_before_upstream_release() -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

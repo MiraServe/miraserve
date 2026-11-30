@@ -221,7 +221,7 @@ site "ws.example" {{
     let n2 = tokio::time::timeout(Duration::from_secs(1), ws_io.read(&mut buf)).await??;
     assert_eq!(buf.get(..n2), Some(b"during-drain".as_slice()));
 
-    // Closing the WebSocket cleanly lets graceful shutdown finish immediately (well before 3s!).
+    // Close the WebSocket and check the one-second elapsed-time threshold.
     let close_started = Instant::now();
     ws_io.shutdown().await?;
     drop(ws_io);
@@ -229,7 +229,7 @@ site "ws.example" {{
     tokio::time::timeout(Duration::from_secs(1), &mut shutdown_handle).await??;
     assert!(
         close_started.elapsed() < Duration::from_secs(1),
-        "shutdown should finish right after the last upgraded WebSocket closes"
+        "WebSocket close and shutdown reached or exceeded one second"
     );
     assert!(
         shutdown_started.elapsed() >= Duration::from_millis(240),

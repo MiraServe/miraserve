@@ -391,7 +391,7 @@ async fn connection_dropped_by_backend_is_replayed_only_when_enabled_and_not_for
 
 /// Checks a POST against a mock FastCGI listener that starts after a delay.
 #[tokio::test]
-async fn refused_connection_is_retried_for_every_method() -> TestResult {
+async fn post_succeeds_with_a_delayed_fastcgi_listener() -> TestResult {
     // Reserve and release a port for the delayed listener.
     let probe = TcpListener::bind("127.0.0.1:0").await?;
     let addr = probe.local_addr()?;
@@ -431,7 +431,7 @@ async fn refused_connection_is_retried_for_every_method() -> TestResult {
     let resp = client
         .execute(&request)
         .await
-        .map_err(|err| format!("a refused connection must be retried: {err}"))?;
+        .map_err(|err| format!("POST to the delayed FastCGI listener failed: {err}"))?;
     assert_eq!(resp.status(), StatusCode::OK);
     backend.await??;
     Ok(())

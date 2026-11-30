@@ -1729,10 +1729,10 @@ async fn published_credentials_count_for_other_configurations() -> TestResult {
 }
 
 /// `try-files` on a site with no owner for the script index: a leftover `index.php` is not served and does
-/// not hide `index.html` either; with a PHP route it is the directory's index as before. The
+/// not hide `index.html` either; when another route owns the script index, the result is an internal rewrite to `/index.php`. The
 /// path in a query template is data and does not add parameters.
 #[tokio::test]
-async fn try_files_chooses_a_script_index_only_when_scripts_are_routed() -> TestResult {
+async fn try_files_rewrites_a_script_index_when_another_route_owns_it() -> TestResult {
     let tmp = TempDir::new("routed-idx")?;
     fs::write(tmp.path.join("index.php"), b"<?php echo 'left over';")?;
     fs::write(tmp.path.join("index.html"), b"HTML INDEX")?;

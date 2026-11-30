@@ -254,9 +254,7 @@ site "app.example.test" {{
     Ok(())
 }
 
-/// `WriteGuardedIo` terminates slow-reader peers (both 0 B/s stalled peers at
-/// `response_write_idle` and back-pressured 64 B/s trickle readers below `min_response_rate_bps`)
-/// while never killing quiet SSE streams that write immediately without socket backpressure!
+/// Checks write timeouts for the stalled and trickle readers and the bytes received by the SSE reader.
 #[tokio::test]
 async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestResult {
     use std::time::Duration;
@@ -318,8 +316,7 @@ async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestRes
     );
     assert!(dead_started.elapsed() < Duration::from_secs(2));
 
-    // 3. Quiet SSE stream (writes 32 bytes every 100ms, well past `rate_grace = 60ms`, into a
-    //    fast reader with zero socket backpressure) MUST succeed cleanly!
+    // 3. Write four SSE messages, flushing each and sleeping 90 ms between loop iterations.
     let (mut sse_client, sse_server) = tokio::io::duplex(4_096);
     let mut guarded_sse =
         miraserve_http::WriteGuardedIo::new(sse_server, Duration::from_millis(120), 100_000)

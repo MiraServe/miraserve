@@ -2837,7 +2837,7 @@ server {
 /// Checks errors and elapsed time for direct and included FIFO imports.
 #[cfg(unix)]
 #[test]
-fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
+fn direct_and_included_fifo_imports_return_io_errors() -> TestResult {
     let dir = std::env::temp_dir().join(format!("miraserve-mig-fifo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let conf_d = dir.join("conf.d");
@@ -2854,7 +2854,7 @@ fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
     let direct_res = miraserve_migrate::migrate_file(&direct_fifo, SourceFormat::Nginx);
     assert!(
         t0.elapsed() < std::time::Duration::from_secs(2),
-        "direct FIFO import must not hang"
+        "direct FIFO import reached or exceeded two seconds"
     );
     assert!(
         matches!(direct_res, Err(miraserve_migrate::MigrateError::Io { .. })),
@@ -2870,7 +2870,7 @@ fn fifo_rejected_without_hanging_on_direct_import_and_include() -> TestResult {
     let inc_res = miraserve_migrate::migrate_file(&main_conf, SourceFormat::Nginx);
     assert!(
         t1.elapsed() < std::time::Duration::from_secs(2),
-        "included FIFO must not hang"
+        "included FIFO import reached or exceeded two seconds"
     );
     assert!(
         matches!(

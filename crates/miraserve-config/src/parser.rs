@@ -4147,7 +4147,7 @@ impl<'a> ParserCtx<'a> {
                 "E007",
                 "'workers' must be between 1 and 256".to_owned(),
                 Some(entry.span()),
-                Some("example: workers \"auto\" (one event loop per core)"),
+                Some("example: workers \"auto\" (choose the worker count from available parallelism)"),
             );
             return None;
         }

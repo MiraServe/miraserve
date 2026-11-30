@@ -14,11 +14,12 @@
 //!   drop reports remain) or transfers ownership directly to a freshly scheduled replacement
 //!   drainer. An unstarted token
 //!   handles ownership in `DrainerToken::drop`.
-//! - **Bounded memory with drop-oldest overflow:** queued items are bounded by both record count
+//! - **Bounded queue:** queued items are bounded by both record count
 //!   and approximate byte size (excluding allocator overhead and the drainer's single local batch
-//!   of up to 64 items). Overflow evicts oldest queued items, increments the queue's monotonic
-//!   drop counter, and emits a rate-limited drop summary from the drainer thread (obeying the
-//!   configured interval uniformly, including when the queue empties).
+//!   of up to 64 items). An oversized incoming item is dropped. Otherwise, overflow evicts the
+//!   oldest queued items. Each drop increments the queue's monotonic drop counter, and the drainer
+//!   emits a rate-limited drop summary (obeying the configured interval uniformly, including when
+//!   the queue empties).
 //! - **Caller-measured shutdown drain:** [`OffloadLogQueue::flush_until_blocking`] and
 //!   [`OffloadLogQueue::flush_until_async`] measure one deadline from the caller, skip spawning
 //!   a blocking-pool waiter when already drained, count both queued items and items currently held
@@ -222,8 +223,7 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
         }
     }
 
-    /// Enqueues `item` (dropping oldest queued items if the byte or record bound would be
-    /// exceeded) and schedules a single blocking-pool drainer if none is active.
+    /// Enqueues an item subject to the byte and record limits and schedules a drainer when needed.
     pub(crate) fn enqueue(self: &Arc<Self>, item: T) {
         let token = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

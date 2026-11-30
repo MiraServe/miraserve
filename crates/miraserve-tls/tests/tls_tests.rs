@@ -444,8 +444,7 @@ async fn keyd_accepts_an_authenticated_connection_with_idle_peers() -> TestResul
         miraserve_tls::KeydEndpoint::Unix(_) => return Err("expected LoopbackTcp".into()),
     };
 
-    // Open 15 stalled unauthenticated TCP peers that never reply to the HMAC challenge,
-    // leaving 1 pre-auth slot free while verifying main pool isn't exhausted.
+    // Connect 15 idle TCP peers before loading the remote keys.
     let mut stalled = Vec::new();
     for _ in 0..15 {
         stalled.push(tokio::net::TcpStream::connect(bound_addr).await?);
@@ -567,9 +566,7 @@ async fn keyd_unix_group_peer_policy_sets_0660_socket_and_serves_signing() -> Te
     Ok(())
 }
 
-/// Verifies ARI zero-delay due + Retry-After floor, in-memory cert avoiding re-order
-/// on persist failure, that the ACME loop wakes on reload notification, and a burst of
-/// 32 concurrent TCP keyd handshakes + persistent connection reuse under pre-auth load.
+/// Checks ARI scheduling, renewal after removing the disk cache, wakeup on reload notification and TCP keyd signing.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
@@ -596,8 +593,8 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
         "Retry-After floor must be at least 60s"
     );
 
-    // 2. In-memory ACME cert prevents re-ordering when disk files vanish,
-    //    and `run_renewal_loop_with_domains_and_notify` wakes on reload notification.
+    // 2. Check the renewal decision after removing the disk cache.
+    //    `run_renewal_loop_with_domains_and_notify` wakes on reload notification.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -636,7 +633,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
     std::fs::remove_dir_all(manager.certs_dir())?;
     assert!(
         !manager.needs_renewal("cached.example.com"),
-        "live in-memory ACME cert must prevent re-ordering when disk cache is missing"
+        "expected the in-memory certificate to remain current after removing the disk cache"
     );
     let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let poll_count_ref = Arc::clone(&poll_count);
@@ -680,8 +677,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
     let _ = loop_handle.await;
     let _ = std::fs::remove_dir_all(&acme_dir);
 
-    // 3. Burst of 32 concurrent TCP keyd signing requests AND persistent connection reuse
-    //    surviving 20 silent local unauthenticated TCP peers.
+    // 3. Start 32 signing requests with fresh clients.
     let (ck, _) = generate_dev_certificate(&["burst.example.test".to_owned()], &provider)?;
     let mut store = miraserve_tls::KeydKeyStore::new();
     store.insert_certified_key("burst", vec!["burst.example.test".to_owned()], true, ck)?;
@@ -726,8 +722,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
         assert!(!sig.is_empty());
     }
 
-    // 3b. Warm pooled worker client keeps signing cleanly even while 20 silent unauthenticated
-    //     local TCP peers occupy pre-auth slots!
+    // 3b. Sign with a clone of the warmed client after attempting 20 idle TCP connections.
     let warm_client = miraserve_tls::KeydClient::with_auth_secret(endpoint, *secret);
     let warm_c1 = warm_client.clone();
     let msg1 = cv_msg.clone();
@@ -2223,9 +2218,8 @@ fn acme_cache_rejects_stale_fifo_while_loading_valid_cache() -> TestResult {
     }
 
     // Arm an independent OS watchdog thread around each probe.
-    // If an open blocks, the watchdog fires after 2s, sets
-    // `blocked = true`, and opens the FIFO write end with `O_WRONLY | O_NONBLOCK` to unblock the
-    // stuck reader so the test fails deterministically instead of hanging shutdown.
+    // After a two-second timeout, set `blocked` and attempt a nonblocking writer open every 20 ms
+    // until the probe finishes.
     let run_with_fifo_watchdog = |fifo: &std::path::Path, f: &mut dyn FnMut()| -> bool {
         use std::sync::atomic::{AtomicBool, Ordering};
         let blocked = Arc::new(AtomicBool::new(false));
