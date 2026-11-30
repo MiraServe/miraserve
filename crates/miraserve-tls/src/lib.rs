@@ -5,6 +5,7 @@
 pub mod acme;
 pub mod cert;
 pub mod ech;
+pub mod key_storage;
 pub mod keyd;
 pub mod resolver;
 
@@ -34,6 +35,14 @@ pub use cert::{
     inspect_cert_pem, load_certified_key_from_files, load_certified_key_from_pem,
 };
 pub use ech::{EchKeyEntry, EchPublicSnapshot, EchRotationManager, format_dns_https_record};
+pub use key_storage::{
+    EarlyProcessIdentity, EnforcedLoadedPair, EnforcedSlotFailure, EnforcedSlotOutcome,
+    KeyStorageMode, KeyStorageProcessContext, KeyStorageReason, MAX_ENFORCED_PEM_BYTES,
+    ProcessIdentityReport, SandboxUserStatus, SocketPolicyReport, StorageProfile, TargetOs,
+    WorkerUidComparison, check_enforce_platform_and_euid, check_keyd_process_identity,
+    current_target_os, finish_keyd_process_identity, is_enforce_supported_os,
+    load_certified_key_enforced, not_checked_on_os,
+};
 pub use keyd::{
     KEYD_AUTH_SECRET_ENV, KeydCertDescriptor, KeydClient, KeydEndpoint, KeydKeyStore, KeydServer,
     KeydUnixPeerPolicy, RemoteKeyBundle, RemoteSigningKey, RunningKeyd, generate_keyd_auth_secret,

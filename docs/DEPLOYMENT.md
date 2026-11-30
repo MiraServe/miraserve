@@ -166,6 +166,54 @@ sudo systemctl enable --now miraserve.service
 
 > **Optional Loopback TCP Mode:** On platforms without Unix socket `SO_PEERCRED` or across containers sharing a network namespace, run `miraserve keyd` directly with `--socket tcp://127.0.0.1:9444 --config /etc/miraserve/conf/miraserve.kdl --auth-secret-file /etc/miraserve/auth/keyd.secret`, or generate systemd units with `miraserve service generate --target systemd-keyd --keyd-socket tcp://127.0.0.1:9444 --user miraserve-keyd --auth-secret-file /etc/miraserve/auth/keyd.secret` (and `--target systemd --split-keyd --auth-secret-file /etc/miraserve/auth/keyd.secret` for the worker, which passes `--keyd-auth-secret-file` to `miraserve run` and `miraserve check --fs`). The auth secret file holds UTF-8 text encoding a 32-byte HMAC-SHA256 secret (standard Base64 or 64 hex digits; parsed by `load_keyd_auth_secret_file` / `parse_keyd_auth_secret` in `crates/miraserve-tls/src/keyd.rs`). The generated loopback-TCP unit sets `PrivateNetwork=no`, `RestrictAddressFamilies=AF_INET AF_INET6`, `UMask=0077`, and `SupplementaryGroups=miraserve`. Because two different users read the secret file (`miraserve-keyd` and `miraserve`), a `0600` file cannot work: create it as `0640 root:miraserve`, keep it outside every document root, and never make it world-readable.
 
+#### Key-Storage Check (`--key-storage`, `--log-format`, `--check-storage`)
+
+By default, keyd uses the existing loader. To see how the configured keys would fare under enforcement, run `miraserve keyd --check-storage`. The key-storage option applies to `miraserve keyd`. Existing `miraserve check` reports and exit statuses are unchanged by this option.
+
+Run `miraserve keyd` under a dedicated non-root account. With `--key-storage enforce` on Linux, keyd checks each file-backed key and its immediate directory through opened descriptors before loading the pair. It checks their observed owner and modes, the key’s single link, filesystem and mount identity, the directory’s access and default ACLs, the file’s access ACL, the key-path ancestors, and the distinct immediate certificate directory. It reads both PEM inputs from the checked descriptors.
+
+On macOS, `--key-storage enforce` walks path components without following symlinks (descending through `/private/etc` and `/private/var` for the root `etc` and `var` links), checks opened directory and regular-file descriptors for observed owner and exact modes on the key and its immediate directory (`0400`/`0600` file, `0500`/`0700` directory), key-path ancestor owner and directories without group or other write permission, one hard link, same device, and distinct immediate certificate directory and file, and reads both PEM inputs from the checked descriptors. Verify Darwin ACLs, filesystem type, and mounts separately.
+
+On Windows, use compat mode. Enforce is unavailable. Verify key permissions, Windows ACLs, owner SIDs, and service account separation separately. On other unsupported platforms, use compat mode on this platform; enforce is unavailable.
+
+Pass `--log-format text` (default) or `--log-format json` to select the format for enforce-mode key-storage records (enforce refusals and enforce summaries) while keeping existing daemon logs on their original streams.
+
+`miraserve keyd --check-storage` uses the startup enforcement loader without binding the keyd endpoint. It reports a process or configuration failure, or the results for the candidate slots, on stdout (`--format text` by default, or `--format json`) while writing ancillary warnings to stderr. Run it with the deployed service settings before enabling enforcement.
+
+The example below reproduces the packaged Unix unit’s settings in a transient unit. Check the effective unit and all drop-ins. Use its binary, root, working directory, identity, groups, mount restrictions, credentials, environment, endpoint and complete key-selection arguments. An unprefixed `ExecStartPre=` runs with the unit’s configured execution settings. Each result describes the checking process and the files it opened at that time. Startup repeats enforcement. Install a gating precheck only on an explicitly enforced service.
+
+```bash
+sudo systemd-run --wait --pipe --collect --quiet \
+  -p User=miraserve-keyd -p Group=miraserve-keyd -p SupplementaryGroups=miraserve \
+  -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes \
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes \
+  -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes \
+  -p RestrictNamespaces=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes \
+  -p LockPersonality=yes -p MemoryDenyWriteExecute=yes -p SystemCallArchitectures=native \
+  -p CapabilityBoundingSet= -p AmbientCapabilities= -p NoNewPrivileges=yes \
+  -p ReadOnlyPaths=/etc/miraserve -p ReadWritePaths=-/run/miraserve-keyd -p UMask=0027 \
+  /usr/bin/miraserve keyd --check-storage \
+    --socket /run/miraserve-keyd/keyd.sock \
+    --config /etc/miraserve/conf/miraserve.kdl \
+    --allow-peer-user miraserve
+```
+
+#### Rotating Keys and Recovering Split-Daemon Services
+
+Rotate keys during a controlled maintenance interval. Restart keyd, verify readiness, then restart the worker and verify its live certificates.
+
+For a split service using enforcement, follow these steps. For a compat service, use the same maintenance hold, restart, live verification and recovery steps. A storage preflight is optional for compat.
+
+1. **Stage a complete generation.** Write the replacement keys and public chains to new immutable paths in their respective directories. Preserve the active files. Stage the candidate KDL at its intended configuration directory, retain the last-good KDL and service arguments, and record the expected public chain for each affected hostname and default certificate.
+2. **Check candidates.** For an enforced service, run `miraserve keyd --check-storage` with the candidate inputs and keyd service settings. Run `miraserve check --fs --strict` with the worker’s deployed check arguments, including `--acme-dir`, `--keyd-auth-secret-file` and warning allowlist where applicable, against the candidate KDL. For split mode, this worker check contacts the currently running endpoint. Proceed after the applicable checks pass. For an enforced deployment, confirm that the effective keyd `ExecStart` includes `--key-storage enforce`.
+3. **Take the node out of service.** Hold external traffic off the affected listeners, including QUIC where enabled. Wait for in-progress handshakes to drain and stop the worker. Keep a local verification path available and keep the traffic hold until the intended live result is verified. Atomically install the candidate KDL at the path the services actually use. Activate changed unit arguments with the service manager (`systemctl daemon-reload`) before restarting.
+4. **Restart keyd and wait for readiness.** Restart the keyd service. Within a bounded maintenance deadline, confirm that the intended service is running and repeat the split worker’s `miraserve check --fs --strict` with the worker’s deployed arguments against the activated config until it succeeds. On timeout or a persistent validation error, enter recovery.
+5. **Start and verify the worker.** Start the worker under its deployed unit. Against this node, perform a fresh, non-resumed handshake for each affected SNI and default selection. Compare the served leaf and chain with the staged public material. Include sites affected by reordering, removal or default inheritance. Check the intended site response. Return traffic and retire superseded files after verification succeeds.
+6. **Recover both services together.** Keep the traffic hold in place. For an ordinary rollback, stop the worker, restore the complete last-good inputs and arguments, activate changed unit arguments with the service manager before restarting, repeat the applicable checks, restart and probe keyd, then start and verify the worker. If restoring service with keyd down, restore approved inputs, perform the available offline checks, restart keyd, then require the worker’s live `check --fs --strict` before starting the worker. For revocation, keep the affected service withdrawn until a replacement or removal configuration passes the same checks. Use only material approved for continued service.
+
+A worker reload remains an available alternative for an operator who has established that the running worker can reach the replacement socket and all required paths under its startup grants. Require a committed acknowledgement for the intended KDL, no outstanding restart requirement, the expected quarantine result, and the same live verification. If acknowledgement is lost, keep traffic withdrawn and verify the active configuration and served certificates. The simpler packaged procedure above avoids depending on that distinction. Traffic control, immutable publication, selecting the expected chain, rollback eligibility and any termination of established or resumable sessions belong to the operator.
+
 ### 2.3a Hosting-Panel Layout (many sites under `/home`, added without restart)
 
 Two defaults fit a single-site server and need changing when a panel manages many accounts:

@@ -551,6 +551,62 @@ impl KeydKeyStore {
         self.insert_certified_key_with_policy(key_id, hosts, is_default, ck, allow_tls12)
     }
 
+    /// Loads a PEM certificate and private key pair through enforced descriptor checks and
+    /// registers it in the daemon vault with an explicit per-key `allow_tls12` policy.
+    ///
+    /// # Errors
+    /// Returns [`crate::EnforcedSlotFailure`] if descriptor verification, bounded single-descriptor
+    /// reading, PEM parsing, key matching, or signature-scheme policy insertion fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_pem_pair_enforced_with_policy(
+        &mut self,
+        key_id: impl Into<String>,
+        hosts: Vec<String>,
+        is_default: bool,
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        allow_tls12: bool,
+        ctx: &crate::KeyStorageProcessContext,
+    ) -> Result<crate::EnforcedSlotOutcome, crate::EnforcedSlotFailure> {
+        let provider = build_crypto_provider(true);
+        let loaded = crate::load_certified_key_enforced(
+            cert_path.as_ref(),
+            key_path.as_ref(),
+            &provider,
+            ctx,
+        )?;
+        self.insert_enforced_loaded_pair(key_id, hosts, is_default, loaded, allow_tls12)
+    }
+
+    pub(crate) fn insert_enforced_loaded_pair(
+        &mut self,
+        key_id: impl Into<String>,
+        hosts: Vec<String>,
+        is_default: bool,
+        mut loaded: crate::EnforcedLoadedPair,
+        allow_tls12: bool,
+    ) -> Result<crate::EnforcedSlotOutcome, crate::EnforcedSlotFailure> {
+        if self
+            .insert_certified_key_with_policy(
+                key_id,
+                hosts,
+                is_default,
+                loaded.certified_key,
+                allow_tls12,
+            )
+            .is_err()
+        {
+            return Err(crate::EnforcedSlotFailure {
+                reason: crate::KeyStorageReason::KeyNoSupportedSchemes,
+                profile: Some(loaded.outcome.profile),
+                checks_completed: loaded.outcome.checks_completed,
+                not_checked_on_this_platform: loaded.outcome.not_checked_on_this_platform,
+            });
+        }
+        loaded.outcome.checks_completed.push("scheme_policy");
+        Ok(loaded.outcome)
+    }
+
     /// Returns the number of loaded signing keys.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -876,7 +932,6 @@ impl KeydServer {
     ///
     /// # Errors
     /// Returns [`TlsError`] if `LoopbackTcp` lacks an auth secret or socket binding fails.
-    #[allow(clippy::too_many_lines)]
     pub async fn start_with_options(
         endpoint: KeydEndpoint,
         store: KeydKeyStore,
@@ -884,7 +939,35 @@ impl KeydServer {
         auth_secret: Option<Zeroizing<[u8; 32]>>,
         unix_peer_policy: KeydUnixPeerPolicy,
     ) -> Result<RunningKeyd, TlsError> {
+        Self::start_with_options_and_socket_display(
+            endpoint,
+            store,
+            allow_tls12_signing,
+            auth_secret,
+            unix_peer_policy,
+            None,
+        )
+        .await
+    }
+
+    /// Starts a `miraserve-keyd` signing daemon with explicit authentication secret, Unix peer
+    /// authorization policy, and an optional display override for the Unix socket path in the
+    /// listening log record.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if `LoopbackTcp` lacks an auth secret or socket binding fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start_with_options_and_socket_display(
+        endpoint: KeydEndpoint,
+        store: KeydKeyStore,
+        allow_tls12_signing: bool,
+        auth_secret: Option<Zeroizing<[u8; 32]>>,
+        unix_peer_policy: KeydUnixPeerPolicy,
+        unix_socket_display: Option<String>,
+    ) -> Result<RunningKeyd, TlsError> {
         let _ = unix_peer_policy;
+        #[cfg(not(unix))]
+        let _ = unix_socket_display;
         let store = Arc::new(store);
         let signatures_served = Arc::new(AtomicU64::new(0));
         let conn_sem = Arc::new(Semaphore::new(MAX_KEYD_CONNECTIONS));
@@ -1066,15 +1149,27 @@ impl KeydServer {
                     return Err(TlsError::Io { path, source });
                 }
 
-                info!(
-                    socket = %path.display(),
-                    uid = expected_user_id,
-                    gid = expected_group_id,
-                    policy = ?unix_peer_policy,
-                    mode = format_args!("{socket_mode:04o}"),
-                    keys = store.len(),
-                    "miraserve-keyd listening (Unix socket + kernel peer_cred check)"
-                );
+                if let Some(socket_display) = unix_socket_display.as_deref() {
+                    info!(
+                        socket = %socket_display,
+                        uid = expected_user_id,
+                        gid = expected_group_id,
+                        policy = ?unix_peer_policy,
+                        mode = format_args!("{socket_mode:04o}"),
+                        keys = store.len(),
+                        "miraserve-keyd listening (Unix socket + kernel peer_cred check)"
+                    );
+                } else {
+                    info!(
+                        socket = %path.display(),
+                        uid = expected_user_id,
+                        gid = expected_group_id,
+                        policy = ?unix_peer_policy,
+                        mode = format_args!("{socket_mode:04o}"),
+                        keys = store.len(),
+                        "miraserve-keyd listening (Unix socket + kernel peer_cred check)"
+                    );
+                }
 
                 let secret_arc = auth_secret.as_ref().map(|s| Arc::new(s.clone()));
                 let counter = Arc::clone(&signatures_served);
