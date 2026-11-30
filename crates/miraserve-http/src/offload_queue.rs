@@ -14,9 +14,8 @@
 //!   drop reports remain) or transfers ownership directly to a freshly scheduled replacement
 //!   drainer. An unstarted token
 //!   handles ownership in `DrainerToken::drop`.
-//! - **Bounded queue:** queued items are bounded by both record count
-//!   and approximate byte size (excluding allocator overhead and the drainer's single local batch
-//!   of up to 64 items). An oversized incoming item is dropped. Otherwise, overflow evicts the
+//! - **Bounded queue:** Normal enqueue applies record and approximate byte limits to the waiting
+//!   queue. An oversized incoming item is dropped. Otherwise, overflow evicts the
 //!   oldest queued items. Each drop increments the queue's monotonic drop counter, and the drainer
 //!   emits a rate-limited drop summary (obeying the configured interval uniformly, including when
 //!   the queue empties).
@@ -32,11 +31,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Process-wide approximate cap on bytes buffered per off-thread log queue (1 MiB, excluding
-/// allocator overhead and the drainer's single local batch of up to 64 records).
+/// Approximate byte limit used for normal enqueue.
 pub(crate) const MAX_OFFLOADED_LOG_BYTES: usize = 1024 * 1024;
 
-/// Process-wide cap on queued records per off-thread log queue.
+/// Record limit used for normal enqueue.
 pub(crate) const MAX_OFFLOADED_LOG_RECORDS: usize = 4_096;
 
 /// Minimum interval between stderr drop-report summaries from a drainer thread.
@@ -647,8 +645,7 @@ pub fn write_or_offload_diagnostic_line(bytes: &[u8], sink: &DiagnosticLogSink) 
     }
 }
 
-/// Returns how many runtime diagnostic log lines were dropped because the bounded off-thread
-/// diagnostic queue (1 MiB / 4,096 records) overflowed.
+/// Counts records rejected or evicted by the queue's admission limits.
 #[must_use]
 pub fn offloaded_diagnostic_log_dropped() -> u64 {
     OFFLOAD_DIAGNOSTIC_LOG_QUEUE.dropped_total()

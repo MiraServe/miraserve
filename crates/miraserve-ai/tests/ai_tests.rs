@@ -1296,7 +1296,7 @@ async fn mcp_precision_sse_timeout_kidless_jwks_and_metadata() -> TestResult {
         gateway.handle_with_outcome(sse_hang_req, None, "https"),
     )
     .await
-    .map_err(|_| "SSE tools/list hung past tools_list_timeout")?;
+    .map_err(|_| "test timed out waiting for the SSE tools/list response")?;
     assert!(blocked);
     assert_eq!(sse_timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
 

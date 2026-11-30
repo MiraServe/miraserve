@@ -2801,10 +2801,8 @@ mod worker_pool_tests {
             2,
         )?);
 
-        // Keep both current-thread runtimes actively polling while alternating turns via bounded
-        // mpsc channels: if either worker exits early or panics, its sender drops and closes the
-        // peer's receiver immediately (and every wait is additionally bounded by a timeout), so a
-        // failure on either turn can never hang the test.
+        // Alternate the two worker runtimes through bounded channels. Each receive for a peer
+        // hand-off has a five-second timeout.
         let (w0_to_w1_tx, w0_to_w1_rx) = tokio::sync::mpsc::channel::<usize>(1);
         let (w1_to_w0_tx, w1_to_w0_rx) = tokio::sync::mpsc::channel::<usize>(1);
         let spawn_alternating_worker =

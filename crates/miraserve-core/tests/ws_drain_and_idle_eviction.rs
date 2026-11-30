@@ -1,7 +1,5 @@
 //! Live end-to-end tests for WebSocket graceful drain and idle keep-alive eviction:
-//! - Upgraded WebSocket tunnels are counted in graceful drain (kept open and exchanging data
-//!   during `graceful-drain` instead of cut immediately on shutdown, exiting cleanly when closed
-//!   or when `graceful-drain` elapses).
+//! - Check a WebSocket echo during shutdown and shutdown elapsed time with an upgrade left open.
 //! - Per-IP connection cap evicts the address's oldest idle keep-alive connection instead of
 //!   locking that address out of sibling sites and the plaintext HTTP redirect listener, while
 //!   still rejecting new connections when all slots are actively busy.
@@ -214,7 +212,7 @@ site "ws.example" {{
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
         !shutdown_handle.is_finished(),
-        "shutdown must NOT cut active upgraded WebSocket immediately before graceful-drain"
+        "shutdown finished before the during-drain echo check"
     );
 
     ws_io.write_all(b"during-drain").await?;
@@ -233,11 +231,10 @@ site "ws.example" {{
     );
     assert!(
         shutdown_started.elapsed() >= Duration::from_millis(240),
-        "shutdown must have waited for the open WebSocket"
+        "elapsed time since starting shutdown was below 240 ms"
     );
 
-    // Second check: an unclosed WebSocket is cleanly force-closed once graceful-drain expires
-    // (never hanging server shutdown indefinitely).
+    // Leave the second WebSocket open and measure server shutdown.
     let tls_port2 = reserve_free_port()?;
     let kdl2 = format!(
         r#"
@@ -301,7 +298,7 @@ site "ws.example" {{
     tokio::time::timeout(Duration::from_secs(2), server2.shutdown()).await?;
     assert!(
         t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_secs(1),
-        "shutdown must wait ~graceful-drain (250ms) and then force-close open WebSockets cleanly, elapsed={:?}",
+        "expected shutdown elapsed time of at least 200 ms and less than one second, got {:?}",
         t0.elapsed()
     );
 

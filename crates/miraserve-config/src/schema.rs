@@ -54,11 +54,10 @@ pub struct ServerConfig {
 
 /// How HTTPS connections over TCP are run (`workers` in `server`).
 ///
-/// `Shared` is one multi-thread runtime whose threads pass connections between them. The
-/// other two run one event loop per worker thread, each with its own listening socket
-/// (`SO_REUSEPORT`); a connection stays on the thread that accepted it.
-/// That is Linux only; other systems use `Shared` whatever is set. A
-/// change takes effect when the server is restarted, not on reload.
+/// `Shared` is one multi-thread runtime whose threads pass connections between them. On Linux with
+/// in-process signing, `Auto` and `Count` run one event loop per worker thread. Other systems and
+/// split-daemon signing use `Shared`. A change takes effect when the server is restarted, not on
+/// reload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Workers {
@@ -1536,7 +1535,7 @@ pub struct McpGatewayConfig {
 pub enum StreamingFlushMode {
     /// Set `X-Accel-Buffering: no` on forwarded non-upgrade responses.
     Immediate,
-    /// Standard buffered forwarding.
+    /// Leave `X-Accel-Buffering` unchanged by the flush policy.
     Buffered,
 }
 

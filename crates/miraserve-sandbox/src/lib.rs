@@ -2932,8 +2932,7 @@ pub fn verify_privilege_state_with_expected(
     }
 }
 
-/// Maximum time permitted for an NSS helper subprocess (`/usr/bin/id` or `/usr/bin/getent`)
-/// before killing it so a hung LDAP/SSSD daemon does not stall startup.
+/// Polling timeout for an NSS helper subprocess.
 #[cfg(unix)]
 const NSS_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -3550,10 +3549,8 @@ pub fn find_unsafe_docroots_with_secret_files(
     violations
 }
 
-/// Runs an external helper command with a strict wall-clock timeout, killing and reaping the
-/// child process if it hangs (e.g. a wedged LDAP/SSSD lookup).
-///
-/// Returns `Some(stdout_string)` only if the process exits with status `0` within `timeout`.
+/// Polls the child for exit. If it is still running when the deadline is checked, attempts to
+/// kill and reap it. Returns UTF-8 stdout on successful exit.
 #[must_use]
 pub fn run_command_stdout_with_timeout(
     program: &str,

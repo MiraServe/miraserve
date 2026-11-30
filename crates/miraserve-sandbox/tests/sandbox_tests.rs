@@ -668,8 +668,7 @@ site "safe.example.test" {{ root "{}"; }}
         policy.warnings
     );
 
-    // Bounded subprocess timeout kills hung commands and returns fast, while quick
-    // `/usr/bin/id -u` succeeds cleanly on Unix.
+    // Check a numeric UID from `id -u` and the timeout result for `sleep 10`.
     #[cfg(unix)]
     {
         // Run `/usr/bin/id -u` up to 3 attempts and record each attempt's elapsed duration for
@@ -709,10 +708,7 @@ site "safe.example.test" {{ root "{}"; }}
             &["10"],
             std::time::Duration::from_millis(120),
         );
-        assert!(
-            timed_out.is_none(),
-            "hung subprocess must return None on timeout"
-        );
+        assert!(timed_out.is_none(), "expected None for the sleep command");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "command helper reached or exceeded two seconds (elapsed={:?})",

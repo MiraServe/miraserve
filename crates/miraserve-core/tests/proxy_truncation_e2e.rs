@@ -813,7 +813,7 @@ async fn run_truncation_case(
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         assert!(
                             !remaining.is_zero(),
-                            "{case_tag}: H1 client hung reading truncated body (received {} bytes)",
+                            "{case_tag}: H1 truncated-body read deadline reached (received {} bytes)",
                             received.len()
                         );
                         match tokio::time::timeout(remaining, body.frame()).await {
@@ -951,7 +951,7 @@ async fn run_truncation_case(
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         assert!(
                             !remaining.is_zero(),
-                            "{case_tag}: H2 client hung reading truncated stream (received {} bytes)",
+                            "{case_tag}: H2 truncated-body read deadline reached (received {} bytes)",
                             received.len()
                         );
                         match tokio::time::timeout(remaining, body.frame()).await {

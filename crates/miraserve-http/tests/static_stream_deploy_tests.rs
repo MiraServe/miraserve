@@ -358,9 +358,11 @@ async fn drain_h1_until_eof_or_len(
             Ok(Ok(0) | Err(_)) => return Ok(false),
             Ok(Ok(n)) => body.extend_from_slice(buf.get(..n).unwrap_or(&[])),
             Err(_) => {
-                return Err(
-                    format!("HTTP/1.1 hung at {} / {expected_len} bytes", body.len()).into(),
-                );
+                return Err(format!(
+                    "HTTP/1.1 read timed out at {} / {expected_len} bytes",
+                    body.len()
+                )
+                .into());
             }
         }
     }
@@ -1376,7 +1378,7 @@ async fn http1_write_guard_cuts_stalled_reader_on_large_streamed_file() -> TestR
         match tokio::time::timeout(rem, client.read(&mut buf)).await {
             Ok(Ok(0) | Err(_)) => break,
             Ok(Ok(n)) => drained.extend_from_slice(buf.get(..n).unwrap_or(&[])),
-            Err(_) => return Err("stalled HTTP/1.1 connection hung".into()),
+            Err(_) => return Err("timed out reading the stalled HTTP/1.1 connection".into()),
         }
     }
     assert!(

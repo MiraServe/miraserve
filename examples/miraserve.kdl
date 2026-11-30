@@ -22,7 +22,7 @@ server {
         seccomp "strict"
     }
 
-    // Choose the worker count from available parallelism instead of one shared runtime (Linux; takes effect on restart):
+    // Choose the worker count from available parallelism (Linux; takes effect on restart):
     // workers "auto"
 
     limits {

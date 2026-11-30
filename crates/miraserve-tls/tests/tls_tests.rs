@@ -566,7 +566,7 @@ async fn keyd_unix_group_peer_policy_sets_0660_socket_and_serves_signing() -> Te
     Ok(())
 }
 
-/// Checks ARI scheduling, renewal after removing the disk cache, wakeup on reload notification and TCP keyd signing.
+/// Checks ARI scheduling, the renewal decision after removing the disk cache, wakeup on reload notification and TCP keyd signing.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
@@ -618,7 +618,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
 
     // Seed a valid cert via `install_and_persist_certificate_pem` (exercising paired temp-file
     // persistence + live in-memory validity cache), verify `needs_renewal`
-    // is false, then remove the disk `certs/` directory (simulating disk persistence failure) and
+    // is false, then remove the disk `certs/` directory and
     // assert `needs_renewal` STILL returns false while the live in-memory cert is valid!
     let dev_pem = miraserve_tls::generate_dev_cert_pem(&["cached.example.com".to_owned()])?;
     let _ck = manager.install_and_persist_certificate_pem(
@@ -1520,9 +1520,8 @@ async fn acme_ari_bounded_concurrency_timeout_and_exponential_backoff() -> TestR
     Ok(())
 }
 
-/// Calling `KeydClient` Unix connect from a `current_thread` Tokio runtime
-/// must NEVER panic with nested-runtime error, and a stalled keyd socket must fail cleanly within
-/// the configured `io_timeout`.
+/// Checks a stalled Unix keyd probe with a 120 ms I/O timeout and a two-second elapsed-time
+/// threshold.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn keyd_current_thread_runtime_unix_connect_does_not_panic_and_enforces_timeout() -> TestResult
@@ -1561,11 +1560,11 @@ async fn keyd_current_thread_runtime_unix_connect_does_not_panic_and_enforces_ti
     let stall_res = client_stall.probe_access();
     assert!(
         stall_res.is_err(),
-        "stalled keyd listener must fail within io_timeout"
+        "expected the stalled keyd probe to fail"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "stalled keyd probe hung past io_timeout: {:?}",
+        "stalled keyd probe reached or exceeded two seconds: {:?}",
         started.elapsed()
     );
 
@@ -2260,7 +2259,7 @@ fn acme_cache_rejects_stale_fifo_while_loading_valid_cache() -> TestResult {
     });
     assert!(
         !cache_blocked,
-        "ACME cache reader blocked on stale FIFO until watchdog intervened"
+        "two-second watchdog expired during the ACME cache probe"
     );
     assert!(
         fifo_needs_renew,
@@ -2276,8 +2275,7 @@ fn acme_cache_rejects_stale_fifo_while_loading_valid_cache() -> TestResult {
         "ordinary cached certificate must still load alongside a stale FIFO"
     );
 
-    // Run `load_or_create_account` on a fresh runtime inside the watchdog-monitored closure so
-    // even a synchronous pre-await blocking `open` is deterministically unblocked and caught.
+    // Run `load_or_create_account` on a fresh runtime inside the watchdog-monitored closure.
     let mgr_acct = Arc::clone(&mgr);
     let mut acct_is_err = false;
     let acct_blocked = run_with_fifo_watchdog(&fifo_acct, &mut || {
@@ -2290,7 +2288,7 @@ fn acme_cache_rejects_stale_fifo_while_loading_valid_cache() -> TestResult {
     });
     assert!(
         !acct_blocked,
-        "ACME account loader blocked on stale FIFO until watchdog intervened"
+        "two-second watchdog expired during the ACME account probe"
     );
     assert!(acct_is_err, "expected an error for the FIFO account path");
 

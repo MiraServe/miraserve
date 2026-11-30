@@ -1819,8 +1819,7 @@ pub fn test_access_log_sink_override_guard(
     TestAccessLogSinkOverrideGuard { prev }
 }
 
-/// Returns how many offloaded in-task HTTP/2 interrupted access-log records were dropped because
-/// the bounded off-connection-task queue (approximate 1 MiB / 4,096 records) overflowed.
+/// Counts records rejected or evicted by the queue's admission limits.
 #[must_use]
 pub fn offloaded_access_log_dropped() -> u64 {
     OFFLOAD_ACCESS_LOG_QUEUE.dropped_total()

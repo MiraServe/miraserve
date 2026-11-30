@@ -930,7 +930,7 @@ site "cap.example.test" {{
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
     // 2. `max-connections-per-ip 2` holds 2 active (non-idle) TLS connections from
-    //    127.0.0.1, drops the 3rd concurrent connection, and accepts a new connection after one slot closes and the test waits 100 ms!
+    //    127.0.0.1, checks that the third TLS handshake does not succeed within two seconds, and accepts a new connection after one slot closes and the test waits 100 ms!
     //    (Idle keep-alive connections are instead eligible for oldest-idle eviction.)
     let mut h1_cfg = ClientConfig::builder_with_provider(build_crypto_provider(true))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -950,7 +950,7 @@ site "cap.example.test" {{
         held_active_conns.push(tls);
     }
 
-    // 3rd concurrent connection from the same 127.0.0.1 IP MUST be dropped by per-IP cap!
+    // Attempt a third TLS handshake while the first two connections are held.
     let tcp3 = TcpStream::connect(tcp_target).await?;
     let third_tls = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -960,7 +960,7 @@ site "cap.example.test" {{
     .await;
     assert!(
         !matches!(third_tls, Ok(Ok(_))),
-        "3rd concurrent connection from 127.0.0.1 must be rejected by max-connections-per-ip 2 when active slots are full"
+        "third TLS handshake unexpectedly succeeded while two connections were held"
     );
 
     // Close 1 held active connection -> slot releases -> new connection succeeds with 200 OK!
@@ -1606,7 +1606,7 @@ site "h3-limits.example.test" {{
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(3), trunc_stream.recv_data())
             .await
-            .map_err(|_| "HTTP/3 client hung waiting on truncated stream")?
+            .map_err(|_| "timed out waiting for HTTP/3 truncated-stream data")?
         {
             Ok(Some(mut chunk)) => {
                 use bytes::Buf as _;
@@ -1801,11 +1801,11 @@ site "h3-limits.example.test" {{
     .await;
     assert!(
         matches!(read_res, Ok(Ok(0) | Err(_))),
-        "expected EOF or a read error from the stalled TLS peer, got {read_res:?}"
+        "expected EOF or an error reading the stalled TCP connection, got {read_res:?}"
     );
     assert!(
         hs_start.elapsed() < std::time::Duration::from_millis(900),
-        "TLS handshake deadline took too long: {:?}",
+        "stalled TCP read reached or exceeded 900 ms: {:?}",
         hs_start.elapsed()
     );
 

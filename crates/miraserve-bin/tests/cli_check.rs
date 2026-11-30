@@ -8658,8 +8658,9 @@ fn service_generate_keyd_spaced_filename_matches_packaged_unit_and_fifo_config_d
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let status =
-            exited.ok_or("service generate --print-writable-set blocked on FIFO --config")?;
+        let status = exited.ok_or(
+            "timed out waiting for service generate --print-writable-set with FIFO --config",
+        )?;
         assert!(
             status.success(),
             "FIFO --config should succeed without reading it"

@@ -333,11 +333,10 @@ site "order.h2it.test" {{
     })
 }
 
-/// A slow upstream on stream 1 must not delay sibling static or fast-upstream streams on the same
-/// real TCP + TLS 1.3 HTTP/2 connection.
+/// Sibling responses complete before the slow upstream is released.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_slow_upstream_does_not_delay_sibling_streams() -> TestResult {
+fn h2_tls_siblings_complete_before_slow_upstream_release() -> TestResult {
     run_h2_tls_current_thread(async {
         let _mode = enter_in_task_h2_test_mode();
         let tmp = TempDir::new("slow-up")?;
@@ -957,8 +956,7 @@ site "fair.h2it.test" {{
             }
         });
 
-        // Wait until A has completed at least one saturated 80-stream burst, failing if the
-        // producer exits early.
+        // Wait for 80 successful response-body completions from connection A.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_done.load(Ordering::Relaxed) < 80 {
             if load_a.is_finished() {
@@ -1179,19 +1177,19 @@ site "wasm.h2it.test" {{
     })
 }
 
-/// On Linux with non-blocking static capability, a stream on a suitable (`atime_free`) root whose
-/// static lookup, small-file read, or nested-mount `mount_id` mismatch hits the blocking-pool path
-/// must not stall a warm sibling static stream on the SAME real TCP + TLS 1.3 HTTP/2 connection.
+/// On Linux with non-blocking static capability, for a stream on a suitable (`atime_free`) root whose
+/// static lookup, small-file read, or nested-mount `mount_id` mismatch hits the blocking-pool path,
+/// a warm sibling HEAD completes before the cold request is released.
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_cold_static_lookup_and_read_do_not_stall_sibling_stream() -> TestResult {
+fn h2_tls_warm_head_completes_before_cold_static_release() -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _kernel = miraserve_static::test_nowait_kernel_in_range_override_guard(Some(true));
         let support = miraserve_core::probe_nonblocking_static_support();
         if support != miraserve_core::NonblockingStaticSupport::Available {
             eprintln!(
-                "SKIP h2_tls_cold_static_lookup_and_read_do_not_stall_sibling_stream: host lacks non-blocking static support ({:?}: {})",
+                "SKIP h2_tls_warm_head_completes_before_cold_static_release: host lacks non-blocking static support ({:?}: {})",
                 support,
                 support.reason()
             );
@@ -1391,13 +1389,12 @@ site "cold.h2it.test" {{
 /// On one real TCP + TLS 1.3 HTTP/2 connection running in-task:
 /// - Rewritten/misclassified proxy streams (`/rw-buffered`, `/rw-streamed`) use the
 ///   non-blocking fallback (offloading 4 MiB buffered compression to the blocking pool and using
-///   `YieldingStreamingCompressedBody` for unknown-length streams) without stalling sibling static
-///   streams;
+///   `YieldingStreamingCompressedBody` for unknown-length streams);
 /// - Direct `reverse-proxy` streams (`/big-buffered`) run SPAWNED under per-request
 ///   dispatch (no worker pool hop) while sibling `/fast.txt` runs in-task.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_large_proxied_compression_does_not_stall_sibling_stream() -> TestResult {
+fn h2_tls_checks_buffered_and_streamed_proxy_compression_with_sibling_requests() -> TestResult {
     use std::io::Write as _;
     use tokio::io::AsyncWriteExt as _;
 
@@ -2224,13 +2221,13 @@ impl tracing::Subscriber for AccessLogEnableSubscriber {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
-/// An interrupted response mid-body (both upstream mid-body truncation via `finish_now` AND
+/// For an interrupted response mid-body (both upstream mid-body truncation via `finish_now` AND
 /// client `RST_STREAM` mid-body via `AccessLogBody::drop`) on an in-task HTTP/2 connection while
-/// the access-log sink is blocked MUST NOT delay sibling streams on the same connection, and the
-/// interrupted records are delivered once the sink unblocks.
+/// the access-log sink is blocked, sibling responses complete before the access-log sink is
+/// released, and the interrupted records are delivered once the sink unblocks.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_interrupted_access_log_does_not_stall_sibling_stream() -> TestResult {
+fn h2_tls_sibling_completes_before_access_log_sink_release() -> TestResult {
     use tokio::io::AsyncWriteExt as _;
 
     run_h2_tls_multi_thread(2, async {
@@ -2450,7 +2447,7 @@ site "log.h2it.test" {{
 /// warning line arrives once the sink unblocks.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn h2_tls_upstream_failure_diagnostic_does_not_stall_sibling_stream() -> TestResult {
+fn h2_tls_sibling_completes_before_diagnostic_sink_release() -> TestResult {
     run_h2_tls_multi_thread(2, async {
         let _mode = enter_in_task_h2_test_mode();
         let _ = tracing::subscriber::set_global_default(AccessLogEnableSubscriber);
@@ -2635,8 +2632,8 @@ site "diag.h2it.test" {{
 
 /// On an in-task HTTP/2 TLS connection serving an unsuitable (`relatime`) root:
 /// - `GET` spawns a `SharedInline` static task (without blocking-pool hop and without inheriting
-///   `NONBLOCKING_INLINE_CONTEXT`), so parking a slow `GET` does not stall sibling `HEAD`,
-///   `file-cache` hit, or `respond` streams on the same connection;
+///   `NONBLOCKING_INLINE_CONTEXT`); sibling HEAD, file-cache and respond requests complete before
+///   the GET is released;
 /// - `RST_STREAM` cancels the spawned static task via `AbortOnDrop`;
 /// - On a suitable (`atime_free`) root, the first `EOPNOTSUPP` latches `nowait_refused` so the
 ///   second `GET` skips `preadv2` completely (`0` syscall attempts) and spawns a `SharedInline`
@@ -3337,7 +3334,7 @@ site "forced.h2it.test" {{
 /// front-controller with a proxy fallback:
 /// - Static assets and extensioned `try-files` GET/HEAD run IN-TASK; direct proxy, extensionless
 ///   `try-files`, and `try-files` POST run SPAWNED (exact counters, zero hand-off mismatches);
-/// - Blocking upstream on a spawned proxy stream does not delay concurrent in-task static streams;
+/// - An in-task static response completes before the spawned proxy request is released;
 /// - Abrupt connection drop with an outstanding spawned proxy stream drops it cleanly (upstream
 ///   observes socket close; simultaneous abrupt drop of both kinds is verified by
 ///   `h2_intask::tests::per_request_handoff_routes_in_task_and_spawned_streams_on_one_connection`);

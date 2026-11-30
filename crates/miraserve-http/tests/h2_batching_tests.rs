@@ -1946,7 +1946,7 @@ async fn blocked_flush_error_write_zero_and_gated_shutdown_impl() -> TestResult 
             ctrl.set_flush_mode(FlushMode::Error(io::ErrorKind::BrokenPipe));
             let res = tokio::time::timeout(Duration::from_secs(5), server_task)
                 .await
-                .map_err(|_| "server task hung after flush error")??;
+                .map_err(|_| "timed out waiting for the server task after the flush error")??;
             assert!(
                 res.is_err(),
                 "flush BrokenPipe must terminate connection with error (vectored={vectored})"
@@ -1976,7 +1976,7 @@ async fn blocked_flush_error_write_zero_and_gated_shutdown_impl() -> TestResult 
             ctrl.push_client(&encode_request_headers(1, &Method::GET, "/wz", true));
             let res = tokio::time::timeout(Duration::from_secs(5), server_task)
                 .await
-                .map_err(|_| format!("server task hung on {mode:?}"))??;
+                .map_err(|_| format!("timed out waiting for the server task on {mode:?}"))??;
             assert!(
                 res.is_err(),
                 "{mode:?} must fail the connection (vectored={vectored})"
@@ -3769,7 +3769,7 @@ site "mixed.example.test" {{
         }
     })
     .await
-    .map_err(|_| "stopped Connection C hung instead of being cut by WriteGuardedIo")?;
+    .map_err(|_| "timed out waiting for connection C's response body")?;
     assert!(
         c_body_outcome.is_err() || c_body_outcome.is_ok_and(|len| len < large0.len()),
         "stopped Connection C must fail or end short"

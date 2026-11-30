@@ -2837,7 +2837,7 @@ server {
 /// Checks errors and elapsed time for direct and included FIFO imports.
 #[cfg(unix)]
 #[test]
-fn direct_and_included_fifo_imports_return_io_errors() -> TestResult {
+fn direct_and_included_fifo_imports_are_rejected() -> TestResult {
     let dir = std::env::temp_dir().join(format!("miraserve-mig-fifo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let conf_d = dir.join("conf.d");

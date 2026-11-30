@@ -6,7 +6,6 @@
 //! - the HTTP/1.1 connection is closed, or the HTTP/2 stream fails, within a short timeout (the
 //!   body ends early as in v0.1.3: hyper closes an HTTP/1.1 connection whose body is shorter than
 //!   its `Content-Length`, and an HTTP/2 client rejects a stream that ends short of it),
-//! - the transfer never hangs,
 //! - every byte in the surviving prefix (`0..TRUNCATED_LEN`) and on the follow-up request is an
 //!   exact byte of the file, and
 //! - received bytes are checked against the truncation fixture.
@@ -177,7 +176,7 @@ fn parse_content_length_from_head(head: &str) -> Option<usize> {
 }
 
 #[tokio::test]
-async fn in_place_truncation_over_tcp_http1_ends_short_and_closes_without_hanging() -> TestResult {
+async fn in_place_truncation_over_tcp_http1_ends_short_and_closes() -> TestResult {
     let root = std::env::temp_dir().join(format!(
         "miraserve-tcp-trunc-h1-{}-{}",
         std::process::id(),
@@ -225,7 +224,7 @@ async fn in_place_truncation_over_tcp_http1_ends_short_and_closes_without_hangin
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "HTTP/1.1 client hung after in-place truncation (received {} / {} bytes)",
+            "HTTP/1.1 read deadline reached after truncation (received {} / {} bytes)",
             body.len(),
             ORIGINAL_LEN
         );
@@ -240,7 +239,7 @@ async fn in_place_truncation_over_tcp_http1_ends_short_and_closes_without_hangin
             }
             Err(_) => {
                 return Err(format!(
-                    "HTTP/1.1 connection hung instead of closing after truncation (received {} bytes)",
+                    "timed out reading the truncated HTTP/1.1 response (received {} bytes)",
                     body.len()
                 )
                 .into());
@@ -278,8 +277,7 @@ async fn in_place_truncation_over_tcp_http1_ends_short_and_closes_without_hangin
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream_without_hanging()
--> TestResult {
+async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream() -> TestResult {
     let root = std::env::temp_dir().join(format!(
         "miraserve-tcp-trunc-h2-{}-{}",
         std::process::id(),
@@ -327,7 +325,7 @@ async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream_with
         .open(&file_path)?
         .set_len(u64::try_from(TRUNCATED_LEN)?)?;
 
-    // Drain DATA frames until stream reset / error; must not hang and must not finish cleanly.
+    // Drain DATA frames under the test deadline and check for a stream error.
     let mut body_stream = resp.into_body();
     let mut received = Vec::new();
     let mut saw_stream_reset_or_error = false;
@@ -336,7 +334,7 @@ async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream_with
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "HTTP/2 client hung after in-place truncation (received {} / {} bytes)",
+            "HTTP/2 read deadline reached after truncation (received {} / {} bytes)",
             received.len(),
             ORIGINAL_LEN
         );
@@ -359,7 +357,7 @@ async fn in_place_truncation_over_tcp_http2_ends_short_and_fails_the_stream_with
             }
             Err(_) => {
                 return Err(format!(
-                    "HTTP/2 stream hung instead of failing after truncation (received {} bytes)",
+                    "timed out reading the truncated HTTP/2 response (received {} bytes)",
                     received.len()
                 )
                 .into());

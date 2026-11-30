@@ -322,7 +322,7 @@ async fn bounded_body_times_out_an_idle_peer() -> TestResult {
         std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)),
     )
     .await
-    .map_err(|_| "BoundedBody hung indefinitely on stalled peer")?;
+    .map_err(|_| "test timed out waiting for a body frame from the stalled peer")?;
 
     assert!(matches!(
         res,
@@ -823,7 +823,7 @@ async fn header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestR
         std::future::poll_fn(|cx| Pin::new(&mut zero_rate_stall).poll_frame(cx)),
     )
     .await
-    .map_err(|_| "min_body_rate_bps=0 hung indefinitely instead of enforcing body_idle_timeout")?;
+    .map_err(|_| "test timed out waiting for a body frame with min_body_rate_bps=0")?;
     assert!(
         matches!(
             stalled,
@@ -1411,9 +1411,8 @@ fn rejects_c0_and_truncated_overlong_utf8_while_allowing_legacy_latin1() -> Test
     Ok(())
 }
 
-/// An upload that alternates active chunks (`~2x min_body_rate_bps`)
-/// with repeated stalls `< body_idle_timeout` replenishes pause credit via surplus bytes and
-/// completes all 10 cycles cleanly even when total cumulative stalls exceed `4x max_total_free_pause`.
+/// Checks that the upload completes eight cycles with 576 ms of scheduled pauses and a 160 ms
+/// pause budget.
 // Runs on tokio's paused clock: the 72 ms stall against an 80 ms idle gap leaves an 8 ms margin
 // that real sleeps cannot hold on a loaded or emulated machine (it failed there with the
 // minimum-rate error although the guard was right). Virtual time makes the timings exact.
@@ -1426,7 +1425,6 @@ async fn repeatedly_paused_upload_above_rate_survives_via_surplus_credit() -> Te
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
-        // 100:1 scaled workload (matching 20s @ 2048 B/s + 7.5s stall on 8s idle / 10s grace):
         // min_body_rate_bps=1024, grace=100ms, idle_gap=80ms (max_total_free_pause=160ms).
         // 8 cycles of [upload at ~2000 B/s for 200ms (21 x 20B every 10ms = 2 full 100ms windows,
         // rolling the window right before the stall!) -> stall 72ms (< 80ms)].

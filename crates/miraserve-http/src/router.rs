@@ -8914,9 +8914,9 @@ enum ProxyCompressPath {
     BufferedUnsaturated,
     /// Unknown-length incremental streaming path (`StreamCompressor`): can produce `{br, gzip}`.
     Streamed,
-    /// Known-length path at blocking-pool saturation (all permits are busy and the waiter reservation would exceed the byte budget):
-    /// sheds compression when `identity` is acceptable; otherwise falls back to incremental
-    /// `YieldingStreamingCompressedBody` over `{br, gzip}`.
+    /// Known-length path at blocking-pool saturation (all permits are busy and the waiter reservation would exceed the byte budget).
+    /// Uses incremental compression when identity is excluded and a streamable coding is selected.
+    /// Otherwise sends the original bytes.
     Saturated,
 }
 

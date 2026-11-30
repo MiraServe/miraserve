@@ -847,8 +847,8 @@ site "proxy.workers.test" {{
     Ok(())
 }
 
-/// Large static files (> 256 KiB) streamed over real TLS + HTTP/1.1 and HTTP/2 on
-/// worker loops (`workers 2`): full GET, large non-zero `Range` (positional, no seek), and `HEAD`.
+/// With `workers 2` configured, check full and range GETs over TLS with HTTP/1.1 and HTTP/2, and
+/// HEAD over HTTP/1.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn workers_stream_large_static_file_h1_and_h2_with_range_and_head() -> TestResult {
@@ -959,7 +959,7 @@ site "stream.workers.test" {{
     );
     assert_eq!(r_head.into_body().collect().await?.to_bytes(), Bytes::new());
 
-    // 2. HTTP/2 over TLS: concurrent full GET + large non-zero Range on worker loops.
+    // 2. HTTP/2 over TLS: concurrent full GET + large non-zero Range.
     let mut h2_cfg = ClientConfig::builder_with_provider(build_crypto_provider(true))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)

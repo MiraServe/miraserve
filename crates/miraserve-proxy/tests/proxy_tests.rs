@@ -833,7 +833,7 @@ async fn proxy_413_stalled_upload_timeout_and_separate_health_counters() -> Test
         stall_proxy.forward(stalled_req, None, "https"),
     )
     .await
-    .map_err(|_| "proxy hung indefinitely on stalled upstream during POST upload")?;
+    .map_err(|_| "test timed out waiting for POST forwarding")?;
     assert_eq!(stalled_resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         stall_proxy.pool().select().is_none(),
@@ -918,7 +918,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
     );
     let second = tokio::time::timeout(Duration::from_secs(2), body.frame())
         .await
-        .map_err(|_| "upstream response body hung past body_idle_timeout")?;
+        .map_err(|_| "test timed out waiting for the upstream body frame")?;
     assert!(
         matches!(second, Some(Err(_))),
         "expected idle timeout error on stalled upstream body, got {second:?}"
@@ -972,7 +972,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
         ),
     )
     .await
-    .map_err(|_| "GET TLS handshake hung past connect_timeout")?;
+    .map_err(|_| "test timed out waiting for GET forwarding")?;
     assert_eq!(get_resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1054,7 +1054,7 @@ async fn proxy_dead_backend_ejected_under_load_and_legacy_latin1_uri() -> TestRe
         proxy.forward(post_req, None, "https"),
     )
     .await
-    .map_err(|_| "POST against stalled TLS backend hung past connect_timeout")?;
+    .map_err(|_| "test timed out waiting for POST forwarding to the TLS backend")?;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         proxy.pool().select().is_none(),
@@ -1374,7 +1374,7 @@ async fn connect_stall_under_load_when_response_deadline_fires_first_ejects_back
         proxy.forward(post_req, None, "https"),
     )
     .await
-    .map_err(|_| "POST hung past response_deadline")?;
+    .map_err(|_| "test timed out waiting for the POST response")?;
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(
         proxy.pool().select().is_none(),

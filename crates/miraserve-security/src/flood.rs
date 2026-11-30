@@ -436,10 +436,6 @@ where
                         {
                             // Do not bill a discrete
                             // pause shorter than `body_idle_timeout` into the active rate window.
-                            // Uploads whose long-run throughput stays >= `min_body_rate_bps`
-                            // replenish pause credit via surplus bytes and survive indefinitely;
-                            // pause-and-trickle Slowloris peers earn insufficient surplus and still
-                            // exhaust `max_total_free_pause` (`2 * body_idle_timeout`).
                             self.total_free_pause_used = next_free_pause;
                             self.consecutive_pauses_without_quota = 1;
                             self.window_active_wait = Duration::ZERO;

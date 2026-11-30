@@ -1886,8 +1886,7 @@ mod tests {
             }
         });
 
-        // Let A reach full burst saturation first, failing if the producer exits early or
-        // times out instead of spinning indefinitely.
+        // Wait for 96 successful response-body completions from connection A.
         let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while a_total.load(Ordering::Relaxed) < 96 {
             if task_a.is_finished() {
@@ -2136,8 +2135,7 @@ mod tests {
             "spawned stream must NOT inherit non-blocking inline context"
         );
 
-        // 2. Blocking spawned stream does not delay in-task stream, and blocking in-task stream
-        //    does not delay spawned stream.
+        // 2. Complete a request on each dispatch path while holding a request on the other path.
         sender.ready().await?;
         let block_sp = sender.send_request(
             Request::builder()

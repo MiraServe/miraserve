@@ -256,13 +256,11 @@ site "app.example.test" {{
 
 /// Checks write timeouts for the stalled and trickle readers and the bytes received by the SSE reader.
 #[tokio::test]
-async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestResult {
+async fn write_guarded_io_checks_stalled_writes_and_sse_bytes() -> TestResult {
     use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
 
-    // 1. Back-pressured slow reader draining 64 bytes every 80ms (~800 B/s < 4096 B/s minimum)
-    //    MUST fail with TimedOut once it is behind by more than the allowance: `write-idle`
-    //    (400 ms) worth of data at the minimum rate, about 1.6 KiB, used up after ~0.5 s.
+    // 1. Sleep 80 ms before each read of up to 64 bytes. Check that the guarded write times out.
     let (mut client_read, server_write) = tokio::io::duplex(256);
     let mut guarded =
         miraserve_http::WriteGuardedIo::new(server_write, Duration::from_millis(400), 4_096)
@@ -294,17 +292,16 @@ async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestRes
     }
     assert!(
         got_timeout,
-        "slow trickle reader below min_response_rate_bps must fail with TimedOut"
+        "expected a write timeout with the trickle reader"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "slow reader took too long to terminate: {:?}",
+        "guarded writes reached or exceeded two seconds: {:?}",
         started.elapsed()
     );
     trickle_reader.abort();
 
-    // 2. Dead reader (0 B/s) with `min_response_rate_bps == 0` MUST still time out at
-    //    `response_write_idle` (150ms)!
+    // 2. Leave the reader idle and check the write timeout with a 150 ms write-idle setting.
     let (_dead_client, server_write2) = tokio::io::duplex(64);
     let mut guarded2 =
         miraserve_http::WriteGuardedIo::new(server_write2, Duration::from_millis(150), 0);
@@ -312,7 +309,7 @@ async fn write_guarded_io_kills_slow_reader_and_preserves_quiet_sse() -> TestRes
     let dead_res = guarded2.write_all(&[b'B'; 256]).await;
     assert!(
         matches!(dead_res, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
-        "0 B/s stalled reader must time out at response_write_idle, got {dead_res:?}"
+        "expected a write timeout with the idle reader, got {dead_res:?}"
     );
     assert!(dead_started.elapsed() < Duration::from_secs(2));
 
