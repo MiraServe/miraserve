@@ -289,9 +289,7 @@ fn init_access_log_capture() -> &'static std::sync::Mutex<Vec<String>> {
     lines
 }
 
-/// Shutdown with an open SSE response on a worker loop returns within `graceful_drain + 2s`,
-/// joins the worker loop thread, and emits the SSE access-log record BEFORE `shutdown()` returns
-/// (so it is always present before the CLI's final access-log flush).
+/// Check shutdown elapsed time, the recorded SSE access line and the remaining worker-loop count.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
@@ -409,18 +407,17 @@ site "sse.workers.test" {{
     server.shutdown().await;
     let elapsed = started.elapsed();
 
-    // Must wait through the 300ms drain and finish well within `graceful_drain + 2s` (2300ms).
+    // Check the 250 ms lower and 2,300 ms upper thresholds.
     assert!(
         elapsed >= std::time::Duration::from_millis(250),
-        "shutdown returned too early ({elapsed:?}) without honoring graceful_drain"
+        "shutdown elapsed time was below 250 ms ({elapsed:?})"
     );
     assert!(
         elapsed < std::time::Duration::from_millis(2_300),
         "shutdown reached or exceeded drain_deadline + 2s bound: {elapsed:?}"
     );
 
-    // The interrupted SSE access-log record MUST already be written synchronously BEFORE
-    // `shutdown()` returned (checked with zero delay before polling `/proc/self/task`).
+    // Check the recorded SSE access line after shutdown.
     let recorded = access_lines
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -429,14 +426,13 @@ site "sse.workers.test" {{
         recorded
             .iter()
             .any(|line| line.contains("/events") && line.contains("status=200")),
-        "expected SSE access line to be written before shutdown() returned, got: {recorded:?}"
+        "expected an SSE access line after shutdown, got: {recorded:?}"
     );
 
-    // Worker loop thread must have been joined and exited before `shutdown()` returned.
     assert_eq!(
         wait_for_zero_worker_loop_threads().await?,
         0,
-        "worker loop threads must be joined before shutdown() returns"
+        "expected zero worker-loop threads after polling"
     );
 
     drop(body);

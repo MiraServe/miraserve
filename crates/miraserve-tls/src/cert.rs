@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::TlsError;
 
-/// Maximum PEM file size loaded from disk (2 MiB) to guard against OOM.
+/// Maximum PEM file size loaded from disk (2 MiB).
 const MAX_PEM_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// PEM-encoded certificate chain and private key pair (zeroized on drop).

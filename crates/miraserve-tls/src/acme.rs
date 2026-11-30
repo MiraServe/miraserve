@@ -1159,7 +1159,7 @@ impl AcmeManager {
     }
 
     /// Background ACME v2 issuance & renewal supervisor loop with an explicit `reload_notify`
-    /// signal woken immediately on hot reload, RFC 9773 ARI triggering,
+    /// signal (wakes on reload notification), RFC 9773 ARI triggering,
     /// per-domain order cooldown + post-issuance ARI cooldown, and
     /// restart-resilient ARI account initialization.
     pub async fn run_renewal_loop_with_domains_and_notify<F>(

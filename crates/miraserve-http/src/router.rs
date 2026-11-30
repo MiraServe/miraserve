@@ -409,7 +409,7 @@ struct CompiledSite {
     /// extension (e.g. `index.php` with `route "*.php"`), so directory/extensionless paths on the
     /// default root are classified `StreamExec::Spawn`.
     default_static_has_script_index: bool,
-    /// Whether a FastCGI route runs a path (for the index of a directory under `try-files`).
+    /// Whether another route owns the script index path.
     runs_script: RunsScript,
     /// Per-site custom error page overrides and optional `401` sign-in URL.
     error_pages: SiteErrorPages,
@@ -2422,8 +2422,7 @@ impl CompiledRouter {
                 let migrated = req_ref.extensions().get::<crate::PeerMigrated>().is_some();
                 (effective, policy, migrated)
             };
-            // Only sites whose handlers re-check visitor policy need the address carried along
-            // (an extension costs an allocation per request).
+            // Only sites whose handlers re-check visitor policy need the address carried along.
             if site.rewrites.uses_client_ip()
                 && let Some(req_mut) = req_slot.as_mut()
             {
@@ -7341,9 +7340,8 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Runs a WASM plugin invocation on its own Tokio task (boxed out of the inline request future)
-/// so concurrent plugin invocations on one in-task HTTP/2 connection do not serialize on a single
-/// core. Note that Wasmtime's execution timeout starts at the spawned task's first poll.
+/// Runs a WASM plugin invocation on its own Tokio task (boxed out of the inline request future).
+/// Note that Wasmtime's execution timeout starts at the spawned task's first poll.
 async fn execute_wasm_spawned(
     runtime: Arc<WasmPluginRuntime>,
     buffered_req: Request<Bytes>,
@@ -8457,9 +8455,8 @@ pub fn test_proxy_compress_stats() -> (usize, usize) {
 
 /// Process-wide byte budget for buffered proxied responses waiting for one of the
 /// [`WORKER_LOOP_COMPRESS_JOBS`] (8) blocking-pool compression permits (32 MiB; combined with at
-/// most 8 × 4 MiB active jobs, total buffered compression memory stays capped at 64 MiB). When
-/// saturated, new waiting requests skip the wait and return the response uncompressed immediately
-/// (with `Vary: Accept-Encoding`).
+/// most 8 × 4 MiB active jobs, the combined budget for waiting and active input payloads is 64 MiB).
+/// If the waiter reservation fails, the caller selects the saturated response path.
 const WORKER_LOOP_COMPRESS_WAITER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 static WORKER_LOOP_COMPRESS_WAITER_BYTES: std::sync::atomic::AtomicUsize =
@@ -8586,8 +8583,7 @@ impl Drop for WaiterByteReservation {
 
 enum BufferedCompressOutcome {
     Compressed(Vec<u8>),
-    /// Waiter byte budget was saturated while permits were busy; return uncompressed immediately
-    /// with `Vary: Accept-Encoding`.
+    /// If the waiter reservation fails, the caller selects the saturated response path.
     BackpressureUncompressed,
     /// Compression failed or semaphore closed; return uncompressed as-is.
     Failed,
@@ -8602,9 +8598,8 @@ async fn compress_buffered_on_worker_pool(
 ) -> BufferedCompressOutcome {
     // Try an immediately available permit first (no waiter-budget charge). If all permits are
     // busy, charge `raw.len()` against the process-wide 32 MiB waiter byte budget and release the
-    // charge as soon as a permit is acquired or the waiting future is dropped. When the waiter
-    // budget is full, return uncompressed immediately rather than letting idle waiters accumulate
-    // unbounded heap buffers across concurrent HTTP/2 streams.
+    // charge as soon as a permit is acquired or the waiting future is dropped. If the waiter
+    // reservation fails, the caller selects the saturated response path.
     let sem = worker_compress_semaphore();
     let permit = if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
         permit
@@ -9115,7 +9110,7 @@ fn proxied_response_fails_instance_guards<B: http_body::Body>(
 }
 
 /// Compresses eligible proxied text/JSON/JS/CSS/SVG/XML responses on the fly using `zstd`, `br`,
-/// or `gzip` while preserving zero-buffer SSE/streaming routes,
+/// or `gzip` while preserving SSE/streaming routes,
 /// `no-transform`, integrity-protected responses (`Content-Digest` / `Repr-Digest` / `Digest`,
 /// RFC 9530 §2), pre-compressed upstreams, partial content, `HEAD`, and live unknown-length
 /// text streams (compressed incrementally chunk-by-chunk without delaying headers for EOF).
@@ -9232,8 +9227,7 @@ fn try_compress_proxied_response_sync(
     std::ops::ControlFlow::Continue((resp, decision, buffered_enc))
 }
 
-/// Async buffering + compression half of proxied-response compression, boxed out of
-/// `execute_route` so bypassed and streaming responses add no state to `pipeline_tracked`.
+/// Async buffering and compression for eligible known-length proxied responses.
 #[allow(clippy::too_many_lines)]
 async fn buffer_and_compress_proxied_response(
     resp: Response<PipeRespBody>,
@@ -12194,10 +12188,10 @@ site "acme.nb.test" {{
         Ok(())
     }
 
-    /// Buffered compression waiters consume frames before awaiting (no duplicate buffer),
-    /// bound waiter bytes via the waiter byte budget, fall back immediately to uncompressed with
-    /// `Vary: Accept-Encoding` when the waiter budget is saturated, and refund waiter bytes on
-    /// cancellation/drop.
+    /// Buffered compression waiters consume frames before waiting for a compression permit,
+    /// bound waiter bytes via the waiter byte budget, and refund waiter bytes on
+    /// cancellation/drop; check the uncompressed response for this identity-acceptable request
+    /// when the waiter budget is saturated.
     #[test]
     fn compression_waiter_drops_frames_and_bounds_waiter_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -12210,7 +12204,7 @@ site "acme.nb.test" {{
         let _ctx = miraserve_static::enter_nonblocking_inline_context();
         let permits = u32::try_from(super::WORKER_LOOP_COMPRESS_JOBS)?;
 
-        // Multi-frame 256 KiB payload (4 x 64 KiB) to exercise frame consumption before `.await`.
+        // Multi-frame 256 KiB payload (4 x 64 KiB) to exercise frame consumption before waiting for a compression permit.
         let payload = sample_payload(256 * 1024);
         let make_multi_frame_resp = |data: &Bytes| -> Response<HttpBody> {
             let chunks: VecDeque<Bytes> = (0..4)
@@ -12227,7 +12221,7 @@ site "acme.nb.test" {{
         };
 
         // Limit waiter bytes to 300 KiB: 1st 256 KiB waiter fits, 2nd 256 KiB waiter exceeds
-        // budget and must immediately fall back to uncompressed with `Vary: Accept-Encoding`.
+        // budget and must fall back to uncompressed with `Vary: Accept-Encoding`.
         let _budget_guard = super::test_compress_waiter_budget_override_guard(300 * 1024);
         rt.block_on(async {
             let all = Arc::clone(super::worker_compress_semaphore())
@@ -12249,7 +12243,7 @@ site "acme.nb.test" {{
             assert_eq!(
                 in_use_after_a,
                 256 * 1024,
-                "waiter budget must hold exactly one 256 KiB buffer (no duplicate)"
+                "waiter budget must record 256 KiB"
             );
 
             // Second 256 KiB request while permits are saturated: 512 KiB > 300 KiB budget ->

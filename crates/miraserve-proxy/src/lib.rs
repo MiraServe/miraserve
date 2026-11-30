@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Streaming reverse proxy pool with weighted load balancing, concurrent active HTTP health
-//! checks, zero-buffer SSE streaming (`streaming-flush "immediate"`), RFC 6455 HTTP/1.1
+//! checks, SSE streaming (`streaming-flush "immediate"`), RFC 6455 HTTP/1.1
 //! WebSocket upgrade tunneling, and upstream HTTPS / mTLS via `rustls` + `aws-lc-rs`.
 
 pub mod pool;
@@ -1100,7 +1100,7 @@ impl ReverseProxy {
         &self.pool
     }
 
-    /// Forwards an incoming HTTP request to a healthy upstream, preserving zero-buffer
+    /// Forwards an incoming HTTP request to a healthy upstream, preserving
     /// streaming for SSE / LLM responses, RFC 6455 HTTP/1.1 WebSocket upgrade tunneling,
     /// passive cooldown ejection, and automatic failover on connect errors when no request
     /// body bytes have been sent to the failed backend.
@@ -1891,7 +1891,7 @@ fn spawn_health_checker(
                             thread_id: std::thread::current().id(),
                         });
                         let code = resp.status();
-                        // Bounded body drain prevents OOM and still enables keep-alive reuse.
+                        // Collect the health-response body up to `MAX_HEALTH_BODY_DRAIN_BYTES`.
                         let _ = Limited::new(resp.into_body(), MAX_HEALTH_BODY_DRAIN_BYTES)
                             .collect()
                             .await;

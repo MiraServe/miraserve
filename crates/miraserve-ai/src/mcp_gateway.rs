@@ -175,7 +175,7 @@ impl McpGateway {
                 url: config.upstream.clone(),
                 weight: 1,
             }],
-            // MCP Streamable HTTP uses SSE streams, so flush chunks immediately.
+            // Select immediate streaming mode for MCP SSE responses.
             streaming_flush: StreamingFlushMode::Immediate,
             lb_policy: LoadBalancePolicy::RoundRobin,
             health_check: None,

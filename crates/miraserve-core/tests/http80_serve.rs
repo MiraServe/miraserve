@@ -1238,7 +1238,7 @@ site "serve.example.test" {{
         // DEFAULT_MAX_BAD_REQUESTS = 20; strikes must be counted ONCE per request:
         // - attempts 1..=20 MUST all succeed with 400 (fails if closed early / double-counted)
         // - attempt 21 MUST return 400 and immediately trigger v0.1.2's graceful close
-        // - without sending a 22nd request, the server MUST close the connection promptly
+        // - without sending a 22nd request, the server MUST close the connection
         //   (fails if closed later than v0.1.2's exact 21st-strike threshold).
         for attempt in 1..=21 {
             let req = Request::builder()

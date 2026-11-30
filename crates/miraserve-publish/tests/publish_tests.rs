@@ -812,7 +812,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
         "open() during slow (>60s) publish holding OS lock must NOT steal lock or delete staging"
     );
 
-    // Once the live writer drops its OS file handle (exit or crash), `open()` immediately sweeps orphans!
+    // Reopen the store after releasing the writer lock.
     drop(lock_file);
     let _after_unlock = ReleaseStore::open(AiPublishConfig {
         storage: storage.to_string_lossy().into_owned(),
@@ -827,7 +827,7 @@ fn key_rotation_invalidates_old_releases_and_readonly_open_preserves_concurrent_
     })?;
     assert!(
         !live_staging.exists(),
-        "orphaned staging directory should be swept immediately once OS lock is released"
+        "expected orphaned staging to be absent after reopening the store"
     );
 
     // 4. Real multi-threaded concurrency test: a live running publisher publishing multi-file

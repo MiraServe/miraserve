@@ -967,7 +967,7 @@ async fn run_arm_in_isolated_process(arm: &str, base: &Path, out_path: &Path) ->
 
     assert!(
         fcgi_hits.load(Ordering::Acquire) >= 4,
-        "{arm}: expected at least four mock FastCGI requests"
+        "{arm}: expected at least four connections to the mock FastCGI backend"
     );
     server_task.abort();
 

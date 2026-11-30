@@ -562,11 +562,7 @@ site "rw.example.test" {{
     Ok(())
 }
 
-/// A sibling whose own path an internal rewrite sends elsewhere is not served in the page's
-/// place; a file that is not converted keeps its validators with a Markdown `Accept`;
-/// `try-files` hands a script index on only when a FastCGI route runs that path, whatever its
-/// pattern. When the answer depends on a rule on a request header, neither the sibling nor
-/// what is served in its place is marked for a shared cache.
+/// Checks cache-control on Markdown responses selected by request-header rules.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn markdown_answers_chosen_by_header_rules_stay_private() -> TestResult {
@@ -831,9 +827,9 @@ site "rw.example.test" {{
         assert_eq!(again.status(), revalidated, "{path}");
     }
 
-    // /plain/index.php has no FastCGI route: the next index is served. /app/ is a try-files
-    // route and /app/* a FastCGI route (a prefix pattern); the route selects /app/index.php:
-    // the script index is handed to it (nothing listens there: 502 or 504).
+    // /plain/index.php has no FastCGI route: the next index is served. For `/app/`, the
+    // try-files route selects `/app/index.php`, which matches the `/app/*` FastCGI route. Check
+    // for a server error.
     let (status, _, body) = send(&s, Method::GET, "/plain/", &[]).await?;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "HTML INDEX"));
     let (status, _, body) = send(&s, Method::GET, "/app/", &[]).await?;

@@ -319,9 +319,8 @@ site "::1" {{
     Ok(())
 }
 
-/// Unknown-length proxied text streams do not buffer until EOF before returning
-/// headers. The client must receive response headers and the decoded first chunk
-/// while the upstream remains open, then receive subsequent chunks until EOF.
+/// Read the response headers and decode the first body frame before releasing the upstream gate.
+/// Then check the complete decoded body.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn unknown_length_proxied_text_stream_delivers_headers_and_first_chunk_before_eof()
@@ -436,7 +435,9 @@ site "logs.example.test" {{
         // Headers MUST return while upstream is still blocked on `gate`!
         let resp = tokio::time::timeout(Duration::from_secs(2), engine.handle_request(req, &ctx))
             .await
-            .map_err(|_| format!("headers delayed until EOF for Accept-Encoding: {accept_enc}"))?;
+            .map_err(|_| {
+                format!("timed out waiting for headers for Accept-Encoding: {accept_enc}")
+            })?;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -451,7 +452,7 @@ site "logs.example.test" {{
         let first_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
             .map_err(|_| {
-                format!("first chunk delayed until EOF for Accept-Encoding: {accept_enc}")
+                format!("timed out waiting for the first frame for Accept-Encoding: {accept_enc}")
             })?
             .ok_or("stream ended before first chunk")??
             .into_data()
@@ -473,7 +474,9 @@ site "logs.example.test" {{
         let mut all_wire = first_frame.to_vec();
         while let Some(next_frame) = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await
-            .map_err(|_| format!("stream hung after releasing gate ({accept_enc})"))?
+            .map_err(|_| {
+                format!("timed out waiting for the next frame after gate release ({accept_enc})")
+            })?
         {
             let frame = next_frame?;
             if let Some(data) = frame.data_ref() {

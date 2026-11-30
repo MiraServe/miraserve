@@ -1,5 +1,5 @@
 //! Live integration tests for `miraserve-proxy`: weighted load balancing, active health-check
-//! ejection & recovery, zero-buffer SSE streaming, and bidirectional HTTP Upgrade tunneling.
+//! ejection & recovery, SSE streaming, and bidirectional HTTP Upgrade tunneling.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -2416,7 +2416,7 @@ fn established_client_ip_rejects_malformed_decisive_hops() -> Result<(), Box<dyn
 /// reverse-proxy client (`ReverseProxy` over TLS ALPN `h2`). Verify that:
 /// 1. A multi-chunk streaming request upload spanning both copied (`< 4096`) and chained
 ///    (`>= 4096`) chunks completes byte-for-byte over HTTP/2.
-/// 2. Cancelling an in-flight streaming upload cleans up promptly on the upstream HTTP/2
+/// 2. Cancelling an in-flight streaming upload cleans up on the upstream HTTP/2
 ///    stream without poisoning the pooled connection for subsequent uploads.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -2615,7 +2615,7 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
 
     // 2. Cancelled streaming upload: start uploading, wait for upstream to receive the first
     //    chunk, then abort the proxy forward future and drop the body sender. Upstream must
-    //    promptly observe stream cancellation rather than hanging.
+    //    observe stream cancellation rather than hanging.
     let (cancel_tx, cancel_rx) = mpsc::channel(4);
     cancel_tx
         .send(Ok(Bytes::from(vec![0x77_u8; 1_024])))
@@ -2642,7 +2642,9 @@ async fn h2_upstream_upload_completes_and_cancelled_upload_cleans_up() -> TestRe
     drop(cancel_tx);
     tokio::time::timeout(Duration::from_secs(5), cancel_cleaned.notified())
         .await
-        .map_err(|_| "cancelled H2 upstream upload did not clean up promptly on upstream")?;
+        .map_err(
+            |_| "cancelled H2 upstream upload did not clean up within the test timeout on upstream",
+        )?;
 
     // 3. Follow-up upload on the same pooled H2 ReverseProxy still completes byte-for-byte intact.
     let expected_follow: Vec<u8> = (0_usize..2_048)

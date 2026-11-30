@@ -7,8 +7,7 @@ use miette::{Diagnostic, LabeledSpan, NamedSource, SourceSpan};
 use serde::Serialize;
 use thiserror::Error;
 
-/// Maximum config file size allowed when reading from disk (10 MiB) to defend against
-/// memory exhaustion (Threat Model T1).
+/// Maximum config file size allowed when reading from disk (10 MiB).
 pub const MAX_CONFIG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Severity level of a configuration diagnostic.

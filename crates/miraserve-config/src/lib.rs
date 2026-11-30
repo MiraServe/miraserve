@@ -5,7 +5,7 @@
 //! - `#![forbid(unsafe_code)]` with zero `unwrap`/`expect`/`panic` on untrusted KDL inputs.
 //! - Fail-closed schema parsing: unknown directives, unknown properties, and wrong types
 //!   always produce typed [`ConfigError::Validation`] diagnostics with exact source spans.
-//! - Enforces [`MAX_CONFIG_FILE_BYTES`] before loading files from disk to prevent OOM.
+//! - Enforces [`MAX_CONFIG_FILE_BYTES`] before loading files from disk.
 //! - Supports both KDL v2 (`#true`) and KDL v1 (`true`) syntax transparently.
 
 pub mod error;

@@ -1889,10 +1889,9 @@ async fn mcp_sse_filter_strips_leading_utf8_bom_on_post_and_get_streams() -> Tes
     Ok(())
 }
 
-/// A GET SSE event terminated by bare `\r\r` is filtered and emitted immediately without
-/// stalling waiting for more bytes, and a split `\r\n\r` + `\n` boundary does not corrupt the next event.
+/// Checks a bare-CR SSE event before upstream release and a split event boundary afterward.
 #[tokio::test]
-async fn mcp_get_sse_emits_bare_cr_cr_events_immediately_without_stalling() -> TestResult {
+async fn mcp_get_sse_emits_bare_cr_cr_event_before_upstream_release() -> TestResult {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1952,7 +1951,7 @@ async fn mcp_get_sse_emits_bare_cr_cr_events_immediately_without_stalling() -> T
     let mut body = resp.into_body();
     let frame1 = tokio::time::timeout(std::time::Duration::from_millis(500), body.frame())
         .await
-        .map_err(|_| "bare \\r\\r SSE event stalled instead of emitting immediately")?
+        .map_err(|_| "timed out waiting for the bare-CR SSE event")?
         .ok_or("unexpected EOF")??;
     let text1 = String::from_utf8(frame1.into_data().map_err(|_| "non-data")?.to_vec())?;
     assert!(text1.contains("read_file"), "got: {text1}");

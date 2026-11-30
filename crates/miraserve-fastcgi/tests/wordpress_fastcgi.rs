@@ -389,12 +389,10 @@ async fn connection_dropped_by_backend_is_replayed_only_when_enabled_and_not_for
     Ok(())
 }
 
-/// A connection that cannot be made at all never reached the backend, so it is tried once more
-/// for every method, also without `replay-safe-methods`: a POST that arrives while PHP-FPM is
-/// restarting its listener succeeds instead of failing with 502.
+/// Checks a POST against a mock FastCGI listener that starts after a delay.
 #[tokio::test]
 async fn refused_connection_is_retried_for_every_method() -> TestResult {
-    // Reserve a port, release it, and start the backend only after the first attempt failed.
+    // Reserve and release a port for the delayed listener.
     let probe = TcpListener::bind("127.0.0.1:0").await?;
     let addr = probe.local_addr()?;
     drop(probe);

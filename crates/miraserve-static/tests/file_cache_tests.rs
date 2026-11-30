@@ -926,7 +926,7 @@ async fn budget_exhaustion_slow_reader_retention_sweep_and_reload() -> TestResul
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
-async fn concurrent_fills_one_wins_none_blocks_and_long_keys_bypass() -> TestResult {
+async fn concurrent_fills_produce_one_entry_and_long_keys_bypass() -> TestResult {
     let root = temp_root("concurrent")?;
     let payload = b"concurrent-static-file-body".repeat(16);
     fs::write(root.join("hot.txt"), &payload)?;
@@ -1211,7 +1211,7 @@ async fn setters_on_cloned_server_allocate_fresh_namespace() -> TestResult {
         )
         .await;
     let TryFilesOutcome::Response(rp1) = out_p1 else {
-        return Err("expected dir-static-html when no route runs php".into());
+        return Err("expected dir-static-html when no route owns the script index".into());
     };
     assert_eq!(read_body(*rp1).await?, b"dir-static-html");
     assert_eq!(

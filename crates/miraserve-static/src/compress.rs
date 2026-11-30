@@ -194,8 +194,7 @@ pub(crate) fn accepted_encoding_mask(header_val: &str) -> u8 {
     mask
 }
 
-/// Returns `true` if a MIME content-type benefits from HTTP compression (explicitly excluding
-/// Server-Sent Events `text/event-stream`, which must stream immediately without buffering).
+/// Returns whether `mime` matches the compressible media types below.
 #[must_use]
 pub fn is_compressible_mime(mime: &str) -> bool {
     if mime == "text/event-stream" {

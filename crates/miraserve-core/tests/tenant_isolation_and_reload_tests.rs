@@ -512,10 +512,7 @@ site "a2.example" {{
     Ok(())
 }
 
-/// Tenant-owned FIFOs (`mkfifo`) configured as a confined relative error page, an
-/// absolute error page, or a `.wasm` plugin MUST NOT block startup or reload; nonblocking Unix
-/// opens immediately reject non-regular descriptors so broken sites fall back cleanly while
-/// healthy sibling sites keep serving `200 OK`.
+/// Checks startup, sibling responses and reload with FIFO error-page and WASM paths.
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 #[tokio::test]

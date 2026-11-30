@@ -1820,8 +1820,7 @@ pub fn test_access_log_sink_override_guard(
 }
 
 /// Returns how many offloaded in-task HTTP/2 interrupted access-log records were dropped because
-/// the bounded off-connection-task queue (approximate 1 MiB / 4,096 records) overflowed while
-/// the log sink was stalled.
+/// the bounded off-connection-task queue (approximate 1 MiB / 4,096 records) overflowed.
 #[must_use]
 pub fn offloaded_access_log_dropped() -> u64 {
     OFFLOAD_ACCESS_LOG_QUEUE.dropped_total()
@@ -1910,7 +1909,7 @@ fn report_offloaded_access_log_drops(dropped: u64) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "miraserve: dropped {dropped} interrupted HTTP/2 access-log record(s) while the access-log sink was stalled"
+        "miraserve: dropped {dropped} interrupted HTTP/2 access-log record(s)"
     );
 }
 
@@ -6028,7 +6027,7 @@ site "h2it.example.test" {{
     }
 
     /// Client `RST_STREAM` while an HTTP/2 stream future is pending drops the stream future
-    /// promptly (closing the upstream connection) and returns `ConnectionIdleState` to idle.
+    /// (closing the upstream connection) and returns `ConnectionIdleState` to idle.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn h2_intask_client_reset_while_pending_drops_future_and_zeroes_inflight()

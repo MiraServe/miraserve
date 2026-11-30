@@ -1728,7 +1728,7 @@ async fn published_credentials_count_for_other_configurations() -> TestResult {
     Ok(())
 }
 
-/// `try-files` on a site whose PHP no route runs: a leftover `index.php` is not served and does
+/// `try-files` on a site with no owner for the script index: a leftover `index.php` is not served and does
 /// not hide `index.html` either; with a PHP route it is the directory's index as before. The
 /// path in a query template is data and does not add parameters.
 #[tokio::test]
@@ -1769,7 +1769,9 @@ async fn try_files_chooses_a_script_index_only_when_scripts_are_routed() -> Test
             assert_eq!(&body[..], b"HTML INDEX");
         }
         TryFilesOutcome::InternalRewrite(target) => {
-            return Err(format!("no route runs PHP, yet rewritten to {target}").into());
+            return Err(
+                format!("no route owns the script index, yet rewritten to {target}").into(),
+            );
         }
     }
     assert!(matches!(

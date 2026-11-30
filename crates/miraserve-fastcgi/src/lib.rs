@@ -29,7 +29,7 @@ use crate::protocol::{
 /// Default FastCGI request execution timeout (30 seconds).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default maximum buffered FastCGI stdout response size (32 MiB) to prevent OOM.
+/// Default maximum buffered FastCGI stdout response size (32 MiB).
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Errors produced by [`FastCgiClient`].

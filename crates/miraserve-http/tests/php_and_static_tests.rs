@@ -185,7 +185,7 @@ site "php.example.test" {{
         "got:\n{body_plain}"
     );
 
-    // 3. Nonexistent scripts and `wordpress-hardened` PATH_INFO paths do not invoke the mock FastCGI backend.
+    // 3. Check that the three requests below return 404 and leave the mock FastCGI hit count unchanged.
     let hits_before_peer = hits.load(Ordering::Acquire);
     for peer in [
         "/uploads/photo.jpg/peer.php",

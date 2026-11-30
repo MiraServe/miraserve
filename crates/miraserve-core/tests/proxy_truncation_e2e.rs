@@ -899,11 +899,11 @@ async fn run_truncation_case(
                 matches!(reuse_res, Ok(Err(_))),
                 "{case_tag}: H1 connection must NOT be reusable after a truncated response (got {reuse_res:?})"
             );
-            // Underlying H1 connection task must terminate promptly.
+            // Underlying H1 connection task must terminate.
             let conn_done = tokio::time::timeout(IO_TIMEOUT, &mut cli.conn_task).await;
             assert!(
                 conn_done.is_ok(),
-                "{case_tag}: H1 connection task must close promptly after truncated response"
+                "{case_tag}: H1 connection task must close within the test timeout after truncated response"
             );
         }
         DownstreamProto::Http2 => {

@@ -1,6 +1,6 @@
 [package]
 name = "miraserve-proxy"
-description = "Streaming reverse proxy pool with health checks, immediate SSE flush, WebSocket upgrade, and upstream mTLS for MiraServe"
+description = "Streaming reverse proxy pool with health checks, SSE streaming, WebSocket upgrade, and upstream mTLS for MiraServe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

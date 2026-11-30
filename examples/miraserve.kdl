@@ -111,7 +111,7 @@ site "legacy-blog.example.com" {
     }
 }
 
-// 3. AI Infrastructure: MCP Security Gateway + Zero-Buffer LLM Streaming Proxy
+// 3. AI Infrastructure: MCP Security Gateway + LLM Streaming Proxy
 site "ai.example.com" {
     security-headers "strict"
 

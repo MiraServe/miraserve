@@ -341,7 +341,7 @@ impl Default for TimeoutsConfig {
     }
 }
 
-/// Hard protocol caps defending against HTTP/2 Rapid Reset, header floods, and OOM.
+/// Configured protocol limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LimitsConfig {
     /// Maximum total size of HTTP request headers.
@@ -1534,7 +1534,7 @@ pub struct McpGatewayConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StreamingFlushMode {
-    /// Flush chunks immediately (zero-buffer SSE / LLM token streaming).
+    /// Set `X-Accel-Buffering: no` on forwarded responses.
     Immediate,
     /// Standard buffered forwarding.
     Buffered,

@@ -3743,7 +3743,7 @@ site "mixed.example.test" {{
     );
     assert!(
         fast_elapsed < Duration::from_secs(2),
-        "unrelated fast Connection B must finish promptly while Connection A is backpressured (took {fast_elapsed:?})"
+        "Connection B reached or exceeded the two-second test threshold while Connection A was backpressured (took {fast_elapsed:?})"
     );
 
     // Now verify all 8 mixed large + small responses on slow steady Connection A finish intact.
@@ -3761,7 +3761,7 @@ site "mixed.example.test" {{
         slow_started.elapsed()
     );
 
-    // Stopped Connection C must be cut promptly by WriteGuardedIo without disturbing B.
+    // Stopped Connection C must be cut by WriteGuardedIo without disturbing B.
     let c_body_outcome = tokio::time::timeout(Duration::from_secs(4), async {
         match c_req.await {
             Ok(resp) => resp.into_body().collect().await.map(|c| c.to_bytes().len()),

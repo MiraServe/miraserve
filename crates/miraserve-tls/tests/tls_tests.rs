@@ -459,8 +459,8 @@ async fn keyd_accepts_an_authenticated_connection_with_idle_peers() -> TestResul
     let bundle = tokio::task::spawn_blocking(move || client.load_remote_certified_keys()).await??;
     assert!(bundle.default_cert.is_some());
 
-    // Even if all 16 pre-auth slots are saturated, the 1s pre-auth deadline clears them rapidly
-    // and an authenticated worker recovers within 2s (never blocked for 5s!).
+    // Connect another idle peer, wait 1,250 ms, then check that the authenticated client loads the
+    // default certificate.
     stalled.push(tokio::net::TcpStream::connect(bound_addr).await?);
     tokio::time::sleep(Duration::from_millis(1250)).await;
     let client2 = miraserve_tls::KeydClient::with_auth_secret(
@@ -568,7 +568,7 @@ async fn keyd_unix_group_peer_policy_sets_0660_socket_and_serves_signing() -> Te
 }
 
 /// Verifies ARI zero-delay due + Retry-After floor, in-memory cert avoiding re-order
-/// on persist failure, reload notify waking the ACME loop immediately, and a burst of
+/// on persist failure, that the ACME loop wakes on reload notification, and a burst of
 /// 32 concurrent TCP keyd handshakes + persistent connection reuse under pre-auth load.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -597,7 +597,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
     );
 
     // 2. In-memory ACME cert prevents re-ordering when disk files vanish,
-    //    and `reload_notify` wakes `run_renewal_loop_with_domains_and_notify` immediately!
+    //    and `run_renewal_loop_with_domains_and_notify` wakes on reload notification.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -656,7 +656,8 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
             )
             .await;
     });
-    // Wait briefly for initial iteration, then trigger reload_notify and verify immediate wakeup!
+    // Wait briefly for initial iteration, then trigger reload_notify and check that the loop wakes
+    // on reload notification.
     for _ in 0..40 {
         if poll_count.load(std::sync::atomic::Ordering::Acquire) >= 1 {
             break;
@@ -673,7 +674,7 @@ async fn acme_ari_in_memory_reload_wake_and_keyd_burst_pool() -> TestResult {
     }
     assert!(
         poll_count.load(std::sync::atomic::Ordering::Acquire) >= 2,
-        "ACME renewal loop must wake immediately on reload_notify instead of sleeping 6h"
+        "expected a second ACME poll after reload notification"
     );
     let _ = sd_tx.send(true);
     let _ = loop_handle.await;
@@ -1167,7 +1168,9 @@ async fn tls_acme_loop_bundle_atomicity_and_keyd_peer_rejection() -> TestResult 
     reload_notify.notify_one();
     tokio::time::timeout(Duration::from_secs(2), loop_handle)
         .await
-        .map_err(|_| "ACME supervisor did not exit promptly after ACME config reload")??;
+        .map_err(
+            |_| "ACME supervisor did not exit within the test timeout after ACME config reload",
+        )??;
     drop(shutdown_tx);
 
     // 5. Live Unix socket peer-UID rejection via real kernel peer_cred!
@@ -2169,13 +2172,11 @@ async fn keyd_client_uid_pin_isolates_warm_pool_and_clones() -> TestResult {
     Ok(())
 }
 
-/// Opening a stale FIFO in the ACME state or certs directory MUST NOT block
-/// startup, cache lookup, or account loading; it is rejected promptly via `O_NONBLOCK` + `fstat`
-/// while ordinary cached certificates continue to load.
+/// Checks stale FIFO handling with a two-second watchdog and loads an ordinary cached certificate.
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn acme_cache_rejects_stale_fifo_promptly_while_loading_valid_cache() -> TestResult {
+fn acme_cache_rejects_stale_fifo_while_loading_valid_cache() -> TestResult {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -2224,7 +2225,7 @@ fn acme_cache_rejects_stale_fifo_promptly_while_loading_valid_cache() -> TestRes
     // Arm an independent OS watchdog thread around each probe.
     // If an open blocks, the watchdog fires after 2s, sets
     // `blocked = true`, and opens the FIFO write end with `O_WRONLY | O_NONBLOCK` to unblock the
-    // stuck reader immediately so the test fails deterministically instead of hanging shutdown.
+    // stuck reader so the test fails deterministically instead of hanging shutdown.
     let run_with_fifo_watchdog = |fifo: &std::path::Path, f: &mut dyn FnMut()| -> bool {
         use std::sync::atomic::{AtomicBool, Ordering};
         let blocked = Arc::new(AtomicBool::new(false));
@@ -2297,10 +2298,7 @@ fn acme_cache_rejects_stale_fifo_promptly_while_loading_valid_cache() -> TestRes
         !acct_blocked,
         "ACME account loader blocked on stale FIFO until watchdog intervened"
     );
-    assert!(
-        acct_is_err,
-        "stale FIFO at account_path must be rejected promptly"
-    );
+    assert!(acct_is_err, "expected an error for the FIFO account path");
 
     let _ = std::fs::remove_dir_all(&base);
     Ok(())

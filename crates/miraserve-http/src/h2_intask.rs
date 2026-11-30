@@ -3,9 +3,7 @@
 //!
 //! `hyper` hands every HTTP/2 stream's future (and any HTTP/2 `CONNECT` upgraded send-stream task)
 //! to its configured executor. With `TokioExecutor` each stream becomes an independent task on the
-//! runtime: a heap allocation and scheduler round trip per request, and on a multi-thread runtime
-//! the stream often runs on another worker thread than its connection (a cross-thread wake-up, and
-//! responses travel back through shared mutex state).
+//! runtime.
 //!
 //! [`InTaskExec`] dispatches **per request** using a per-connection [`StreamHandoff`] cell
 //! (`AtomicU8` inside the connection's single shared `Arc<InTaskInner>`, never a thread-local):
@@ -263,18 +261,10 @@ pub(crate) fn should_use_in_task_h2(has_h2_listener: bool, has_static_work: bool
 
 /// Maximum number of stream-future polls performed in a single [`Driven::poll`] turn before
 /// flushing the connection once and yielding back to the scheduler.
-///
-/// Chosen to complete common multiplexed bursts (e.g. 10–64 streams) in one turn while staying
-/// strictly below Tokio's 128-unit cooperative budget and preventing a saturated HTTP/2 connection
-/// from monopolizing a worker thread.
 pub(crate) const MAX_STREAM_POLLS_PER_POLL: usize = 64;
 
 /// Maximum number of outer `(poll streams -> poll conn -> drain new streams)` iterations per
 /// [`Driven::poll`] turn before yielding back to the scheduler.
-///
-/// A normal burst completes in two iterations (accept batch, then execute + flush); capping at 4
-/// absorbs a quick follow-up batch while guaranteeing a tight single-stream pipelining loop yields
-/// promptly to sibling connections.
 pub(crate) const MAX_OUTER_ITERATIONS: usize = 4;
 
 type StreamFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -339,8 +329,7 @@ impl Future for IsolatedStream {
         if rem == 0 || !tokio::task::coop::has_budget_remaining() {
             self.fut = Some(fut);
             self.inner.budget.exhausted.store(true, Ordering::Relaxed);
-            // Re-enqueue in `FuturesUnordered` and mark this stream as having yielded so
-            // `FuturesUnordered::poll_next` stops polling further ready streams promptly.
+            // Re-enqueue the stream and return `Pending`.
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }

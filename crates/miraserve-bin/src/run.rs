@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::check::{OutputFormat, QuarantinedSiteReport};
 
-/// Maximum bytes read from a PID file (prevents OOM or blocking on FIFOs/devices).
+/// Maximum accepted PID-file length in bytes.
 const MAX_PID_FILE_BYTES: usize = 64;
 
 /// Maximum safe POSIX PID (avoids `0`, `1` init, and `> i32::MAX` negative process-group wrap).
@@ -40,7 +40,7 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(crate) dev_tls: bool,
 
-    /// Optional PID file path written on startup and removed on clean shutdown.
+    /// Optional PID file path written on startup and cleared on clean shutdown.
     #[arg(long)]
     pub(crate) pid_file: Option<PathBuf>,
 
@@ -885,9 +885,7 @@ fn read_validated_pid_file(path: &Path) -> Result<u32, String> {
         ));
     }
 
-    // Verify the OS kernel-backed PID lock is actually HELD by a live `miraserve run`
-    // instance! If `try_lock()` succeeds, the PID file is stale (e.g. left behind after SIGKILL)
-    // and its PID may have been reused by an unrelated process.
+    // Reject the PID file if this process can acquire its lock.
     if file.try_lock().is_ok() {
         let _ = file.unlock();
         return Err(format!(

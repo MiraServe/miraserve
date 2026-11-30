@@ -5517,7 +5517,7 @@ mod worker_loop_tests {
         );
         assert!(
             elapsed < Duration::from_secs(2),
-            "bounded rollback join must return promptly at deadline, took {elapsed:?}"
+            "rollback join reached or exceeded two seconds, took {elapsed:?}"
         );
         Ok(())
     }

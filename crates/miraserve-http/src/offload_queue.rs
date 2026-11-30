@@ -10,8 +10,9 @@
 //! - **Panic recovery:** if a sink panics inside [`OffloadLogItem::emit_now`],
 //!   [`DrainerToken::drop`] runs during stack unwind, locks the queue mutex, restores any
 //!   un-emitted items remaining in the local batch back to the front of the queue in FIFO order,
-//!   clears in-flight accounting, and either releases ownership (if the queue is now empty) or
-//!   transfers ownership directly to a freshly scheduled replacement drainer. An unstarted token
+//!   clears in-flight accounting, and either releases ownership (if no queued items or pending
+//!   drop reports remain) or transfers ownership directly to a freshly scheduled replacement
+//!   drainer. An unstarted token
 //!   handles ownership in `DrainerToken::drop`.
 //! - **Bounded memory with drop-oldest overflow:** queued items are bounded by both record count
 //!   and approximate byte size (excluding allocator overhead and the drainer's single local batch
@@ -505,8 +506,8 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
 ///   sets `draining = false` and notifies `drained` without attempting to respawn.
 /// - If a sink panics inside `emit_now` (`started == true`), `Drop` runs during unwind, restores
 ///   any un-emitted items still in `self.batch` back to the front of the queue in FIFO order,
-///   clears `inflight_records`, and either clears `draining` (if empty) or hands ownership
-///   atomically to a replacement drainer.
+///   clears `inflight_records`, and either clears `draining` (if no queued items or pending drop
+///   reports remain) or hands ownership atomically to a replacement drainer.
 struct DrainerToken<T: OffloadLogItem> {
     queue: Arc<OffloadLogQueue<T>>,
     batch: VecDeque<T>,
@@ -619,7 +620,7 @@ fn report_offloaded_diagnostic_log_drops(dropped: u64) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "miraserve: dropped {dropped} runtime diagnostic log record(s) while the log sink was stalled"
+        "miraserve: dropped {dropped} runtime diagnostic log record(s)"
     );
 }
 
@@ -647,7 +648,7 @@ pub fn write_or_offload_diagnostic_line(bytes: &[u8], sink: &DiagnosticLogSink) 
 }
 
 /// Returns how many runtime diagnostic log lines were dropped because the bounded off-thread
-/// diagnostic queue (1 MiB / 4,096 records) overflowed while the diagnostic sink was stalled.
+/// diagnostic queue (1 MiB / 4,096 records) overflowed.
 #[must_use]
 pub fn offloaded_diagnostic_log_dropped() -> u64 {
     OFFLOAD_DIAGNOSTIC_LOG_QUEUE.dropped_total()
@@ -1062,7 +1063,7 @@ mod tests {
             assert_eq!(timed_out.remaining, 1);
             assert!(
                 t0.elapsed() < Duration::from_secs(1),
-                "drain must honor the caller's short deadline promptly"
+                "drain elapsed time reached or exceeded one second"
             );
 
             let _ = release_tx.send(());

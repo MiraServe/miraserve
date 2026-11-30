@@ -715,7 +715,7 @@ site "safe.example.test" {{ root "{}"; }}
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
-            "hung subprocess was not killed promptly (elapsed={:?})",
+            "command helper reached or exceeded two seconds (elapsed={:?})",
             started.elapsed()
         );
     }

@@ -4,7 +4,7 @@
 //!    Landlock, the site still answers static requests with 200, a sibling site answers 200,
 //!    FastCGI to that route fails cleanly (502), the process stays alive, and exactly one WARN
 //!    naming path and type is emitted.
-//! 2. Same for a symlink to such a directory, a regular file, and a FIFO (must not block).
+//! 2. Same for a symlink to such a directory, a regular file, and a FIFO.
 //! 3. A configured `socket-tree` directory keeps its rule: a late-bound Unix FastCGI socket
 //!    created inside it after Landlock confinement works as in 0.1.5.
 //! 4. Check the installed policy and warning for overlapping endpoint and directory paths.
@@ -215,7 +215,7 @@ async fn https_get(
     .map_err(|_| format!("timed out after {HTTP_EXCHANGE_TIMEOUT:?} on HTTPS GET {host}{path}"))?
 }
 
-/// Waits for `child` to exit within `timeout`, using `pipe_closed` to wake immediately once the
+/// Waits for `child` to exit within `timeout`, using `pipe_closed` to wake once the
 /// child closes its output pipe. Returns `Ok(Some(status))` on exit within the bound or
 /// `Ok(None)` if the timeout expired (after which the caller kills and reaps the child).
 fn wait_child_bounded(
@@ -519,7 +519,7 @@ fn enforced_landlock_denies_directory_at_exact_fastcgi_path() -> TestResult {
 }
 
 /// Test 2: Exact FastCGI path is a symlink to a directory with a DAC-readable marker, a regular
-/// file, or a FIFO (must not block).
+/// file, or a FIFO.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn enforced_landlock_denies_symlink_dir_regular_file_and_fifo() -> TestResult {
@@ -624,7 +624,7 @@ fn enforced_landlock_denies_symlink_dir_regular_file_and_fifo() -> TestResult {
         )?;
     }
 
-    // 2c. FIFO (must not block at open/fstat/install; O_NONBLOCK read open succeeds unconfined).
+    // 2c. FIFO (O_NONBLOCK read open succeeds unconfined).
     {
         let tmp = TempDir::new("ff")?;
         let fifo_path = tmp.path.join("pipe.fifo");
@@ -815,7 +815,7 @@ site "late.example.test" {{
     });
 
     // Read child stdout on a helper thread so the READY wait is strictly bounded and stdout
-    // continues draining to EOF (waking `eof_rx` and `stdout_done_rx` immediately on child exit).
+    // continues draining to EOF (notifying `eof_rx` and `stdout_done_rx` when the reader finishes).
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), ()>>(1);
     let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
     let (stdout_done_tx, stdout_done_rx) = mpsc::sync_channel::<()>(1);

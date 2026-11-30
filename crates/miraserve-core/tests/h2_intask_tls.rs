@@ -1,7 +1,7 @@
 //! Full-stack real TCP + TLS 1.3 (ALPN `h2`) end-to-end tests for running HTTP/2 stream futures
 //! inside the connection's own task (`miraserve-http::h2_intask`):
 //! - Many concurrent streams on one connection answered in order of completion with exact bodies
-//! - Slow upstream on one stream with sibling streams completing promptly
+//! - Slow upstream on one stream with sibling streams completing
 //! - Client `RST_STREAM` while a stream future is pending drops the server future and lets the
 //!   connection return to idle and close at `idle-keepalive`
 //! - Graceful shutdown draining in-flight HTTP/2 streams to completion
@@ -558,7 +558,7 @@ site "rst.h2it.test" {{
         pending_task.abort();
         let _ = pending_task.await;
 
-        // Server must drop the pending stream future promptly.
+        // Server must drop the pending stream future.
         tokio::time::timeout(Duration::from_secs(5), up_saw_eof.notified()).await?;
 
         // Follow-up request succeeds on the same connection. Capture `idle_anchor` BEFORE sending
@@ -877,8 +877,7 @@ site "upload.h2it.test" {{
 }
 
 /// Fairness over real TCP + TLS 1.3 on a single-thread runtime: while Connection A continuously
-/// pipelines 80-stream bursts of fast requests, Connection B completes 20 sequential requests
-/// promptly without starvation.
+/// pipelines 80-stream bursts of fast requests, Connection B completes 20 sequential requests.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn h2_tls_fairness_two_connections_on_single_thread_runtime() -> TestResult {
@@ -1500,7 +1499,7 @@ site "compress.h2it.test" {{
 
         // Part A: Rewritten `/rw-buffered` -> `/big-buffered` is classified in-task (safety net):
         // 4 MiB buffered proxied compression parks on the blocking pool via hook while sibling
-        // streams on the same connection finish immediately.
+        // streams on the same connection finish.
         let compress_entered = Arc::new(Notify::new());
         let entered_c = Arc::clone(&compress_entered);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1889,7 +1888,7 @@ site "wasm-dl.h2it.test" {{
         // via an internal rewrite `/rw-slow` -> `/slow`, which is classified
         // in-task at `service.call` time): while `/rw-slow` holds the sole WASM slot, a concurrent
         // WASM request gets `503 Service Unavailable`; after dropping `/rw-slow` (`RST_STREAM`),
-        // `AbortOnDrop` aborts the inner spawned task and releases the slot promptly.
+        // `AbortOnDrop` aborts the inner spawned task and releases the slot.
         {
             let _one_slot = miraserve_http::test_wasm_slots_override_guard(1);
             let slow_entered = Arc::new(Notify::new());
@@ -1945,7 +1944,7 @@ site "wasm-dl.h2it.test" {{
             );
             let _ = busy_resp.into_body().collect().await?;
 
-            // Cancel `/slow` via client `RST_STREAM` and prove the sole slot is released promptly.
+            // Cancel `/slow` via client `RST_STREAM` and prove the sole slot is released.
             slow_task.abort();
             let _ = slow_task.await;
             let release_deadline = Instant::now() + Duration::from_secs(3);
@@ -1957,7 +1956,7 @@ site "wasm-dl.h2it.test" {{
             assert_eq!(
                 miraserve_http::test_wasm_available_slots(),
                 1,
-                "cancelled WASM invocation must release its execution slot promptly"
+                "cancelled WASM invocation must release its execution slot within the test timeout"
             );
 
             sender.ready().await?;
@@ -2384,7 +2383,7 @@ site "log.h2it.test" {{
         drop(stall_resp); // client sends RST_STREAM mid-body
 
         // 3. While the sink is STILL blocked on the interrupted record, sibling in-task static and
-        //    spawned proxy streams on the EXACT same HTTP/2 connection MUST complete immediately.
+        //    spawned proxy streams on the EXACT same HTTP/2 connection MUST complete.
         for _ in 0..4 {
             sender.ready().await?;
             let sib = tokio::time::timeout(
@@ -2447,7 +2446,7 @@ site "log.h2it.test" {{
 
 /// An upstream connect failure inside an in-task HTTP/2 proxy stream emits `warn!` during
 /// the stream poll; when the runtime diagnostic sink blocks, a sibling stream on the EXACT same
-/// HTTP/2 connection MUST complete immediately while the diagnostic sink is held, and the
+/// HTTP/2 connection MUST complete while the diagnostic sink is held, and the
 /// warning line arrives once the sink unblocks.
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -2781,7 +2780,7 @@ site "rel.h2it.test" {{
                 "relatime GET must make 0 preadv2 attempts"
             );
 
-            // Sibling HEAD, file-cache hit, and respond streams finish immediately with 0 extra spawns.
+            // Sibling HEAD, file-cache hit, and respond streams finish with 0 extra spawns.
             let spawned_mid = miraserve_static::test_static_spawned_count();
             for (method, uri, expected_status, expected) in [
                 (
@@ -3315,7 +3314,7 @@ site "forced.h2it.test" {{
         let report = tokio::time::timeout(Duration::from_secs(5), server.shutdown_with_report())
             .await
             .map_err(
-                |_| "forced shutdown did not complete promptly after graceful-drain expired",
+                |_| "forced shutdown did not complete within the test timeout after graceful-drain expired",
             )?;
         assert!(
             report.connections_forced_closed && !report.workers_join_timed_out,
@@ -3485,7 +3484,7 @@ site "mixed.h2it.test" {{
         tokio::time::timeout(Duration::from_secs(5), block_entered.notified()).await?;
 
         // While `/api/block` (spawned) is blocked:
-        // - `/asset.css` (try-files GET with extension -> in-task) completes immediately.
+        // - `/asset.css` (try-files GET with extension -> in-task) completes.
         sender.ready().await?;
         let r_css = tokio::time::timeout(
             Duration::from_secs(3),
@@ -3753,7 +3752,7 @@ site "dual-drain.h2it.test" {{
         let tls_cfg = build_h2_tls_client(server.dev_cert_pem().ok_or("missing dev cert")?)?;
 
         // Build an HTTP/2 client with a tight 16 KiB initial stream window so `/big.bin` sends its
-        // response headers + first 16 KiB immediately and then parks inside `Driven::streams`
+        // response headers + first 16 KiB and then parks inside `Driven::streams`
         // until the client drains the body.
         let tcp = TcpStream::connect(https_addr).await?;
         let _ = tcp.set_nodelay(true);

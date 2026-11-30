@@ -7486,7 +7486,7 @@ fn candidate_rel_to_uri(candidate: &Path) -> String {
     uri
 }
 
-/// Tells whether a script route runs the URI path of a directory index.
+/// Whether another route owns the script index path.
 pub type ScriptOwner = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 fn resolve_directory_index_sync(
