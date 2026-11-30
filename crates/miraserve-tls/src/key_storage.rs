@@ -3751,12 +3751,12 @@ mod tests {
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
-        fn random_hex_16() -> Result<String, Box<dyn std::error::Error>> {
+        fn random_hex_16() -> std::io::Result<String> {
             let mut raw = [0_u8; 16];
             rustls::crypto::aws_lc_rs::default_provider()
                 .secure_random
                 .fill(&mut raw)
-                .map_err(|_| "CSPRNG fill failed")?;
+                .map_err(|_| std::io::Error::other("CSPRNG fill failed"))?;
             let mut out = String::with_capacity(32);
             for b in raw {
                 use std::fmt::Write as _;
@@ -3770,7 +3770,7 @@ mod tests {
         }
 
         impl FixtureRoot {
-            fn new_in(base: &Path, tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            fn new_in(base: &Path, tag: &str) -> std::io::Result<Self> {
                 use std::os::unix::fs::DirBuilderExt as _;
 
                 let pid = std::process::id();
@@ -3783,12 +3783,12 @@ mod tests {
                     match builder.create(&dir) {
                         Ok(()) => return Ok(Self { dir }),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(e),
                     }
                 }
             }
 
-            fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            fn new(tag: &str) -> std::io::Result<Self> {
                 // On Linux containers `/tmp` is often overlayfs, while `/dev/shm` is tmpfs.
                 #[cfg(target_os = "linux")]
                 let base = if Path::new("/dev/shm").is_dir() {
@@ -3832,6 +3832,218 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        enum ScreenedMacosFixture {
+            Ready(FixtureRoot),
+            Skipped(String),
+        }
+
+        #[cfg(target_os = "macos")]
+        fn screen_macos_temp_dir(
+            base: &Path,
+            require_var_prefix: bool,
+        ) -> std::io::Result<Result<(), String>> {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::MetadataExt as _;
+
+            let euid = rustix::process::geteuid().as_raw();
+            let raw = base.as_os_str().as_bytes();
+            if raw.is_empty() || raw.contains(&0) {
+                return Ok(Err(format!(
+                    "temp dir '{}' is not a valid path",
+                    base.display()
+                )));
+            }
+            if !raw.starts_with(b"/") {
+                return Ok(Err(format!(
+                    "temp dir '{}' is not absolute",
+                    base.display()
+                )));
+            }
+            if require_var_prefix
+                && !raw.starts_with(b"/var/")
+                && !raw.starts_with(b"/private/var/")
+            {
+                return Ok(Err(format!(
+                    "temp dir '{}' is not under /var/ or /private/var/",
+                    base.display()
+                )));
+            }
+            let raw_segments: Vec<&[u8]> = if raw == b"/" {
+                Vec::new()
+            } else {
+                let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
+                let rest = trimmed.get(1..).unwrap_or(&[]);
+                rest.split(|&b| b == b'/').collect()
+            };
+            if raw_segments.iter().any(|seg| seg.is_empty()) {
+                return Ok(Err(format!(
+                    "temp dir '{}' contains repeated path separators",
+                    base.display()
+                )));
+            }
+            if raw_segments.iter().any(|seg| *seg == b"." || *seg == b"..") {
+                return Ok(Err(format!(
+                    "temp dir '{}' contains relative path segments",
+                    base.display()
+                )));
+            }
+
+            let check_dir_owner_mode = |dir: &Path, md: &fs::Metadata| -> Result<(), String> {
+                if !md.is_dir() {
+                    return Err(format!(
+                        "temp dir ancestor '{}' is not a directory",
+                        dir.display()
+                    ));
+                }
+                let uid = md.uid();
+                let mode = md.mode();
+                if uid != 0 && uid != euid {
+                    return Err(format!(
+                        "temp dir ancestor '{}' owned by uid {uid} (expected 0 or {euid})",
+                        dir.display()
+                    ));
+                }
+                if (mode & 0o022) != 0 {
+                    return Err(format!(
+                        "temp dir ancestor '{}' is group/other-writable (mode {:04o})",
+                        dir.display(),
+                        mode & 0o7777
+                    ));
+                }
+                Ok(())
+            };
+
+            let mut cur = PathBuf::from("/");
+            let root_md = fs::symlink_metadata(&cur)?;
+            if root_md.file_type().is_symlink() {
+                return Ok(Err(format!(
+                    "temp dir ancestor '{}' is a symlink",
+                    cur.display()
+                )));
+            }
+            if let Err(reason) = check_dir_owner_mode(&cur, &root_md) {
+                return Ok(Err(reason));
+            }
+
+            for seg in raw_segments {
+                cur.push(OsStr::from_bytes(seg));
+                let md = fs::symlink_metadata(&cur)?;
+                if md.file_type().is_symlink() {
+                    let expected_target: Option<(&[u8], &str)> = if cur == Path::new("/var") {
+                        Some((b"private/var", "/private/var"))
+                    } else if cur == Path::new("/etc") {
+                        Some((b"private/etc", "/private/etc"))
+                    } else {
+                        None
+                    };
+                    if let Some((target_rel, target_abs)) = expected_target
+                        && md.uid() == 0
+                    {
+                        let link = fs::read_link(&cur)?;
+                        if link.as_os_str().as_bytes() == target_rel {
+                            for resolved in [Path::new("/private"), Path::new(target_abs)] {
+                                let rmd = fs::symlink_metadata(resolved)?;
+                                if rmd.file_type().is_symlink() {
+                                    return Ok(Err(format!(
+                                        "temp dir ancestor '{}' is a symlink",
+                                        resolved.display()
+                                    )));
+                                }
+                                if let Err(reason) = check_dir_owner_mode(resolved, &rmd) {
+                                    return Ok(Err(reason));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    return Ok(Err(format!(
+                        "temp dir ancestor '{}' is a symlink",
+                        cur.display()
+                    )));
+                }
+                if let Err(reason) = check_dir_owner_mode(&cur, &md) {
+                    return Ok(Err(reason));
+                }
+            }
+            Ok(Ok(()))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn create_screened_macos_fixture(
+            tag: &str,
+            require_var_prefix: bool,
+        ) -> Result<ScreenedMacosFixture, Box<dyn std::error::Error>> {
+            use std::borrow::Cow;
+            use std::ffi::OsString;
+            use std::io::ErrorKind;
+            use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+            let try_candidate = |base: &Path| -> Result<ScreenedMacosFixture, std::io::Error> {
+                if let Err(reason) = screen_macos_temp_dir(base, require_var_prefix)? {
+                    return Ok(ScreenedMacosFixture::Skipped(reason));
+                }
+                let effective_base: Cow<'_, Path> = if require_var_prefix {
+                    let raw = base.as_os_str().as_bytes();
+                    if let Some(rest) = raw.strip_prefix(b"/private/var/") {
+                        let mut var_bytes = Vec::with_capacity(b"/var/".len() + rest.len());
+                        var_bytes.extend_from_slice(b"/var/");
+                        var_bytes.extend_from_slice(rest);
+                        let var_path = PathBuf::from(OsString::from_vec(var_bytes));
+                        if let Err(reason) = screen_macos_temp_dir(&var_path, true)? {
+                            return Ok(ScreenedMacosFixture::Skipped(reason));
+                        }
+                        Cow::Owned(var_path)
+                    } else {
+                        Cow::Borrowed(base)
+                    }
+                } else {
+                    Cow::Borrowed(base)
+                };
+                match FixtureRoot::new_in(effective_base.as_ref(), tag) {
+                    Ok(root) => Ok(ScreenedMacosFixture::Ready(root)),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        Ok(ScreenedMacosFixture::Skipped(format!(
+                            "temp dir '{}' is not writable: {err}",
+                            effective_base.display()
+                        )))
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            let env_tmp = std::env::temp_dir();
+            let env_reason = match try_candidate(&env_tmp)? {
+                ScreenedMacosFixture::Ready(root) => return Ok(ScreenedMacosFixture::Ready(root)),
+                ScreenedMacosFixture::Skipped(reason) => reason,
+            };
+
+            let out = std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()?;
+            assert!(out.status.success(), "getconf DARWIN_USER_TEMP_DIR failed");
+            let text = String::from_utf8(out.stdout)?;
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            let darwin_tmp = PathBuf::from(trimmed);
+            if darwin_tmp.as_os_str() != env_tmp.as_os_str() {
+                return match try_candidate(&darwin_tmp)? {
+                    ScreenedMacosFixture::Ready(root) => Ok(ScreenedMacosFixture::Ready(root)),
+                    ScreenedMacosFixture::Skipped(darwin_reason) => {
+                        Ok(ScreenedMacosFixture::Skipped(format!(
+                            "{env_reason}; fallback temp dir unavailable: {darwin_reason}"
+                        )))
+                    }
+                };
+            }
+
+            Ok(ScreenedMacosFixture::Skipped(env_reason))
         }
 
         fn unit_ctx() -> KeyStorageProcessContext {
@@ -5211,14 +5423,12 @@ mod tests {
         #[test]
         fn keyd_enforce_validates_key_path_before_cert_path()
         -> Result<(), Box<dyn std::error::Error>> {
-            let root = FixtureRoot::new("order-store")?;
-            let root_fd = root.open_root_fd()?;
             let ctx = unit_ctx();
             let provider = crate::build_crypto_provider(true);
 
             // Key path validated before cert path (both invalid -> key error wins)
             let err_both = load_certified_key_enforced_from_root_with_hook(
-                Some(root_fd.as_fd()),
+                None,
                 Path::new("rel/cert.pem"),
                 Path::new("/a/../k.pem"),
                 &provider,
@@ -5232,7 +5442,7 @@ mod tests {
 
             // Valid key path (nonexistent) + invalid cert path -> cert path rejected BEFORE walk
             let err_cert_raw = load_certified_key_enforced_from_root_with_hook(
-                Some(root_fd.as_fd()),
+                None,
                 Path::new("rel/cert.pem"),
                 Path::new("/does/not/exist.key"),
                 &provider,
@@ -5244,32 +5454,37 @@ mod tests {
             assert_eq!(err_cert_raw.reason, KeyStorageReason::PathNotAbsolute);
             assert_eq!(err_cert_raw.checks_completed.len(), 0);
 
-            // Store wrapper records `scheme_policy` after insertion on macOS real TMPDIR
+            // Load a pair through KeydKeyStore using a screened macOS temp directory.
             #[cfg(target_os = "macos")]
-            {
-                let keys = root.dir.join("keys");
-                let certs = root.dir.join("certs");
-                fs::create_dir_all(&keys)?;
-                fs::create_dir_all(&certs)?;
-                fs::set_permissions(&keys, fs::Permissions::from_mode(0o700))?;
-                fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
-                let cert_p = certs.join("s.crt");
-                let key_p = keys.join("s.key");
-                let _ = write_dev_pair(&cert_p, &key_p, "store.example.test")?;
-                let mut store = crate::KeydKeyStore::new();
-                let outcome = store
-                    .load_pem_pair_enforced_with_policy(
-                        "server-default",
-                        vec!["store.example.test".to_owned()],
-                        true,
-                        &cert_p,
-                        &key_p,
-                        false,
-                        &ctx,
-                    )
-                    .map_err(|f| format!("store enforced load failed: {f:?}"))?;
-                assert_eq!(outcome.checks_completed.last(), Some(&"scheme_policy"));
-                assert_eq!(store.len(), 1);
+            match create_screened_macos_fixture("order-store-macos", false)? {
+                ScreenedMacosFixture::Ready(screened) => {
+                    let keys = screened.dir.join("keys");
+                    let certs = screened.dir.join("certs");
+                    fs::create_dir_all(&keys)?;
+                    fs::create_dir_all(&certs)?;
+                    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700))?;
+                    fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
+                    let cert_p = certs.join("s.crt");
+                    let key_p = keys.join("s.key");
+                    let _ = write_dev_pair(&cert_p, &key_p, "store.example.test")?;
+                    let mut store = crate::KeydKeyStore::new();
+                    let outcome = store
+                        .load_pem_pair_enforced_with_policy(
+                            "server-default",
+                            vec!["store.example.test".to_owned()],
+                            true,
+                            &cert_p,
+                            &key_p,
+                            false,
+                            &ctx,
+                        )
+                        .map_err(|f| format!("store enforced load failed: {f:?}"))?;
+                    assert_eq!(outcome.checks_completed.last(), Some(&"scheme_policy"));
+                    assert_eq!(store.len(), 1);
+                }
+                ScreenedMacosFixture::Skipped(reason) => {
+                    eprintln!("not run on this host: {reason}");
+                }
             }
             Ok(())
         }
@@ -5808,6 +6023,107 @@ mod tests {
         #[test]
         fn keyd_macos_enforce_root_links_and_posix_subset() -> Result<(), Box<dyn std::error::Error>>
         {
+            let ctx = unit_ctx();
+            let real_tmp = match create_screened_macos_fixture("macos-var", true)? {
+                ScreenedMacosFixture::Ready(root) => root,
+                ScreenedMacosFixture::Skipped(reason) => {
+                    eprintln!("not run on this host: {reason}");
+                    return Ok(());
+                }
+            };
+            let provider = crate::build_crypto_provider(true);
+
+            // Load a pair through `/var` using the screened temp directory.
+            let keys = real_tmp.dir.join("keys");
+            let certs = real_tmp.dir.join("certs");
+            fs::create_dir_all(&keys)?;
+            fs::create_dir_all(&certs)?;
+            fs::set_permissions(&keys, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
+            let cert_p = certs.join("m.crt");
+            let key_p = keys.join("m.key");
+            let _ = write_dev_pair(&cert_p, &key_p, "macos.example.test")?;
+
+            assert!(
+                key_p.starts_with("/var/"),
+                "expected /var/ path for Darwin root-link check, got {}",
+                key_p.display()
+            );
+            let loaded = load_certified_key_enforced(&cert_p, &key_p, &provider, &ctx)
+                .map_err(|f| format!("macOS /var descent failed: {f:?}"))?;
+            assert_eq!(loaded.outcome.profile, StorageProfile::MacosPosix);
+            assert_eq!(loaded.outcome.checks_completed, THROUGH_PEM_KEY_MATCH);
+            assert_eq!(
+                loaded.outcome.not_checked_on_this_platform,
+                &[
+                    "darwin_acls",
+                    "filesystem_type",
+                    "mounts",
+                    "uid_map",
+                    "overflow_uid",
+                ]
+            );
+
+            // Check `/tmp` refusal.
+            let err_tmp = load_certified_key_enforced(
+                &cert_p,
+                Path::new("/tmp/ms-nonexistent-dir/k.key"),
+                &provider,
+                &ctx,
+            )
+            .err()
+            .ok_or("expected /tmp rejection on macOS")?;
+            assert_eq!(
+                err_tmp.reason,
+                KeyStorageReason::AncestorNotDirectoryOrSymlink
+            );
+            assert_eq!(err_tmp.checks_completed, [] as [&str; 0]);
+
+            // Check `/etc` descent into `/private/etc`.
+            let err_etc_dir = load_certified_key_enforced(
+                &cert_p,
+                Path::new("/etc/miraserve-nonexistent-probe-dir/k.key"),
+                &provider,
+                &ctx,
+            )
+            .err()
+            .ok_or("expected /etc probe refusal")?;
+            assert_eq!(err_etc_dir.reason, KeyStorageReason::KeyDirNotFound);
+            assert_eq!(err_etc_dir.checks_completed, vec!["ancestor_owner_mode"]);
+
+            let err_etc_anc = load_certified_key_enforced(
+                &cert_p,
+                Path::new("/etc/miraserve-nonexistent-probe-dir/sub/k.key"),
+                &provider,
+                &ctx,
+            )
+            .err()
+            .ok_or("expected /etc ancestor probe refusal")?;
+            assert_eq!(err_etc_anc.reason, KeyStorageReason::AncestorNotFound);
+            assert_eq!(err_etc_anc.checks_completed, [] as [&str; 0]);
+
+            // Check `/etc` as the immediate key parent.
+            if ctx.keyd_euid == 0 {
+                eprintln!("not run on this host: running as root (euid 0)");
+            } else {
+                let err_etc_parent = load_certified_key_enforced(
+                    &cert_p,
+                    Path::new("/etc/miraserve-nonexistent-leaf.key"),
+                    &provider,
+                    &ctx,
+                )
+                .err()
+                .ok_or("expected /etc immediate parent owner mismatch")?;
+                assert_eq!(err_etc_parent.reason, KeyStorageReason::KeyDirOwnerMismatch);
+                assert_eq!(err_etc_parent.checks_completed, vec!["ancestor_owner_mode"]);
+            }
+
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn keyd_macos_enforce_descriptor_table() -> Result<(), Box<dyn std::error::Error>> {
             struct InjectedMacosOps {
                 expected_link_uid: u32,
                 fstat_fail: Option<MacosInspectTarget>,
@@ -5882,117 +6198,6 @@ mod tests {
             }
 
             let ctx = unit_ctx();
-
-            if ctx.keyd_euid == 0 {
-                eprintln!("not run on this host: running as root (euid 0)");
-            } else {
-                let provider = crate::build_crypto_provider(true);
-
-                // 1. Canonical macOS `/var/folders/...` (traversing `/var -> private/var`) passes end-to-end.
-                //    Resolve DARWIN_USER_TEMP_DIR when TMPDIR does not point under `/var/` or `/private/var/`.
-                let var_base = {
-                    let env_tmp = std::env::temp_dir();
-                    if env_tmp.starts_with("/var/") || env_tmp.starts_with("/private/var/") {
-                        env_tmp
-                    } else {
-                        let out = std::process::Command::new("/usr/bin/getconf")
-                            .arg("DARWIN_USER_TEMP_DIR")
-                            .output()?;
-                        assert!(out.status.success(), "getconf DARWIN_USER_TEMP_DIR failed");
-                        PathBuf::from(String::from_utf8(out.stdout)?.trim())
-                    }
-                };
-                let real_tmp = FixtureRoot::new_in(&var_base, "macos-var")?;
-                let keys = real_tmp.dir.join("keys");
-                let certs = real_tmp.dir.join("certs");
-                fs::create_dir_all(&keys)?;
-                fs::create_dir_all(&certs)?;
-                fs::set_permissions(&keys, fs::Permissions::from_mode(0o700))?;
-                fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
-                let cert_p = certs.join("m.crt");
-                let key_p = keys.join("m.key");
-                let _ = write_dev_pair(&cert_p, &key_p, "macos.example.test")?;
-
-                let key_via_var = key_p
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("/private"))
-                    .map_or_else(|| key_p.clone(), PathBuf::from);
-                let cert_via_var = cert_p
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("/private"))
-                    .map_or_else(|| cert_p.clone(), PathBuf::from);
-                assert!(
-                    key_via_var.starts_with("/var/"),
-                    "expected /var/ path for Darwin root-link check, got {}",
-                    key_via_var.display()
-                );
-                let loaded =
-                    load_certified_key_enforced(&cert_via_var, &key_via_var, &provider, &ctx)
-                        .map_err(|f| format!("macOS /var descent failed: {f:?}"))?;
-                assert_eq!(loaded.outcome.profile, StorageProfile::MacosPosix);
-                assert_eq!(loaded.outcome.checks_completed, THROUGH_PEM_KEY_MATCH);
-                assert_eq!(
-                    loaded.outcome.not_checked_on_this_platform,
-                    &[
-                        "darwin_acls",
-                        "filesystem_type",
-                        "mounts",
-                        "uid_map",
-                        "overflow_uid",
-                    ]
-                );
-
-                // 2. `/tmp` is rejected (never allowed as root link)
-                let err_tmp = load_certified_key_enforced(
-                    &cert_p,
-                    Path::new("/tmp/ms-nonexistent-dir/k.key"),
-                    &provider,
-                    &ctx,
-                )
-                .err()
-                .ok_or("expected /tmp rejection on macOS")?;
-                assert_eq!(
-                    err_tmp.reason,
-                    KeyStorageReason::AncestorNotDirectoryOrSymlink
-                );
-                assert_eq!(err_tmp.checks_completed, [] as [&str; 0]);
-
-                // 3. `/etc` root link descends literally to `/private/etc`
-                let err_etc_dir = load_certified_key_enforced(
-                    &cert_p,
-                    Path::new("/etc/miraserve-nonexistent-probe-dir/k.key"),
-                    &provider,
-                    &ctx,
-                )
-                .err()
-                .ok_or("expected /etc probe refusal")?;
-                assert_eq!(err_etc_dir.reason, KeyStorageReason::KeyDirNotFound);
-                assert_eq!(err_etc_dir.checks_completed, vec!["ancestor_owner_mode"]);
-
-                let err_etc_anc = load_certified_key_enforced(
-                    &cert_p,
-                    Path::new("/etc/miraserve-nonexistent-probe-dir/sub/k.key"),
-                    &provider,
-                    &ctx,
-                )
-                .err()
-                .ok_or("expected /etc ancestor probe refusal")?;
-                assert_eq!(err_etc_anc.reason, KeyStorageReason::AncestorNotFound);
-                assert_eq!(err_etc_anc.checks_completed, [] as [&str; 0]);
-
-                // 4. `/etc/key.pem` (where `/etc` is the immediate key parent) checks `/private` as
-                //    an ancestor and applies immediate-parent predicate to `/private/etc` -> KeyDirOwnerMismatch
-                let err_etc_parent = load_certified_key_enforced(
-                    &cert_p,
-                    Path::new("/etc/miraserve-nonexistent-leaf.key"),
-                    &provider,
-                    &ctx,
-                )
-                .err()
-                .ok_or("expected /etc immediate parent owner mismatch")?;
-                assert_eq!(err_etc_parent.reason, KeyStorageReason::KeyDirOwnerMismatch);
-                assert_eq!(err_etc_parent.checks_completed, vec!["ancestor_owner_mode"]);
-            }
 
             // 5. Fixture-root tests independently controlling Darwin link owner, target, and `/private` expansion
             let fx = FixtureRoot::new("macos-fx")?;
@@ -6287,6 +6492,164 @@ mod tests {
                     "completed checks mismatch for {label}"
                 );
             }
+
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn keyd_macos_temp_dir_screen_probes() -> Result<(), Box<dyn std::error::Error>> {
+            use std::ffi::OsString;
+            use std::io::ErrorKind;
+            use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+            assert_eq!(
+                screen_macos_temp_dir(Path::new("/var/folders/./t"), true)?,
+                Err("temp dir '/var/folders/./t' contains relative path segments".to_owned()),
+            );
+            assert_eq!(
+                screen_macos_temp_dir(Path::new("/var/folders//t"), true)?,
+                Err("temp dir '/var/folders//t' contains repeated path separators".to_owned()),
+            );
+            assert_eq!(
+                screen_macos_temp_dir(Path::new("/tmp"), false)?,
+                Err("temp dir ancestor '/tmp' is a symlink".to_owned()),
+            );
+
+            let ctx = unit_ctx();
+            let provider = crate::build_crypto_provider(true);
+            let try_independent_parent = |base: &Path| -> Result<
+                Result<(FixtureRoot, PathBuf), String>,
+                Box<dyn std::error::Error>,
+            > {
+                if !base.is_absolute() {
+                    return Ok(Err(format!(
+                        "temp dir '{}' is not absolute",
+                        base.display()
+                    )));
+                }
+                let root = match FixtureRoot::new_in(base, "macos-screen-probe") {
+                    Ok(root) => root,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        return Ok(Err(format!(
+                            "temp dir '{}' is not writable: {err}",
+                            base.display()
+                        )));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let parent = root.dir.join("parent");
+                let certs = parent.join("certs");
+                fs::create_dir_all(&certs)?;
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+                fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
+                let cert_p = certs.join("p.crt");
+                let key_p = parent.join("p.key");
+                let _ = write_dev_pair(&cert_p, &key_p, "probe.example.test")?;
+                match load_certified_key_enforced(&cert_p, &key_p, &provider, &ctx) {
+                    Ok(_) => Ok(Ok((root, parent))),
+                    Err(fail)
+                        if matches!(
+                            fail.reason,
+                            KeyStorageReason::PathInvalid
+                                | KeyStorageReason::PathNotAbsolute
+                                | KeyStorageReason::PathEmptySegment
+                                | KeyStorageReason::PathHasDotSegment
+                                | KeyStorageReason::PathHasParentTraversal
+                                | KeyStorageReason::AncestorNotDirectoryOrSymlink
+                                | KeyStorageReason::AncestorOwnerUntrusted
+                                | KeyStorageReason::AncestorWritable
+                        ) =>
+                    {
+                        Ok(Err(format!(
+                            "temp dir '{}' did not meet enforced loader prerequisites ({:?})",
+                            base.display(),
+                            fail.reason
+                        )))
+                    }
+                    Err(fail) => Err(format!(
+                        "unexpected enforced loader error for '{}': {fail:?}",
+                        base.display()
+                    )
+                    .into()),
+                }
+            };
+
+            let env_tmp = std::env::temp_dir();
+            let (_root, parent) = match try_independent_parent(&env_tmp)? {
+                Ok(ready) => ready,
+                Err(env_reason) => {
+                    let out = std::process::Command::new("/usr/bin/getconf")
+                        .arg("DARWIN_USER_TEMP_DIR")
+                        .output()?;
+                    assert!(out.status.success(), "getconf DARWIN_USER_TEMP_DIR failed");
+                    let text = String::from_utf8(out.stdout)?;
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    let darwin_tmp = PathBuf::from(trimmed);
+                    if darwin_tmp.as_os_str() == env_tmp.as_os_str() {
+                        eprintln!("not run on this host: {env_reason}");
+                        return Ok(());
+                    }
+                    match try_independent_parent(&darwin_tmp)? {
+                        Ok(ready) => ready,
+                        Err(darwin_reason) => {
+                            eprintln!(
+                                "not run on this host: {env_reason}; fallback temp dir unavailable: {darwin_reason}"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            assert_eq!(screen_macos_temp_dir(&parent, false)?, Ok(()));
+
+            let base_dir = parent.parent().ok_or("probe parent missing parent")?;
+            let name = parent.file_name().ok_or("probe parent missing file name")?;
+            let base_bytes = base_dir.as_os_str().as_bytes();
+            let base_trimmed = base_bytes.strip_suffix(b"/").unwrap_or(base_bytes);
+            let name_bytes = name.as_bytes();
+
+            let mut dot_bytes = Vec::with_capacity(base_trimmed.len() + 3 + name_bytes.len());
+            dot_bytes.extend_from_slice(base_trimmed);
+            dot_bytes.extend_from_slice(b"/./");
+            dot_bytes.extend_from_slice(name_bytes);
+            let dot_path = PathBuf::from(OsString::from_vec(dot_bytes));
+            assert_eq!(
+                screen_macos_temp_dir(&dot_path, false)?,
+                Err(format!(
+                    "temp dir '{}' contains relative path segments",
+                    dot_path.display()
+                )),
+            );
+
+            let mut rep_bytes = Vec::with_capacity(base_trimmed.len() + 2 + name_bytes.len());
+            rep_bytes.extend_from_slice(base_trimmed);
+            rep_bytes.extend_from_slice(b"//");
+            rep_bytes.extend_from_slice(name_bytes);
+            let rep_path = PathBuf::from(OsString::from_vec(rep_bytes));
+            assert_eq!(
+                screen_macos_temp_dir(&rep_path, false)?,
+                Err(format!(
+                    "temp dir '{}' contains repeated path separators",
+                    rep_path.display()
+                )),
+            );
+
+            let nested_etc = parent.join("etc");
+            symlink("private/etc", &nested_etc)?;
+            assert_eq!(
+                screen_macos_temp_dir(&nested_etc, false)?,
+                Err(format!(
+                    "temp dir ancestor '{}' is a symlink",
+                    nested_etc.display()
+                )),
+            );
 
             Ok(())
         }

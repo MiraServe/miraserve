@@ -414,18 +414,50 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Screen the fixture root for UID, mode and filesystem prerequisites.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_unwritable_dir_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Screen the fixture root for UID, raw path segments, mode and filesystem prerequisites.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn host_enforce_fixture_check(base: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
-    use std::path::Component;
 
     let euid = rustix::process::geteuid().as_raw();
     if euid == 0 {
         return Err("running as root (euid 0)".to_owned());
     }
-    if !base.is_absolute() {
+    let raw = base.as_os_str().as_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(format!("temp dir '{}' is not a valid path", base.display()));
+    }
+    if !raw.starts_with(b"/") {
         return Err(format!("temp dir '{}' is not absolute", base.display()));
+    }
+    let raw_segments: Vec<&[u8]> = if raw == b"/" {
+        Vec::new()
+    } else {
+        let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
+        let rest = trimmed.get(1..).unwrap_or(&[]);
+        rest.split(|&b| b == b'/').collect()
+    };
+    if raw_segments.iter().any(|seg| seg.is_empty()) {
+        return Err(format!(
+            "temp dir '{}' contains repeated path separators",
+            base.display()
+        ));
+    }
+    if raw_segments.iter().any(|seg| *seg == b"." || *seg == b"..") {
+        return Err(format!(
+            "temp dir '{}' contains relative path segments",
+            base.display()
+        ));
     }
 
     let check_dir_owner_mode = |dir: &Path, md: &fs::Metadata| -> Result<(), String> {
@@ -453,30 +485,35 @@ fn host_enforce_fixture_check(base: &Path) -> Result<(), String> {
         Ok(())
     };
 
-    let mut cur = PathBuf::new();
-    for comp in base.components() {
-        if matches!(comp, Component::CurDir | Component::ParentDir) {
-            return Err(format!(
-                "temp dir '{}' contains relative path segments",
-                base.display()
-            ));
-        }
-        cur.push(comp);
+    let mut cur = PathBuf::from("/");
+    let root_md = fs::symlink_metadata(&cur)
+        .map_err(|e| format!("stat ancestor '{}' failed: {e}", cur.display()))?;
+    if root_md.file_type().is_symlink() {
+        return Err(format!(
+            "temp dir ancestor '{}' is a symlink; set TMPDIR to a directory without symlinks",
+            cur.display()
+        ));
+    }
+    check_dir_owner_mode(&cur, &root_md)?;
+
+    for seg in raw_segments {
+        cur.push(OsStr::from_bytes(seg));
         let md = fs::symlink_metadata(&cur)
             .map_err(|e| format!("stat ancestor '{}' failed: {e}", cur.display()))?;
         if md.file_type().is_symlink() {
             #[cfg(target_os = "macos")]
             {
-                let expected_target = if cur == Path::new("/var") {
-                    Some(("private/var", "/private/var"))
+                let expected_target: Option<(&[u8], &str)> = if cur == Path::new("/var") {
+                    Some((b"private/var", "/private/var"))
                 } else if cur == Path::new("/etc") {
-                    Some(("private/etc", "/private/etc"))
+                    Some((b"private/etc", "/private/etc"))
                 } else {
                     None
                 };
                 if let Some((target_rel, target_abs)) = expected_target
                     && md.uid() == 0
-                    && fs::read_link(&cur).ok().as_deref() == Some(Path::new(target_rel))
+                    && fs::read_link(&cur)
+                        .is_ok_and(|link| link.as_os_str().as_bytes() == target_rel)
                 {
                     for resolved in [Path::new("/private"), Path::new(target_abs)] {
                         let rmd = fs::symlink_metadata(resolved).map_err(|e| {
@@ -506,7 +543,7 @@ fn host_enforce_fixture_check(base: &Path) -> Result<(), String> {
         use rustix::fs::{CWD, Mode, OFlags, fstatfs, openat};
         let fd = openat(
             CWD,
-            base,
+            &cur,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
@@ -1419,6 +1456,81 @@ fn write_kdl(path: &Path, content: &str) -> std::io::Result<()> {
     fs::write(path, content)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictCheckClass {
+    CleanValid,
+    W035Only,
+}
+
+/// Parse a `check --strict --format json` report and classify it as clean (exit 0)
+/// or W035-only (exit 1).
+fn classify_strict_check_json(
+    case_name: &str,
+    label: &str,
+    out: &std::process::Output,
+) -> Result<(StrictCheckClass, Value), Box<dyn std::error::Error>> {
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|err| {
+        format!(
+            "{case_name}: {label} JSON parse failed: {err}; status={:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        )
+    })?;
+    let no_io_error = v.get("io_error").is_none();
+    let valid = v.get("valid").and_then(Value::as_bool);
+    let strict = v.get("strict").and_then(Value::as_bool);
+    let errors_empty = v
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let warning_codes: Option<Vec<&str>> =
+        v.get("warnings").and_then(Value::as_array).and_then(|arr| {
+            arr.iter()
+                .map(|w| w.get("code").and_then(Value::as_str))
+                .collect()
+        });
+    if no_io_error
+        && valid == Some(true)
+        && strict == Some(true)
+        && errors_empty
+        && warning_codes.as_deref() == Some(&[])
+    {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{case_name}: {label} clean strict check exited with {:?}; expected status 0; stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return Ok((StrictCheckClass::CleanValid, v));
+    }
+    if no_io_error
+        && valid == Some(false)
+        && strict == Some(true)
+        && errors_empty
+        && warning_codes.as_deref() == Some(&["W035"])
+    {
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{case_name}: {label} W035 strict check exited with {:?}; expected status 1; stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return Ok((StrictCheckClass::W035Only, v));
+    }
+    Err(format!(
+        "{case_name}: {label} unexpected strict JSON report (status={:?}): stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    )
+    .into())
+}
+
 #[test]
 fn keyd_compat_corpus() -> TestResult {
     let require_baselines = std::env::var("MIRASERVE_REQUIRE_BASELINE_018").as_deref() == Ok("1");
@@ -2181,9 +2293,8 @@ site "modern.example.test" {{
                 exp_out.stdout
             };
             assert_eq!(
-                exp_out.status.code(),
-                cand_out.status.code(),
-                "{case_name}: explicit compat exit code differs from implicit"
+                exp_out.status, cand_out.status,
+                "{case_name}: explicit compat exit status differs from implicit"
             );
             assert_eq!(
                 exp_stdout_cmp, cand_stdout_cmp,
@@ -2201,9 +2312,8 @@ site "modern.example.test" {{
                 baseline_seen = true;
                 let base_out = run_oneshot_cmd(base_bin, base, &args, envs)?;
                 assert_eq!(
-                    cand_out.status.code(),
-                    base_out.status.code(),
-                    "{case_name}: exit code mismatch vs {label}"
+                    cand_out.status, base_out.status,
+                    "{case_name}: exit status mismatch vs {label}"
                 );
                 let base_stdout_cmp = if norm_stdout {
                     normalize_tracing_bytes(&base_out.stdout, None, None)
@@ -2233,47 +2343,92 @@ site "modern.example.test" {{
         }
         if !baseline_seen {
             if expected_code.is_none() {
+                // Classify the strict filesystem check from JSON diagnostics.
                 let is_json = args.windows(2).any(|w| {
                     w.first().map(String::as_str) == Some("--format")
                         && w.get(1).map(String::as_str) == Some("json")
                 });
-                let landlock_unavailable = if is_json {
-                    serde_json::from_slice::<Value>(&cand_out.stdout).is_ok_and(|v| {
-                        v.get("errors")
-                            .and_then(Value::as_array)
-                            .is_some_and(Vec::is_empty)
-                            && v.get("warnings")
-                                .and_then(Value::as_array)
-                                .is_some_and(|warnings| {
-                                    warnings.iter().any(|w| {
-                                        w.get("code").and_then(Value::as_str) == Some("W035")
-                                    })
-                                })
-                    })
+                let (class, json_val) = if is_json {
+                    classify_strict_check_json(case_name, "candidate", &cand_out)?
                 } else {
-                    std::str::from_utf8(&cand_out.stderr).is_ok_and(|s| {
-                        s.lines()
-                            .any(|line| line.starts_with("warning[W035]: Linux Landlock "))
-                    })
+                    let (first, rest) = args
+                        .split_first()
+                        .ok_or("missing subcommand in strict check case")?;
+                    let mut json_args = Vec::with_capacity(args.len() + 2);
+                    json_args.push(first.clone());
+                    json_args.push("--format".into());
+                    json_args.push("json".into());
+                    json_args.extend_from_slice(rest);
+                    let probe_out = run_oneshot_cmd(&cand, base, &json_args, envs)?;
+                    classify_strict_check_json(case_name, "JSON probe", &probe_out)?
                 };
-                if landlock_unavailable {
-                    assert_eq!(
-                        cand_out.status.code(),
-                        Some(1),
-                        "{case_name}: W035 strict check exited with {:?}; expected status 1; stdout={} stderr={}",
-                        cand_out.status.code(),
-                        String::from_utf8_lossy(&cand_out.stdout),
-                        String::from_utf8_lossy(&cand_out.stderr),
-                    );
-                    eprintln!("not run on this host: Landlock unavailable");
-                } else {
-                    assert_eq!(
-                        cand_out.status.code(),
-                        Some(0),
-                        "{case_name}: candidate exit mismatch; stdout={} stderr={}",
-                        String::from_utf8_lossy(&cand_out.stdout),
-                        String::from_utf8_lossy(&cand_out.stderr),
-                    );
+                match class {
+                    StrictCheckClass::CleanValid => {
+                        if !is_json {
+                            assert_eq!(
+                                cand_out.status.code(),
+                                Some(0),
+                                "{case_name}: candidate exit mismatch; stdout={} stderr={}",
+                                String::from_utf8_lossy(&cand_out.stdout),
+                                String::from_utf8_lossy(&cand_out.stderr),
+                            );
+                            assert_eq!(cand_out.stderr, [] as [u8; 0]);
+                        }
+                    }
+                    StrictCheckClass::W035Only => {
+                        if !is_json {
+                            assert_eq!(
+                                cand_out.status.code(),
+                                Some(1),
+                                "{case_name}: W035 strict check exited with {:?}; expected status 1; stdout={} stderr={}",
+                                cand_out.status.code(),
+                                String::from_utf8_lossy(&cand_out.stdout),
+                                String::from_utf8_lossy(&cand_out.stderr),
+                            );
+                            let source = json_val
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .ok_or("missing source in W035 JSON report")?;
+                            let w035 = json_val
+                                .get("warnings")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .ok_or("missing W035 warning in JSON report")?;
+                            let msg = w035
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .ok_or("missing W035 message in JSON report")?;
+                            assert!(
+                                msg.starts_with("Linux Landlock "),
+                                "{case_name}: unexpected W035 message prefix: {msg}"
+                            );
+                            let help = w035.get("help").and_then(Value::as_str);
+                            let mut expected_stderr = format!("warning[W035]: {msg}\n");
+                            if let Some(h) = help {
+                                use std::fmt::Write as _;
+                                let _ = writeln!(expected_stderr, "  help: {h}");
+                            }
+                            {
+                                use std::fmt::Write as _;
+                                let _ = writeln!(
+                                    expected_stderr,
+                                    "error: configuration '{source}' failed --strict check due to 1 security warning(s) not covered by --allow-warning"
+                                );
+                            }
+                            assert_eq!(
+                                cand_out.stdout,
+                                [] as [u8; 0],
+                                "{case_name}: W035 text strict check produced unexpected stdout: {}",
+                                String::from_utf8_lossy(&cand_out.stdout),
+                            );
+                            assert_eq!(
+                                cand_out.stderr,
+                                expected_stderr.as_bytes(),
+                                "{case_name}: W035 text strict check stderr differed from structured diagnostic\n--- EXPECTED ---\n{expected_stderr}--- ACTUAL ---\n{}",
+                                String::from_utf8_lossy(&cand_out.stderr),
+                            );
+                        }
+                    }
                 }
             } else if let Some(exp) = expected_code {
                 assert_eq!(
@@ -2586,13 +2741,13 @@ site "example.test" {{
         assert_eq!(cand_svc.status.code(), Some(0));
         if let Some(ref b0bd) = baseline_0bd3cbe {
             let b_svc = run_oneshot_cmd(b0bd, base, &svc_args, &[])?;
-            assert_eq!(cand_svc.status.code(), b_svc.status.code());
+            assert_eq!(cand_svc.status, b_svc.status);
             assert_eq!(cand_svc.stdout, b_svc.stdout);
             assert_eq!(cand_svc.stderr, b_svc.stderr);
         }
         if let Some(ref b018) = baseline_018 {
             let b_svc = run_oneshot_cmd(b018, base, &svc_args, &[])?;
-            assert_eq!(cand_svc.status.code(), b_svc.status.code());
+            assert_eq!(cand_svc.status, b_svc.status);
             assert_eq!(cand_svc.stderr, b_svc.stderr);
             let cand_lines: Vec<&[u8]> = cand_svc.stdout.split_inclusive(|&b| b == b'\n').collect();
             let b_lines: Vec<&[u8]> = b_svc.stdout.split_inclusive(|&b| b == b'\n').collect();
@@ -2663,13 +2818,13 @@ site "example.test" {{
         );
         if let Some(ref b0bd) = baseline_0bd3cbe {
             let b_tp = run_oneshot_cmd(b0bd, base, &tp_args, &[])?;
-            assert_eq!(cand_tp.status.code(), b_tp.status.code());
+            assert_eq!(cand_tp.status, b_tp.status);
             assert_eq!(cand_tp.stdout, b_tp.stdout);
             assert_eq!(cand_tp.stderr, b_tp.stderr);
         }
         if let Some(ref b018) = baseline_018 {
             let b_tp = run_oneshot_cmd(b018, base, &tp_args, &[])?;
-            assert_eq!(cand_tp.status.code(), b_tp.status.code());
+            assert_eq!(cand_tp.status, b_tp.status);
             assert_eq!(cand_tp.stderr, b_tp.stderr);
             let matches: Vec<usize> = b_tp
                 .stdout
@@ -2944,7 +3099,7 @@ fn keyd_enforce_startup_refusals_and_log_format() -> TestResult {
     let sock = sock_dir.join("never-bound.sock");
     let euid = rustix::process::geteuid().as_raw();
 
-    // Help text includes the new options with expected descriptions.
+    // Check both option names and the log-format description.
     let help_out = run_oneshot_cmd(
         &candidate_bin(),
         base,
@@ -3363,21 +3518,18 @@ fn keyd_enforce_live_daemon_serves_tls13_and_emits_summary() -> TestResult {
         Ok(t) => t,
         Err(err) => {
             #[cfg(target_os = "macos")]
-            {
+            if is_unwritable_dir_error(&err) {
                 eprintln!(
                     "not run on this host: temp dir '{}' is not writable: {err}",
                     temp_parent.display()
                 );
                 return Ok(());
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return Err(format!(
-                    "cannot create live enforce daemon fixture in '{}': {err}",
-                    temp_parent.display()
-                )
-                .into());
-            }
+            return Err(format!(
+                "cannot create live enforce daemon fixture in '{}': {err}",
+                temp_parent.display()
+            )
+            .into());
         }
     };
     let base = tmp.path();
@@ -3474,11 +3626,18 @@ fn keyd_enforce_linux_without_openat2() -> TestResult {
     let tmp = match TempDir::new("openat2-filter") {
         Ok(t) => t,
         Err(err) => {
-            eprintln!(
-                "not run on this host: temp dir '{}' is not writable: {err}",
+            if is_unwritable_dir_error(&err) {
+                eprintln!(
+                    "not run on this host: temp dir '{}' is not writable: {err}",
+                    temp_parent.display()
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "cannot create openat2-filter fixture in '{}': {err}",
                 temp_parent.display()
-            );
-            return Ok(());
+            )
+            .into());
         }
     };
     let base = tmp.path();

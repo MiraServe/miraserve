@@ -1694,8 +1694,9 @@ mod tests {
             format: Some(CheckStorageFormat::Json),
         };
 
-        let run_hooked =
+        let run_hooked_with_mode =
             |args: &KeydArgs,
+             start_daemon: bool,
              early_res: Result<EarlyProcessIdentity, (KeyStorageReason, ProcessIdentityReport)>|
              -> (EnforcedLoadOutcome, usize, usize) {
                 let slot_dispatches = AtomicUsize::new(0);
@@ -1703,8 +1704,8 @@ mod tests {
                 let mut captured: Option<EnforcedLoadOutcome> = None;
                 let _ = execute_enforced_pipeline_with_hooks(
                     args,
-                    false,
-                    false,
+                    start_daemon,
+                    start_daemon,
                     || early_res,
                     |_store, _cand, _is_def, _ctx| {
                         slot_dispatches.fetch_add(1, Ordering::SeqCst);
@@ -1716,7 +1717,8 @@ mod tests {
                         })
                     },
                     || {
-                        pre_bind_dispatches.fetch_add(1, Ordering::SeqCst);
+                        let calls = pre_bind_dispatches.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert_eq!(calls, 0, "pre-bind hook invoked");
                     },
                     |outcome| {
                         captured = Some(outcome);
@@ -1732,6 +1734,13 @@ mod tests {
                     slot_dispatches.load(Ordering::SeqCst),
                     pre_bind_dispatches.load(Ordering::SeqCst),
                 )
+            };
+
+        let run_hooked =
+            |args: &KeydArgs,
+             early_res: Result<EarlyProcessIdentity, (KeyStorageReason, ProcessIdentityReport)>|
+             -> (EnforcedLoadOutcome, usize, usize) {
+                run_hooked_with_mode(args, false, early_res)
             };
 
         let self_early = EarlyProcessIdentity {
@@ -2055,14 +2064,17 @@ mod tests {
         assert_eq!(loads_bp, 0);
         assert_eq!(binds_bp, 0);
 
-        // Dev-certificate generation failure reports dev_cert_generation_failed with empty slots.
+        // Run the dev-certificate generation refusal case with daemon start-up enabled.
         let mut args_bad_dev = base_args();
         args_bad_dev.cert = None;
         args_bad_dev.key = None;
         args_bad_dev.dev_tls = true;
+        args_bad_dev.check_storage = false;
+        args_bad_dev.format = None;
         args_bad_dev.hosts = vec!["invalid\u{00e9}.test".to_owned()];
-        let (out_bad_dev, loads_bad_dev, _) = run_hooked(
+        let (out_bad_dev, loads_bad_dev, binds_bad_dev) = run_hooked_with_mode(
             &args_bad_dev,
+            true,
             Ok(EarlyProcessIdentity {
                 euid: 2000,
                 egid: 2000,
@@ -2080,6 +2092,7 @@ mod tests {
             Some(SocketPolicyReport::UnixSameUidOnly)
         );
         assert_eq!(loads_bad_dev, 0);
+        assert_eq!(binds_bad_dev, 0);
 
         Ok(())
     }

@@ -3292,7 +3292,7 @@ mod linux_storage_oracles {
             )
         })?;
         assert!(
-            rro_os_reason.contains("os error 13"),
+            rro_os_reason.ends_with("(os error 13)"),
             "expected EACCES (os error 13) in --fs writable error message: {rro_msg}"
         );
         let expected_rro_err = serde_json::json!({
