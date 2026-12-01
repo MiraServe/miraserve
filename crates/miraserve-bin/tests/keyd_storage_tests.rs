@@ -1127,19 +1127,17 @@ fn probe_unix_keyd_peer_closure(
                 stream.flush().await
             }
             .await;
-            if let Err(err) = write_res {
-                return if matches!(
+            if let Err(err) = write_res
+                && !matches!(
                     err.kind(),
                     ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-                ) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "unauthorized-peer probe write on '{}' failed ({:?}): {err}",
-                        sock.display(),
-                        err.kind()
-                    ))
-                };
+                )
+            {
+                return Err(format!(
+                    "unauthorized-peer probe write on '{}' failed ({:?}): {err}",
+                    sock.display(),
+                    err.kind()
+                ));
             }
             let mut buf = [0_u8; 16];
             match stream.read(&mut buf).await {
@@ -6061,9 +6059,28 @@ site "default.example.test" {{
         String::from_utf8(live_out.stderr)?.contains("INFO key_storage_enforced mode=\"enforce\""),
         "missing enforce summary in live keyd stderr"
     );
+    let mut shutdown_lines = live_stdout
+        .lines()
+        .filter(|line| line.contains("shutting down miraserve-keyd"));
+    let shutdown_line = shutdown_lines.next().ok_or_else(|| {
+        format!("missing keyd shutdown record in live keyd stdout: {live_stdout:?}")
+    })?;
     assert!(
-        live_stdout.contains("signatures_served=1"),
-        "expected keyd to serve 1 TLS 1.3 handshake signature"
+        shutdown_lines.next().is_none(),
+        "expected a single keyd shutdown record in live keyd stdout: {live_stdout:?}"
+    );
+    let mut signature_values = shutdown_line
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix("signatures_served="));
+    assert_eq!(
+        signature_values.next(),
+        Some("1"),
+        "expected keyd shutdown record to report signatures_served=1, got: {shutdown_line:?}"
+    );
+    assert_eq!(
+        signature_values.next(),
+        None,
+        "expected a single signatures_served field in keyd shutdown record, got: {shutdown_line:?}"
     );
 
     // Check root refusal with --dev-tls and a malformed endpoint.
