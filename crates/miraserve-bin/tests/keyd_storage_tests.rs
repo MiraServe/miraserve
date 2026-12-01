@@ -2975,14 +2975,66 @@ site "example.test" {{
         false,
         false,
     )?;
-    compare_oneshot(
-        "case17f_version",
-        vec!["version".into()],
-        &[],
-        Some(0),
-        false,
-        false,
-    )?;
+    // Case 17f: `version` output matches each 0.1.8 baseline byte-for-byte apart from the
+    // first-line package version.
+    {
+        const BASELINE_VERSION_LINE: &[u8] = b"miraserve 0.1.8";
+        let version_args = vec!["version".into()];
+        let cand_ver = run_oneshot_cmd(&cand, base, &version_args, &[])?;
+        assert_eq!(
+            cand_ver.status.code(),
+            Some(0),
+            "case17f_version: candidate exit mismatch; stdout={} stderr={}",
+            String::from_utf8_lossy(&cand_ver.stdout),
+            String::from_utf8_lossy(&cand_ver.stderr),
+        );
+        let candidate_version_line = format!("miraserve {}", env!("CARGO_PKG_VERSION"));
+        for (label, maybe_bin) in [("0bd3cbe", &baseline_0bd3cbe), ("v0.1.8", &baseline_018)] {
+            if let Some(base_bin) = maybe_bin {
+                let base_ver = run_oneshot_cmd(base_bin, base, &version_args, &[])?;
+                assert_eq!(
+                    cand_ver.status, base_ver.status,
+                    "case17f_version: exit status mismatch vs {label}"
+                );
+                let (base_first_line, base_rest) =
+                    match base_ver.stdout.iter().position(|&b| b == b'\n') {
+                        Some(nl) => {
+                            let head = base_ver.stdout.get(..nl).unwrap_or(&[]);
+                            let stripped = head.strip_suffix(b"\r").unwrap_or(head);
+                            (
+                                stripped,
+                                base_ver.stdout.get(stripped.len()..).unwrap_or(&[]),
+                            )
+                        }
+                        None => (base_ver.stdout.as_slice(), [].as_slice()),
+                    };
+                assert_eq!(
+                    base_first_line,
+                    BASELINE_VERSION_LINE,
+                    "case17f_version: baseline {label} first line must be exactly 'miraserve 0.1.8', got {:?}",
+                    String::from_utf8_lossy(base_first_line),
+                );
+                let mut expected_stdout =
+                    Vec::with_capacity(candidate_version_line.len() + base_rest.len());
+                expected_stdout.extend_from_slice(candidate_version_line.as_bytes());
+                expected_stdout.extend_from_slice(base_rest);
+                assert_eq!(
+                    cand_ver.stdout,
+                    expected_stdout,
+                    "case17f_version: stdout bytes mismatch vs {label}\n--- EXPECTED ---\n{}\n--- CAND ---\n{}",
+                    String::from_utf8_lossy(&expected_stdout),
+                    String::from_utf8_lossy(&cand_ver.stdout),
+                );
+                assert_eq!(
+                    cand_ver.stderr,
+                    base_ver.stderr,
+                    "case17f_version: stderr bytes mismatch vs {label}\n--- BASE ---\n{}\n--- CAND ---\n{}",
+                    String::from_utf8_lossy(&base_ver.stderr),
+                    String::from_utf8_lossy(&cand_ver.stderr),
+                );
+            }
+        }
+    }
 
     // Compare generated systemd-keyd output with the supplied references.
     {
