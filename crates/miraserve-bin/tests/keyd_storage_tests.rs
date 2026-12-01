@@ -17,7 +17,7 @@ mod kdl_test_util;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::io::Read as _;
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
@@ -165,8 +165,8 @@ impl ChildGuard {
 /// background thread so callers and `Drop` implementations never block indefinitely.
 fn detach_child_cleanup(
     mut child: Option<Child>,
-    out_thread: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
-    err_thread: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    out_thread: Option<std::thread::JoinHandle<()>>,
+    err_thread: Option<std::thread::JoinHandle<()>>,
 ) {
     if let Some(c) = child.as_mut() {
         let _ = c.kill();
@@ -227,8 +227,8 @@ fn pipe_read_error(source: std::io::Error, partial: Vec<u8>) -> std::io::Error {
 }
 
 struct PipeReader {
-    thread: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
-    done_rx: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<()>,
+    done_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     snapshot: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
@@ -245,10 +245,10 @@ fn spawn_pipe_reader<R>(pipe: Option<R>) -> PipeReader
 where
     R: std::io::Read + Send + 'static,
 {
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
     let snapshot = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let snap_writer = std::sync::Arc::clone(&snapshot);
-    let thread = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+    let thread = std::thread::spawn(move || {
         let mut all = Vec::new();
         let res = if let Some(mut p) = pipe {
             let mut chunk = [0_u8; 4096];
@@ -270,8 +270,7 @@ where
         } else {
             Ok(all)
         };
-        let _ = done_tx.send(());
-        res
+        let _ = done_tx.send(res);
     });
     PipeReader {
         thread,
@@ -281,29 +280,29 @@ where
 }
 
 enum ReaderFinish {
-    Done(Result<std::io::Result<Vec<u8>>, &'static str>),
+    Done {
+        result: Result<std::io::Result<Vec<u8>>, &'static str>,
+        thread: std::thread::JoinHandle<()>,
+    },
     TimedOut(PipeReader),
 }
 
 fn finish_reader_until(reader: PipeReader, deadline: Instant) -> ReaderFinish {
-    let completed = match reader.done_rx.try_recv() {
-        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
-        Err(std::sync::mpsc::TryRecvError::Empty) => {
-            match deadline.checked_duration_since(Instant::now()) {
-                Some(remaining) => matches!(
-                    reader.done_rx.recv_timeout(remaining),
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-                ),
-                None => false,
-            }
-        }
-    };
-    if !completed {
+    let now = Instant::now();
+    if now >= deadline {
         return ReaderFinish::TimedOut(reader);
     }
-    match reader.thread.join() {
-        Ok(io_res) => ReaderFinish::Done(Ok(io_res)),
-        Err(_) => ReaderFinish::Done(Err("reader thread panicked")),
+    let remaining = deadline.saturating_duration_since(now);
+    match reader.done_rx.recv_timeout(remaining) {
+        Ok(io_res) => ReaderFinish::Done {
+            result: Ok(io_res),
+            thread: reader.thread,
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ReaderFinish::Done {
+            result: Err("reader channel disconnected before completion"),
+            thread: reader.thread,
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ReaderFinish::TimedOut(reader),
     }
 }
 
@@ -315,8 +314,9 @@ fn format_finished_stream(res: &Result<std::io::Result<Vec<u8>>, &'static str>) 
     }
 }
 
-/// Joins pre-spawned `stdout` and `stderr` readers after `child` has exited, bounded by
-/// `deadline`, requiring a clean EOF on both streams before returning `Ok(Output)`.
+/// Receives final results from pre-spawned `stdout` and `stderr` readers after `child` has
+/// exited, bounded by `deadline`, requiring a clean EOF on both streams before returning
+/// `Ok(Output)`. Reader thread joins are delegated to the detached supervisor.
 fn collect_readers_until(
     status: ExitStatus,
     out_reader: PipeReader,
@@ -324,8 +324,8 @@ fn collect_readers_until(
     deadline: Instant,
     timeout: Duration,
 ) -> Result<Output, String> {
-    let out_done = match finish_reader_until(out_reader, deadline) {
-        ReaderFinish::Done(res) => res,
+    let (out_done, out_thread) = match finish_reader_until(out_reader, deadline) {
+        ReaderFinish::Done { result, thread } => (result, thread),
         ReaderFinish::TimedOut(out_reader) => {
             let out_snap = out_reader.snapshot_lossy();
             let err_snap = err_reader.snapshot_lossy();
@@ -336,18 +336,20 @@ fn collect_readers_until(
             ));
         }
     };
-    let err_done = match finish_reader_until(err_reader, deadline) {
-        ReaderFinish::Done(res) => res,
+    let (err_done, err_thread) = match finish_reader_until(err_reader, deadline) {
+        ReaderFinish::Done { result, thread } => (result, thread),
         ReaderFinish::TimedOut(err_reader) => {
             let out_fmt = format_finished_stream(&out_done);
             let err_snap = err_reader.snapshot_lossy();
-            detach_child_cleanup(None, None, Some(err_reader.thread));
+            detach_child_cleanup(None, Some(out_thread), Some(err_reader.thread));
             return Err(format!(
                 "stderr pipe did not reach EOF within {timeout:?} after child exit {:?}\nstdout={out_fmt}\nstderr={err_snap}",
                 status.code(),
             ));
         }
     };
+
+    detach_child_cleanup(None, Some(out_thread), Some(err_thread));
 
     match (out_done, err_done) {
         (Ok(Ok(stdout)), Ok(Ok(stderr))) => Ok(Output {
@@ -380,7 +382,8 @@ fn wait_child_handles_until(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let now = Instant::now();
+                if now >= deadline {
                     let out_snap = out_reader.snapshot_lossy();
                     let err_snap = err_reader.snapshot_lossy();
                     detach_child_cleanup(
@@ -391,7 +394,8 @@ fn wait_child_handles_until(
                     return Err(format!(
                         "child process did not exit within {timeout:?}\nstdout={out_snap}\nstderr={err_snap}",
                     ));
-                };
+                }
+                let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(e) => {
@@ -1078,6 +1082,99 @@ fn raw_unix_keyd_roundtrip(sock: &Path, req_json: &[u8]) -> Result<Vec<u8>, Stri
     raw_unix_keyd_roundtrip_until(sock, req_json, Instant::now() + Duration::from_secs(5))
 }
 
+/// Connects to `sock`, sends a framed request, and verifies that the connected peer closes the
+/// stream without returning response bytes before `timeout`. Runtime setup, connect, and timeout
+/// errors are returned as failures.
+#[cfg(target_os = "linux")]
+fn probe_unix_keyd_peer_closure(
+    sock: &Path,
+    req_json: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let deadline = Instant::now() + timeout;
+    let rt = build_ipc_runtime()?;
+    let mut stream = match connect_unix_until(&rt, sock, deadline) {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            return Err(format!(
+                "connect '{}' for unauthorized-peer probe failed: {err}",
+                sock.display()
+            ));
+        }
+        Err(()) => {
+            return Err(format!(
+                "connect '{}' for unauthorized-peer probe timed out within {timeout:?}",
+                sock.display()
+            ));
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "unauthorized-peer probe on '{}' timed out within {timeout:?}",
+            sock.display()
+        ));
+    }
+    let len = u32::try_from(req_json.len())
+        .map_err(|err| format!("unauthorized-peer probe request length invalid: {err}"))?;
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let outcome = rt.block_on(async {
+        tokio::time::timeout_at(tokio_deadline, async {
+            let write_res = async {
+                stream.write_all(&len.to_be_bytes()).await?;
+                stream.write_all(req_json).await?;
+                stream.flush().await
+            }
+            .await;
+            if let Err(err) = write_res {
+                return if matches!(
+                    err.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "unauthorized-peer probe write on '{}' failed ({:?}): {err}",
+                        sock.display(),
+                        err.kind()
+                    ))
+                };
+            }
+            let mut buf = [0_u8; 16];
+            match stream.read(&mut buf).await {
+                Ok(0) => Ok(()),
+                Ok(n) => Err(format!(
+                    "unauthorized peer unexpectedly received {n} response byte(s) over '{}'",
+                    sock.display()
+                )),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(format!(
+                    "unauthorized-peer probe read on '{}' failed ({:?}): {err}",
+                    sock.display(),
+                    err.kind()
+                )),
+            }
+        })
+        .await
+    });
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(format!(
+            "unauthorized-peer probe on '{}' timed out within {timeout:?} waiting for peer closure",
+            sock.display()
+        )),
+    }
+}
+
 #[cfg(unix)]
 const KEYD_READY_MESSAGE: &[u8] = b"miraserve-keyd ready; awaiting worker signing IPC";
 
@@ -1106,6 +1203,70 @@ enum ReadyEvent {
     Ready,
     Eof,
     ReadError(String),
+}
+
+/// Spawns a line-scanning pipe reader that signals `ReadyEvent::Ready` on the first line matching
+/// `is_ready_line`, retains every byte verbatim, and sends the final `io::Result<Vec<u8>>` through
+/// the `PipeReader` completion channel.
+#[cfg(unix)]
+fn spawn_ready_line_reader<R, F>(
+    pipe: R,
+    is_ready_line: F,
+) -> (PipeReader, std::sync::mpsc::Receiver<ReadyEvent>)
+where
+    R: std::io::Read + Send + 'static,
+    F: Fn(&[u8]) -> bool + Send + 'static,
+{
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<ReadyEvent>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let snap_writer = std::sync::Arc::clone(&snapshot);
+    let thread = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut reader = BufReader::new(pipe);
+        let mut all = Vec::new();
+        let mut signaled = false;
+        let res = loop {
+            let mut line = Vec::new();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break Ok(all),
+                Ok(_) => {
+                    all.extend_from_slice(&line);
+                    if let Ok(mut guard) = snap_writer.lock() {
+                        guard.extend_from_slice(&line);
+                    }
+                    if !signaled && is_ready_line(&line) {
+                        signaled = true;
+                        let _ = ready_tx.send(ReadyEvent::Ready);
+                    }
+                }
+                Err(err) => {
+                    all.extend_from_slice(&line);
+                    if let Ok(mut guard) = snap_writer.lock() {
+                        guard.extend_from_slice(&line);
+                    }
+                    if !signaled {
+                        signaled = true;
+                        let _ = ready_tx.send(ReadyEvent::ReadError(err.to_string()));
+                    }
+                    break Err(pipe_read_error(err, all));
+                }
+            }
+        };
+        drop(reader);
+        if !signaled {
+            let _ = ready_tx.send(ReadyEvent::Eof);
+        }
+        let _ = done_tx.send(res);
+    });
+    (
+        PipeReader {
+            thread,
+            done_rx,
+            snapshot,
+        },
+        ready_rx,
+    )
 }
 
 /// Manages a running `keyd` child process while incrementally reading its stdout on a helper
@@ -1137,54 +1298,7 @@ impl KeydProcess {
             .take()
             .ok_or_else(|| "missing keyd stderr pipe".to_owned())?;
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<ReadyEvent>();
-        let (out_done_tx, out_done_rx) = std::sync::mpsc::channel::<()>();
-        let out_snapshot = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let out_snap_writer = std::sync::Arc::clone(&out_snapshot);
-        let out_thread = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-            use std::io::{BufRead as _, BufReader};
-            let mut reader = BufReader::new(stdout_pipe);
-            let mut all = Vec::new();
-            let mut signaled = false;
-            let res = loop {
-                let mut line = Vec::new();
-                match reader.read_until(b'\n', &mut line) {
-                    Ok(0) => break Ok(all),
-                    Ok(_) => {
-                        all.extend_from_slice(&line);
-                        if let Ok(mut guard) = out_snap_writer.lock() {
-                            guard.extend_from_slice(&line);
-                        }
-                        if !signaled && is_keyd_ready_record(&line) {
-                            signaled = true;
-                            let _ = ready_tx.send(ReadyEvent::Ready);
-                        }
-                    }
-                    Err(err) => {
-                        all.extend_from_slice(&line);
-                        if let Ok(mut guard) = out_snap_writer.lock() {
-                            guard.extend_from_slice(&line);
-                        }
-                        if !signaled {
-                            signaled = true;
-                            let _ = ready_tx.send(ReadyEvent::ReadError(err.to_string()));
-                        }
-                        break Err(pipe_read_error(err, all));
-                    }
-                }
-            };
-            drop(reader);
-            if !signaled {
-                let _ = ready_tx.send(ReadyEvent::Eof);
-            }
-            let _ = out_done_tx.send(());
-            res
-        });
-        let out_reader = PipeReader {
-            thread: out_thread,
-            done_rx: out_done_rx,
-            snapshot: out_snapshot,
-        };
+        let (out_reader, ready_rx) = spawn_ready_line_reader(stdout_pipe, is_keyd_ready_record);
         let err_reader = spawn_pipe_reader(Some(stderr_pipe));
 
         Ok(Self {
@@ -1297,7 +1411,8 @@ impl KeydProcess {
         deadline: Instant,
         timeout: Duration,
     ) -> Result<(), String> {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(self.timeout_error(
                 &format!(
                     "keyd did not report ready for socket '{}' within {timeout:?}",
@@ -1305,21 +1420,33 @@ impl KeydProcess {
                 ),
                 sock,
             ));
-        };
+        }
+        let remaining = deadline.saturating_duration_since(now);
         match self.ready_rx.recv_timeout(remaining) {
-            Ok(ReadyEvent::Ready) => match self.guard.as_mut()?.try_wait() {
-                Ok(None) => Ok(()),
-                Ok(Some(status)) => {
-                    Err(self.exited_before_ready_error(sock, status, deadline, timeout))
+            Ok(ReadyEvent::Ready) => {
+                if Instant::now() >= deadline {
+                    return Err(self.timeout_error(
+                        &format!(
+                            "keyd did not report ready for socket '{}' within {timeout:?}",
+                            sock.display()
+                        ),
+                        sock,
+                    ));
                 }
-                Err(err) => {
-                    let details = self.detach_and_snapshot();
-                    Err(format!(
-                        "failed to inspect keyd process status for socket '{}': {err}{details}",
-                        sock.display()
-                    ))
+                match self.guard.as_mut()?.try_wait() {
+                    Ok(None) => Ok(()),
+                    Ok(Some(status)) => {
+                        Err(self.exited_before_ready_error(sock, status, deadline, timeout))
+                    }
+                    Err(err) => {
+                        let details = self.detach_and_snapshot();
+                        Err(format!(
+                            "failed to inspect keyd process status for socket '{}': {err}{details}",
+                            sock.display()
+                        ))
+                    }
                 }
-            },
+            }
             Ok(ReadyEvent::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(self.stdout_closed_before_ready_error(sock, deadline, timeout))
             }
@@ -1965,97 +2092,207 @@ fn run_inproc_server_case(
         .take()
         .ok_or_else(|| "missing stderr pipe".to_owned())?;
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    let out_thread = std::thread::spawn(move || {
-        use std::io::{BufRead as _, BufReader};
-        let mut reader = BufReader::new(stdout_pipe);
-        let mut all = Vec::new();
-        let mut signaled = false;
-        loop {
-            let mut line = Vec::new();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if !signaled
-                        && line
-                            .windows(b"MiraServe listening kind=Http3Udp".len())
-                            .any(|w| w == b"MiraServe listening kind=Http3Udp")
-                    {
-                        signaled = true;
-                        let _ = ready_tx.send(());
-                    }
-                    all.extend_from_slice(&line);
+    let (out_reader, ready_rx) = spawn_ready_line_reader(stdout_pipe, |line| {
+        line.windows(b"MiraServe listening kind=Http3Udp".len())
+            .any(|w| w == b"MiraServe listening kind=Http3Udp")
+    });
+    let err_reader = spawn_pipe_reader(Some(stderr_pipe));
+
+    let detach_inproc =
+        |guard: &mut ChildGuard, out_reader: PipeReader, err_reader: PipeReader| -> String {
+            let out_snap = out_reader.snapshot_lossy();
+            let err_snap = err_reader.snapshot_lossy();
+            detach_child_cleanup(
+                guard.take().ok(),
+                Some(out_reader.thread),
+                Some(err_reader.thread),
+            );
+            format!("\nstdout={out_snap}\nstderr={err_snap}")
+        };
+
+    let ready_timeout = Duration::from_secs(10);
+    let ready_deadline = Instant::now() + ready_timeout;
+    match ready_rx.recv_timeout(ready_timeout) {
+        Ok(ReadyEvent::Ready) => {
+            if Instant::now() >= ready_deadline {
+                let details = detach_inproc(&mut guard, out_reader, err_reader);
+                return Err(format!(
+                    "in-process server did not report ready within {ready_timeout:?}{details}"
+                ));
+            }
+            match guard.as_mut().map(Child::try_wait) {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(st))) => {
+                    let details = detach_inproc(&mut guard, out_reader, err_reader);
+                    return Err(format!(
+                        "in-process server exited early ({:?}) after reporting ready{details}",
+                        st.code()
+                    ));
+                }
+                Ok(Err(err)) => {
+                    let details = detach_inproc(&mut guard, out_reader, err_reader);
+                    return Err(format!(
+                        "in-process try_wait failed after ready event: {err}{details}"
+                    ));
+                }
+                Err(err) => {
+                    let details = detach_inproc(&mut guard, out_reader, err_reader);
+                    return Err(format!("{err}{details}"));
                 }
             }
         }
-        all
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let mut p = stderr_pipe;
-        let _ = p.read_to_end(&mut all);
-        all
-    });
-
-    if ready_rx.recv_timeout(Duration::from_secs(10)).is_err() {
-        let _ = guard.as_mut().map(Child::kill);
-        let _ = guard.take().map(|mut c| c.wait());
-        let out = out_thread.join().unwrap_or_default();
-        let err = err_thread.join().unwrap_or_default();
-        return Err(format!(
-            "in-process server did not report ready within 10s\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err)
-        ));
+        Ok(ReadyEvent::Eof) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return match wait_child_handles_until(
+                &mut guard,
+                out_reader,
+                err_reader,
+                ready_deadline,
+                ready_timeout,
+            ) {
+                Ok(o) => Err(format!(
+                    "in-process server exited prematurely ({:?}) before reporting ready\nstdout={}\nstderr={}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )),
+                Err(wait_err) => Err(format!(
+                    "in-process server closed stdout before reporting ready: {wait_err}"
+                )),
+            };
+        }
+        Ok(ReadyEvent::ReadError(read_err)) => {
+            let details = detach_inproc(&mut guard, out_reader, err_reader);
+            return Err(format!(
+                "in-process server stdout read failed before ready: {read_err}{details}"
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let details = detach_inproc(&mut guard, out_reader, err_reader);
+            return Err(format!(
+                "in-process server did not report ready within {ready_timeout:?}{details}"
+            ));
+        }
     }
 
     // Wait for the server's reload status file to report ready.
-    let status_deadline = Instant::now() + Duration::from_secs(10);
+    let status_timeout = Duration::from_secs(10);
+    let status_deadline = Instant::now() + status_timeout;
     loop {
+        match guard.as_mut().map(Child::try_wait) {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(st))) => {
+                let details = detach_inproc(&mut guard, out_reader, err_reader);
+                return Err(format!(
+                    "in-process server exited early ({:?}) before writing ready status{details}",
+                    st.code()
+                ));
+            }
+            Ok(Err(err)) => {
+                let details = detach_inproc(&mut guard, out_reader, err_reader);
+                return Err(format!(
+                    "in-process try_wait failed while waiting for ready status: {err}{details}"
+                ));
+            }
+            Err(err) => {
+                let details = detach_inproc(&mut guard, out_reader, err_reader);
+                return Err(format!("{err}{details}"));
+            }
+        }
         if let Ok(raw) = fs::read_to_string(&status_file)
             && raw.lines().any(|l| l == "status=ready")
         {
             break;
         }
-        if Instant::now() >= status_deadline {
-            let _ = guard.as_mut().map(Child::kill);
-            let _ = guard.take().map(|mut c| c.wait());
-            return Err("in-process server did not write ready status within 10s".to_owned());
+        let now = Instant::now();
+        if now >= status_deadline {
+            let details = detach_inproc(&mut guard, out_reader, err_reader);
+            return Err(format!(
+                "in-process server did not write ready status within {status_timeout:?}{details}"
+            ));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let remaining = status_deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 
-    send_sigterm(&guard)?;
-    let mut child = guard.take()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("in-process server did not exit after SIGTERM within 10s".to_owned());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("in-process try_wait failed: {e}"));
-            }
-        }
-    };
-    let stdout = out_thread
-        .join()
-        .map_err(|_| "stdout reader panicked".to_owned())?;
-    let stderr = err_thread
-        .join()
-        .map_err(|_| "stderr reader panicked".to_owned())?;
+    if let Err(err) = send_sigterm(&guard) {
+        let details = detach_inproc(&mut guard, out_reader, err_reader);
+        return Err(format!("{err}{details}"));
+    }
+    let exit_timeout = Duration::from_secs(10);
+    let out = wait_child_handles_until(
+        &mut guard,
+        out_reader,
+        err_reader,
+        Instant::now() + exit_timeout,
+        exit_timeout,
+    )?;
     let port_str = port.to_string();
     Ok((
-        status.code(),
-        normalize_tracing_bytes(&stdout, Some(port_str.as_bytes()), None),
-        stderr,
+        out.status.code(),
+        normalize_tracing_bytes(&out.stdout, Some(port_str.as_bytes()), None),
+        out.stderr,
     ))
+}
+
+#[cfg(not(unix))]
+enum TcpProbeAttempt {
+    Ready,
+    Retryable(String),
+    TimedOut,
+}
+
+/// Runs a single authenticated loopback TCP `ListCerts` probe with I/O timeouts capped by the
+/// remaining time before `deadline`, returning `TimedOut` as soon as `deadline` expires.
+#[cfg(not(unix))]
+fn probe_tcp_keyd_until(
+    addr: std::net::SocketAddr,
+    secret: [u8; 32],
+    deadline: Instant,
+) -> Result<TcpProbeAttempt, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Ok(TcpProbeAttempt::TimedOut);
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe_client =
+        miraserve_tls::KeydClient::with_auth_secret(KeydEndpoint::LoopbackTcp(addr), secret)
+            .with_io_timeout(remaining);
+    let _probe_thread = std::thread::Builder::new()
+        .name("test-tcp-keyd-probe".to_owned())
+        .spawn(move || {
+            let res = probe_client
+                .probe_access()
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("spawn TCP keyd probe thread failed: {e}"))?;
+    let wait_now = Instant::now();
+    if wait_now >= deadline {
+        return Ok(TcpProbeAttempt::TimedOut);
+    }
+    let wait_remaining = deadline.saturating_duration_since(wait_now);
+    match rx.recv_timeout(wait_remaining) {
+        Ok(Ok(())) => {
+            if Instant::now() >= deadline {
+                Ok(TcpProbeAttempt::TimedOut)
+            } else {
+                Ok(TcpProbeAttempt::Ready)
+            }
+        }
+        Ok(Err(err)) => {
+            if Instant::now() >= deadline {
+                Ok(TcpProbeAttempt::TimedOut)
+            } else {
+                Ok(TcpProbeAttempt::Retryable(err))
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(TcpProbeAttempt::TimedOut),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("TCP keyd probe channel disconnected before completion".to_owned())
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -2083,18 +2320,64 @@ fn run_tcp_keyd_daemon_case(
     );
     let client =
         miraserve_tls::KeydClient::with_auth_secret(KeydEndpoint::LoopbackTcp(addr), secret);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let ready_timeout = Duration::from_secs(10);
+    let deadline = Instant::now() + ready_timeout;
+    let mut last_probe_err: Option<String> = None;
     loop {
-        if let Ok(Some(st)) = guard.as_mut()?.try_wait() {
-            return Err(format!("keyd TCP exited early with {:?}", st.code()));
+        match guard.as_mut()?.try_wait() {
+            Ok(None) => {}
+            Ok(Some(st)) => {
+                return Err(format!("keyd TCP exited early with {:?}", st.code()));
+            }
+            Err(err) => {
+                return Err(format!("failed to inspect keyd TCP child status: {err}"));
+            }
         }
-        if client.probe_access().is_ok() {
-            break;
+        match probe_tcp_keyd_until(addr, secret, deadline)? {
+            TcpProbeAttempt::Ready => match guard.as_mut()?.try_wait() {
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "keyd TCP endpoint {addr} did not become ready within {ready_timeout:?}"
+                        ));
+                    }
+                    break;
+                }
+                Ok(Some(st)) => {
+                    return Err(format!(
+                        "keyd TCP exited with {:?} during readiness check",
+                        st.code()
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to inspect keyd TCP child status after probe: {err}"
+                    ));
+                }
+            },
+            TcpProbeAttempt::Retryable(err) => {
+                last_probe_err = Some(err);
+            }
+            TcpProbeAttempt::TimedOut => {
+                let detail = last_probe_err
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(" (last probe error: {e})"));
+                return Err(format!(
+                    "keyd TCP endpoint {addr} did not become ready within {ready_timeout:?}{detail}"
+                ));
+            }
         }
-        if Instant::now() >= deadline {
-            return Err(format!("keyd TCP endpoint {addr} did not become ready"));
+        let now = Instant::now();
+        if now >= deadline {
+            let detail = last_probe_err
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" (last probe error: {e})"));
+            return Err(format!(
+                "keyd TCP endpoint {addr} did not become ready within {ready_timeout:?}{detail}"
+            ));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
     }
 
     let bundle = client
@@ -5683,12 +5966,8 @@ site "default.example.test" {{
     let ready_timeout = Duration::from_secs(10);
     live_keyd.wait_ready(&sock, Instant::now() + ready_timeout, ready_timeout)?;
 
-    // Check the root peer request.
-    let root_probe = raw_unix_keyd_roundtrip(&sock, br#"{"op":"list_certs"}"#);
-    assert!(
-        root_probe.is_err(),
-        "root peer must not receive ListCerts over UID-restricted keyd.sock"
-    );
+    // Verify that a connected root peer sees peer closure over UID-restricted keyd.sock.
+    probe_unix_keyd_peer_closure(&sock, br#"{"op":"list_certs"}"#, Duration::from_secs(5))?;
 
     // Start the worker as UID 1001 and verify TLS 1.3 and the HTTP response.
     let mut live_worker = ChildGuard::new(
@@ -5773,12 +6052,17 @@ site "default.example.test" {{
             .into());
         }
     }
+    let live_stdout = String::from_utf8(live_out.stdout)?;
+    assert!(
+        live_stdout.contains("keyd rejected Unix peer with unauthorized UID/GID"),
+        "missing unauthorized Unix peer rejection record in live keyd stdout: {live_stdout:?}"
+    );
     assert!(
         String::from_utf8(live_out.stderr)?.contains("INFO key_storage_enforced mode=\"enforce\""),
         "missing enforce summary in live keyd stderr"
     );
     assert!(
-        String::from_utf8(live_out.stdout)?.contains("signatures_served=1"),
+        live_stdout.contains("signatures_served=1"),
         "expected keyd to serve 1 TLS 1.3 handshake signature"
     );
 
