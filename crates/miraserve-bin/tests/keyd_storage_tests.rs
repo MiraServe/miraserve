@@ -4674,10 +4674,11 @@ fn keyd_check_storage_reports_slot_results_and_preserves_socket_identity() -> Te
                 jv.get("keys").and_then(Value::as_array).map(Vec::len),
                 Some(0)
             );
-            assert!(
-                jv.pointer("/environment/note")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.contains("do not certify the running daemon's mount view"))
+            assert_eq!(
+                jv.pointer("/environment/note").and_then(Value::as_str),
+                Some(
+                    "Run the check with the deployed service's identity, supplementary groups, and mount view. Enforce-mode startup repeats the storage checks."
+                )
             );
             assert!(!absent_sock.exists());
             eprintln!(
@@ -5329,7 +5330,9 @@ site "modern.example.test" {{
                 assert_eq!(out_text.status.code(), Some(1));
                 let text = String::from_utf8(out_text.stdout)?;
                 assert!(text.contains("environment: "));
-                assert!(text.contains("note: Results reflect this process's identity"));
+                assert!(text.contains(
+                    "note: Run the check with the deployed service's identity, supplementary groups, and mount view. Enforce-mode startup repeats the storage checks.\n"
+                ));
                 assert!(text.contains(&format!(
                     "slot server-default: OK origin=config profile={expected_profile_ok} "
                 )));
@@ -6318,10 +6321,11 @@ fn keyd_systemd_transient_dev_preflight() -> TestResult {
     );
     let v: Value = serde_json::from_slice(&tr.stdout)?;
     assert_eq!(v.get("passed").and_then(Value::as_bool), Some(true));
-    assert!(
-        v.pointer("/environment/note")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("do not certify the running daemon's mount view"))
+    assert_eq!(
+        v.pointer("/environment/note").and_then(Value::as_str),
+        Some(
+            "Run the check with the deployed service's identity, supplementary groups, and mount view. Enforce-mode startup repeats the storage checks."
+        )
     );
     Ok(())
 }

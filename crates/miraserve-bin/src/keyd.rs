@@ -101,7 +101,7 @@ impl<E: ValueEnum + Clone + Send + Sync + 'static> clap::builder::TypedValuePars
 }
 
 /// Fixed scope note included in every `--check-storage` report (text and JSON).
-const PREFLIGHT_ENV_NOTE: &str = "Results reflect this process's identity, supplementary groups, and mount view at execution time and do not certify the running daemon's mount view; run with the deployed service settings. Startup repeats enforcement.";
+const PREFLIGHT_ENV_NOTE: &str = "Run the check with the deployed service's identity, supplementary groups, and mount view. Enforce-mode startup repeats the storage checks.";
 
 /// CLI arguments for `miraserve keyd`.
 #[derive(Debug, Args)]
