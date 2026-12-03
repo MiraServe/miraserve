@@ -468,6 +468,10 @@ impl SandboxPolicy {
                 "/etc/hosts",
             ] {
                 let p = PathBuf::from(sys_ro);
+                if sys_ro == "/etc/ca-certificates.conf" && ca_package_manifest_is_package_only(&p)
+                {
+                    continue;
+                }
                 if p.exists() {
                     if let Ok(canon) = std::fs::canonicalize(&p)
                         && canon != p
@@ -2497,6 +2501,21 @@ fn is_path_covered_by(
             ok && within(candidate, rule)
         }),
     }
+}
+
+/// Returns whether `path` is a regular, single-link CA package manifest with no
+/// `SSL_CERT_FILE` or `SSL_CERT_DIR` environment override set.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn ca_package_manifest_is_package_only(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        return false;
+    }
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    md.file_type().is_file() && md.nlink() == 1
 }
 
 fn push_excluded_key(excluded: &mut Vec<PathBuf>, path: &Path) {
@@ -7224,6 +7243,7 @@ site "app.example.com" {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::collections::BTreeSet;
         use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
         use std::os::unix::net::UnixListener;
         use std::path::{Path, PathBuf};
 
@@ -7307,6 +7327,14 @@ site "masks.example.test" {{
             "/etc/hosts",
         ] {
             let p = PathBuf::from(sys_ro);
+            if sys_ro == "/etc/ca-certificates.conf"
+                && std::env::var_os("SSL_CERT_FILE").is_none()
+                && std::env::var_os("SSL_CERT_DIR").is_none()
+                && std::fs::symlink_metadata(&p)
+                    .is_ok_and(|md| md.file_type().is_file() && md.nlink() == 1)
+            {
+                continue;
+            }
             if p.exists() {
                 if let Ok(canon) = std::fs::canonicalize(&p)
                     && canon != p
@@ -7546,6 +7574,14 @@ site "shadow.example.test" {{
             "/etc/hosts",
         ] {
             let p = PathBuf::from(sys_ro);
+            if sys_ro == "/etc/ca-certificates.conf"
+                && std::env::var_os("SSL_CERT_FILE").is_none()
+                && std::env::var_os("SSL_CERT_DIR").is_none()
+                && std::fs::symlink_metadata(&p)
+                    .is_ok_and(|md| md.file_type().is_file() && md.nlink() == 1)
+            {
+                continue;
+            }
             if p.exists() {
                 if let Ok(canon) = std::fs::canonicalize(&p)
                     && canon != p
@@ -7743,6 +7779,7 @@ site "clean.example.test" {{
     #[cfg(target_os = "linux")]
     fn expected_linux_system_ro_paths_for_test() -> std::collections::BTreeSet<std::path::PathBuf> {
         use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt as _;
         use std::path::{Path, PathBuf};
 
         let mut ro_paths = BTreeSet::new();
@@ -7764,6 +7801,14 @@ site "clean.example.test" {{
             "/etc/hosts",
         ] {
             let p = PathBuf::from(sys_ro);
+            if sys_ro == "/etc/ca-certificates.conf"
+                && std::env::var_os("SSL_CERT_FILE").is_none()
+                && std::env::var_os("SSL_CERT_DIR").is_none()
+                && std::fs::symlink_metadata(&p)
+                    .is_ok_and(|md| md.file_type().is_file() && md.nlink() == 1)
+            {
+                continue;
+            }
             if p.exists() {
                 if let Ok(canon) = std::fs::canonicalize(&p)
                     && canon != p
@@ -10675,5 +10720,208 @@ site "logpin-emfile.example.test" {{
         );
         let _ = std::fs::remove_dir_all(&base);
         res
+    }
+
+    #[cfg(unix)]
+    fn run_ca_manifest_helper_child(
+        test_name: &str,
+        mode: &str,
+        base: &std::path::Path,
+        ssl_cert_file: Option<&str>,
+        ssl_cert_dir: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env("MIRASERVE_TEST_CA_MANIFEST_CHILD", mode)
+            .env("MIRASERVE_TEST_CA_MANIFEST_BASE", base)
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        if let Some(v) = ssl_cert_file {
+            cmd.env("SSL_CERT_FILE", v);
+        }
+        if let Some(v) = ssl_cert_dir {
+            cmd.env("SSL_CERT_DIR", v);
+        }
+        let out = cmd.output()?;
+        assert!(
+            out.status.success(),
+            "child mode '{mode}' failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_ca_manifest_helper_in_child(
+        mode: &str,
+        base: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let regular = base.join("regular.conf");
+        let symlink = base.join("symlink.conf");
+        let dir = base.join("dir.conf");
+        let hardlink_a = base.join("hardlink_a.conf");
+        let absent = base.join("absent.conf");
+
+        let expect_regular_omitted = mode == "unset";
+        assert_eq!(
+            crate::ca_package_manifest_is_package_only(&regular),
+            expect_regular_omitted,
+            "mode={mode}: regular single-link file mismatch"
+        );
+        assert!(
+            !crate::ca_package_manifest_is_package_only(&symlink),
+            "mode={mode}: symlink must never be omitted"
+        );
+        assert!(
+            !crate::ca_package_manifest_is_package_only(&dir),
+            "mode={mode}: directory must never be omitted"
+        );
+        assert!(
+            !crate::ca_package_manifest_is_package_only(&hardlink_a),
+            "mode={mode}: hard-linked file (nlink == 2) must never be omitted"
+        );
+        assert!(
+            !crate::ca_package_manifest_is_package_only(&absent),
+            "mode={mode}: absent path must return false"
+        );
+
+        if expect_regular_omitted {
+            let temp_link = base.join("regular_extra_link.conf");
+            std::fs::hard_link(&regular, &temp_link)?;
+            let with_two_links = crate::ca_package_manifest_is_package_only(&regular);
+            std::fs::remove_file(&temp_link)?;
+            assert!(!with_two_links);
+            assert!(crate::ca_package_manifest_is_package_only(&regular));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ca_package_manifest_is_package_only_checks_env_type_and_nlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let Some(mode) = std::env::var_os("MIRASERVE_TEST_CA_MANIFEST_CHILD") {
+            let base = std::path::PathBuf::from(
+                std::env::var_os("MIRASERVE_TEST_CA_MANIFEST_BASE")
+                    .ok_or("missing MIRASERVE_TEST_CA_MANIFEST_BASE")?,
+            );
+            return assert_ca_manifest_helper_in_child(&mode.to_string_lossy(), &base);
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "miraserve-ca-manifest-helper-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let regular = base.join("regular.conf");
+            std::fs::write(&regular, b"mozilla/Example.crt\n")?;
+            assert_eq!(std::fs::symlink_metadata(&regular)?.nlink(), 1);
+
+            let symlink = base.join("symlink.conf");
+            std::os::unix::fs::symlink(&regular, &symlink)?;
+
+            let dir = base.join("dir.conf");
+            std::fs::create_dir(&dir)?;
+
+            let hardlink_a = base.join("hardlink_a.conf");
+            let hardlink_b = base.join("hardlink_b.conf");
+            std::fs::write(&hardlink_a, b"mozilla/Hardlinked.crt\n")?;
+            std::fs::hard_link(&hardlink_a, &hardlink_b)?;
+            assert_eq!(std::fs::symlink_metadata(&hardlink_a)?.nlink(), 2);
+
+            let test_name = "landlock_enforcement_tests::ca_package_manifest_is_package_only_checks_env_type_and_nlink";
+            for (mode, cert_file, cert_dir) in [
+                ("unset", None, None),
+                ("file-empty", Some(""), None),
+                ("file-set", Some("/etc/ssl/certs/ca-certificates.crt"), None),
+                ("dir-empty", None, Some("")),
+                ("dir-set", None, Some("/etc/ssl/certs")),
+                ("both-empty", Some(""), Some("")),
+            ] {
+                run_ca_manifest_helper_child(test_name, mode, &base, cert_file, cert_dir)?;
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&base);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ca_package_manifest_policy_contribution_matches_env_and_explicit_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::{Path, PathBuf};
+
+        let manifest = Path::new("/etc/ca-certificates.conf");
+        if let Some(mode) = std::env::var_os("MIRASERVE_TEST_CA_MANIFEST_CHILD") {
+            let mode = mode.to_string_lossy();
+            let (base_cfg, _) = miraserve_config::parse_kdl(
+                "manifest-base.kdl",
+                "server {\n    listen \"127.0.0.1:8443\"\n}\n",
+            )?;
+            let base_policy = crate::SandboxPolicy::from_config_with_file(&base_cfg, None, None);
+            let expected_in_base = expected_linux_system_ro_paths_for_test().contains(manifest);
+            assert_eq!(
+                base_policy
+                    .read_only_paths
+                    .contains(&PathBuf::from(manifest)),
+                expected_in_base,
+                "mode={mode}: unexpected /etc/ca-certificates.conf membership in base policy"
+            );
+
+            if mode == "unset" && manifest.exists() {
+                let (explicit_cfg, _) = miraserve_config::parse_kdl(
+                    "manifest-explicit.kdl",
+                    r#"
+server {
+    listen "127.0.0.1:8443"
+}
+site "app.example" {
+    root "/var/www/app"
+    route "/api/*" {
+        reverse-proxy {
+            upstream "https://127.0.0.1:9443"
+            upstream-tls {
+                ca-cert "/etc/ca-certificates.conf"
+            }
+        }
+    }
+}
+"#,
+                )?;
+                let explicit_policy =
+                    crate::SandboxPolicy::from_config_with_file(&explicit_cfg, None, None);
+                assert!(
+                    explicit_policy
+                        .read_only_paths
+                        .contains(&PathBuf::from(manifest)),
+                    "explicitly configured upstream ca-cert must still grant /etc/ca-certificates.conf"
+                );
+            }
+            return Ok(());
+        }
+
+        let test_name = "landlock_enforcement_tests::ca_package_manifest_policy_contribution_matches_env_and_explicit_config";
+        for (mode, cert_file, cert_dir) in [
+            ("unset", None, None),
+            ("file-empty", Some(""), None),
+            ("file-set", Some("/etc/ssl/certs/ca-certificates.crt"), None),
+            ("dir-empty", None, Some("")),
+            ("dir-set", None, Some("/etc/ssl/certs")),
+        ] {
+            run_ca_manifest_helper_child(test_name, mode, Path::new("/"), cert_file, cert_dir)?;
+        }
+        Ok(())
     }
 }

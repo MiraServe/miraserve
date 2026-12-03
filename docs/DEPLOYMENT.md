@@ -438,6 +438,8 @@ sudo systemctl reload miraserve.service
 sudo miraserve reload --pid-file /run/miraserve/miraserve.pid --config /etc/miraserve/conf/miraserve.kdl
 ```
 
+On standard Debian and Ubuntu installations with `SSL_CERT_FILE` and `SSL_CERT_DIR` unset, replacing the package-manager-only CA manifest no longer forces a MiraServe restart.
+
 **Configuration load errors during reload vs. cold start (hosting panels):** Because a KDL load error (including `E202` for leading or trailing path whitespace) runs before tenant isolation and before applying any change, one load error rejects the entire candidate configuration:
 
 - **Refused candidate:** `miraserve check` and `miraserve reload --config` (preflight, before signaling `SIGHUP`) refuse the candidate, display its load errors (including the white-space `E202` when emitted, naming the directive and, for site or route directives, its site or route), and exit non-zero; no post-load filesystem checks, runtime provisioning, or activation run.

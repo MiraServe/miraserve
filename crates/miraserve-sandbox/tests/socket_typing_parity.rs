@@ -220,6 +220,13 @@ fn expected_linux_system_ro_paths() -> BTreeSet<PathBuf> {
         "/etc/hosts",
     ] {
         let p = PathBuf::from(sys_ro);
+        if sys_ro == "/etc/ca-certificates.conf"
+            && std::env::var_os("SSL_CERT_FILE").is_none()
+            && std::env::var_os("SSL_CERT_DIR").is_none()
+            && fs::symlink_metadata(&p).is_ok_and(|md| md.file_type().is_file() && md.nlink() == 1)
+        {
+            continue;
+        }
         if p.exists() {
             if let Ok(canon) = fs::canonicalize(&p)
                 && canon != p
