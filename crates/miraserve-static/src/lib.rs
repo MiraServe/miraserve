@@ -13112,11 +13112,14 @@ static PUBLISH_SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 type PublishTestHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
+type PublishedReadTestHook = Arc<dyn Fn((u64, u64)) + Send + Sync>;
+
+#[cfg(test)]
 static TEST_PUBLISH_BETWEEN_EPOCH_AND_REGISTRY_HOOK: std::sync::Mutex<Option<PublishTestHook>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-static TEST_BEFORE_PUBLISHED_READ_HOOK: std::sync::Mutex<Option<PublishTestHook>> =
+static TEST_BEFORE_PUBLISHED_READ_HOOK: std::sync::Mutex<Option<PublishedReadTestHook>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
@@ -13131,13 +13134,13 @@ fn fire_publish_between_epoch_and_registry_hook() {
 }
 
 #[cfg(test)]
-fn fire_before_published_read_hook() {
+fn fire_before_published_read_hook(key: (u64, u64)) {
     let hook = TEST_BEFORE_PUBLISHED_READ_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if let Some(f) = hook {
-        f();
+        f(key);
     }
 }
 
@@ -13219,7 +13222,7 @@ fn identity_is_secret(identity: Option<((u64, u64), u64)>, secret_files: &[(u64,
         || (links > 1
             && (secret_files.contains(&UNIDENTIFIED_CREDENTIAL) || {
                 #[cfg(test)]
-                fire_before_published_read_hook();
+                fire_before_published_read_hook(key);
                 PUBLISHED
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -13299,7 +13302,7 @@ fn retained_identity_verdict(
         };
     }
     #[cfg(test)]
-    fire_before_published_read_hook();
+    fire_before_published_read_hook(key);
     let published = PUBLISHED
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -13375,7 +13378,7 @@ fn identity_is_published_credential(
         return true;
     }
     #[cfg(test)]
-    fire_before_published_read_hook();
+    fire_before_published_read_hook(key);
     PUBLISHED
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -14739,6 +14742,8 @@ mod fast_lookup_tests {
         use http::header::{CONTENT_ENCODING, VARY};
         use http_body_util::BodyExt as _;
 
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
+
         let dir = std::env::temp_dir().join(format!(
             "miraserve-precomp-off-{}-{}",
             std::process::id(),
@@ -14811,6 +14816,8 @@ mod fast_lookup_tests {
         use http::Method;
         use http::header::{CONTENT_ENCODING, ETAG, IF_NONE_MATCH, RANGE};
         use http_body_util::BodyExt as _;
+
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
 
         let dir = std::env::temp_dir().join(format!(
             "miraserve-precomp-list-{}-{}",
@@ -22159,6 +22166,7 @@ mod worker_nonblocking_tests {
     #[allow(clippy::too_many_lines)]
     fn worker_loop_inline_and_eagain_fallbacks_match_shared_runtime()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.blocking_read();
         let _lock = latch_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -22393,6 +22401,7 @@ mod worker_nonblocking_tests {
     #[test]
     fn worker_loop_serves_other_requests_while_slow_file_work_blocks_on_pool()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.blocking_read();
         let _lock = latch_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -23264,6 +23273,10 @@ mod file_cache_worker_intersection_tests {
 
             let h_cred = std::fs::File::open(&cred_file)?;
             let foreign_known = handle_identities(std::slice::from_ref(&h_cred));
+            let cred_key = foreign_known
+                .first()
+                .copied()
+                .ok_or("missing cred file identity")?;
 
             let (pub_paused_tx, pub_paused_rx) = std::sync::mpsc::channel::<()>();
             let (pub_release_tx, pub_release_rx) = std::sync::mpsc::channel::<()>();
@@ -23283,8 +23296,8 @@ mod file_cache_worker_intersection_tests {
             let signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             *TEST_BEFORE_PUBLISHED_READ_HOOK
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move || {
-                if !signaled.swap(true, Ordering::AcqRel) {
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move |key| {
+                if key == cred_key && !signaled.swap(true, Ordering::AcqRel) {
                     let _ = reg_tx.send(RaceEvent::EnteredRegistryRead);
                 }
             }));
@@ -25393,6 +25406,7 @@ mod large_stream_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_batched_pool_rules_shared_multithread_runtime() -> TestResult {
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
         #[cfg(target_os = "linux")]
         let _openat2_lock = OPENAT2_TEST_LOCK.read().await;
         run_stream_batched_pool_suite("shared-mt").await
@@ -25400,6 +25414,7 @@ mod large_stream_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn stream_batched_pool_rules_current_thread_runtime() -> TestResult {
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
         #[cfg(target_os = "linux")]
         let _openat2_lock = OPENAT2_TEST_LOCK.read().await;
         run_stream_batched_pool_suite("current-thread").await
@@ -25531,6 +25546,7 @@ mod large_stream_tests {
                     .build()
                     .map_err(|e| format!("build worker rt: {e}"))?;
                 rt.block_on(async {
+                    let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
                     #[cfg(target_os = "linux")]
                     let _openat2_lock = OPENAT2_TEST_LOCK.read().await;
                     let _worker = enter_worker_loop_thread();
@@ -26542,6 +26558,7 @@ mod root_read_policy_tests {
     #[tokio::test]
     async fn oversized_extra_response_headers_hint_succeeds()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _pub_lock = crate::PUBLISHED_TEST_LOCK.read().await;
         let dir =
             std::env::temp_dir().join(format!("miraserve-static-max-hint-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

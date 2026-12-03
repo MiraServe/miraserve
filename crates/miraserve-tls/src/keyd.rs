@@ -797,6 +797,40 @@ pub enum KeydUnixPeerPolicy {
     SameUidOrGroup,
 }
 
+#[cfg(unix)]
+fn authorize_unix_peer(
+    peer_cred: std::io::Result<(u32, u32)>,
+    unix_peer_policy: KeydUnixPeerPolicy,
+    expected_user_id: u32,
+    expected_group_id: u32,
+) -> bool {
+    match peer_cred {
+        Ok((peer_user_id, peer_group_id)) => {
+            let allowed = match unix_peer_policy {
+                KeydUnixPeerPolicy::SameUidOnly => peer_user_id == expected_user_id,
+                KeydUnixPeerPolicy::SameUidOrPeerUid(allowed_uid) => {
+                    peer_user_id == expected_user_id || peer_user_id == allowed_uid
+                }
+                KeydUnixPeerPolicy::ExactPeerUid(allowed_uid) => peer_user_id == allowed_uid,
+                KeydUnixPeerPolicy::SameUidOrGroup => {
+                    peer_user_id == expected_user_id || peer_group_id == expected_group_id
+                }
+            };
+            if !allowed {
+                warn!("keyd rejected Unix peer with unauthorized UID/GID");
+            }
+            allowed
+        }
+        Err(err) => {
+            debug!(
+                error = %err,
+                "keyd closed a Unix connection whose peer credentials could not be read"
+            );
+            false
+        }
+    }
+}
+
 /// Resolves a Unix username or numeric UID string to a numeric `u32` UID without `unsafe` FFI
 /// (parses numeric UIDs directly, scans `/etc/passwd`, and falls back to `/usr/bin/id -u` for
 /// NSS/LDAP/SSSD accounts on Unix).
@@ -1186,26 +1220,15 @@ impl KeydServer {
                                     Ok((stream, _addr)) => {
                                         // Enforce kernel SO_PEERCRED / LOCAL_PEERCRED UID check
                                         // BEFORE consuming any queue or connection permit.
-                                        let peer_ok = stream.peer_cred().is_ok_and(|cred| {
-                                            match unix_peer_policy {
-                                                KeydUnixPeerPolicy::SameUidOnly => {
-                                                    cred.uid() == expected_user_id
-                                                }
-                                                KeydUnixPeerPolicy::SameUidOrPeerUid(allowed_uid) => {
-                                                    cred.uid() == expected_user_id
-                                                        || cred.uid() == allowed_uid
-                                                }
-                                                KeydUnixPeerPolicy::ExactPeerUid(allowed_uid) => {
-                                                    cred.uid() == allowed_uid
-                                                }
-                                                KeydUnixPeerPolicy::SameUidOrGroup => {
-                                                    cred.uid() == expected_user_id
-                                                        || cred.gid() == expected_group_id
-                                                }
-                                            }
-                                        });
-                                        if !peer_ok {
-                                            warn!("keyd rejected Unix peer with unauthorized UID/GID");
+                                        let peer_cred = stream
+                                            .peer_cred()
+                                            .map(|cred| (cred.uid(), cred.gid()));
+                                        if !authorize_unix_peer(
+                                            peer_cred,
+                                            unix_peer_policy,
+                                            expected_user_id,
+                                            expected_group_id,
+                                        ) {
                                             drop(stream);
                                             continue;
                                         }
@@ -2157,6 +2180,255 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    static PEER_CRED_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MsgVisitor(String);
+
+    impl tracing::field::Visit for MsgVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                value.clone_into(&mut self.0);
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    struct CaptureEvents(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for CaptureEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MsgVisitor(String::new());
+            event.record(&mut visitor);
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push((*event.metadata().level(), visitor.0));
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_key_store() -> Result<KeydKeyStore, Box<dyn std::error::Error>> {
+        let provider = build_crypto_provider(false);
+        let (ck, _) =
+            crate::cert::generate_dev_certificate(&["keyd.example.test".to_owned()], &provider)?;
+        let mut store = KeydKeyStore::new();
+        store.insert_certified_key("default", vec!["keyd.example.test".to_owned()], true, ck)?;
+        Ok(store)
+    }
+
+    #[test]
+    fn unix_peer_cred_logging_distinguishes_read_error_from_policy_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = PEER_CRED_LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        tracing::subscriber::with_default(CaptureEvents(Arc::clone(&events)), || {
+            let err = std::io::Error::from(std::io::ErrorKind::NotConnected);
+            assert!(!authorize_unix_peer(
+                Err(err),
+                KeydUnixPeerPolicy::SameUidOnly,
+                1000,
+                1000,
+            ));
+        });
+        {
+            let recorded = events
+                .lock()
+                .map_err(|_| "event mutex poisoned")?
+                .drain(..)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recorded,
+                vec![(
+                    tracing::Level::DEBUG,
+                    "keyd closed a Unix connection whose peer credentials could not be read"
+                        .to_owned(),
+                )]
+            );
+        }
+
+        tracing::subscriber::with_default(CaptureEvents(Arc::clone(&events)), || {
+            for policy in [
+                KeydUnixPeerPolicy::SameUidOnly,
+                KeydUnixPeerPolicy::SameUidOrPeerUid(1001),
+                KeydUnixPeerPolicy::ExactPeerUid(1001),
+                KeydUnixPeerPolicy::SameUidOrGroup,
+            ] {
+                assert!(!authorize_unix_peer(Ok((2000, 2000)), policy, 1000, 1000));
+            }
+            assert!(authorize_unix_peer(
+                Ok((1000, 2000)),
+                KeydUnixPeerPolicy::SameUidOnly,
+                1000,
+                1000,
+            ));
+            assert!(authorize_unix_peer(
+                Ok((1001, 2000)),
+                KeydUnixPeerPolicy::SameUidOrPeerUid(1001),
+                1000,
+                1000,
+            ));
+            assert!(authorize_unix_peer(
+                Ok((1001, 2000)),
+                KeydUnixPeerPolicy::ExactPeerUid(1001),
+                1000,
+                1000,
+            ));
+            assert!(authorize_unix_peer(
+                Ok((2000, 1000)),
+                KeydUnixPeerPolicy::SameUidOrGroup,
+                1000,
+                1000,
+            ));
+        });
+        let recorded = events.lock().map_err(|_| "event mutex poisoned")?.clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    tracing::Level::WARN,
+                    "keyd rejected Unix peer with unauthorized UID/GID".to_owned(),
+                );
+                4
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_unix_keyd_connect_and_drop_no_warn_and_wrong_uid_warns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = PEER_CRED_LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _sub = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() % 1_000_000);
+        let base = TempDirGuard(
+            std::env::temp_dir().join(format!("ms-kd-{}-{stamp}", std::process::id())),
+        );
+        std::fs::create_dir_all(&base.0)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        // 1. A client that connects and closes immediately must not produce the unauthorized WARN.
+        let sock_drop = base.0.join("d.sock");
+        let store_drop = make_test_key_store()?;
+        rt.block_on(async {
+            let running = KeydServer::start_with_options(
+                KeydEndpoint::Unix(sock_drop.clone()),
+                store_drop,
+                false,
+                None,
+                KeydUnixPeerPolicy::SameUidOnly,
+            )
+            .await?;
+            let probe_sock = sock_drop.clone();
+            tokio::task::spawn_blocking(
+                move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                    for _ in 0..20 {
+                        let stream = std::os::unix::net::UnixStream::connect(&probe_sock)?;
+                        drop(stream);
+                    }
+                    let client = KeydClient::new(KeydEndpoint::Unix(probe_sock));
+                    let bundle = client.load_remote_certified_keys()?;
+                    assert_eq!(bundle.host_certs.len(), 1);
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|e| format!("probe task failed: {e}"))?
+            .map_err(|e| format!("probe client failed: {e}"))?;
+            running.shutdown().await;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        let drop_events = events
+            .lock()
+            .map_err(|_| "event mutex poisoned")?
+            .drain(..)
+            .collect::<Vec<_>>();
+        assert!(
+            !drop_events
+                .iter()
+                .any(|(lvl, msg)| *lvl == tracing::Level::WARN
+                    || msg.contains("keyd rejected Unix peer with unauthorized UID/GID")),
+            "connect-and-drop must not emit WARN or unauthorized UID/GID log, got: {drop_events:?}"
+        );
+
+        // 2. A peer whose UID does not match the policy still emits the exact WARN record.
+        let my_uid = process_effective_uid();
+        let other_uid = if my_uid == 65534 { 65533 } else { 65534 };
+        let sock_rej = base.0.join("r.sock");
+        let store_rej = make_test_key_store()?;
+        rt.block_on(async {
+            let running = KeydServer::start_with_options(
+                KeydEndpoint::Unix(sock_rej.clone()),
+                store_rej,
+                false,
+                None,
+                KeydUnixPeerPolicy::ExactPeerUid(other_uid),
+            )
+            .await?;
+            let rej_sock = sock_rej.clone();
+            let read_len = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+                let mut stream = std::os::unix::net::UnixStream::connect(&rej_sock)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf)
+            })
+            .await
+            .map_err(|e| format!("reject probe task failed: {e}"))??;
+            assert_eq!(
+                read_len, 0,
+                "unauthorized Unix peer must be closed with EOF"
+            );
+            running.shutdown().await;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        let rej_events = events.lock().map_err(|_| "event mutex poisoned")?.clone();
+        assert!(
+            rej_events.contains(&(
+                tracing::Level::WARN,
+                "keyd rejected Unix peer with unauthorized UID/GID".to_owned(),
+            )),
+            "wrong-UID Unix peer must emit exact WARN log, got: {rej_events:?}"
+        );
         Ok(())
     }
 }

@@ -24,7 +24,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use miraserve_ai::{RegisteredAgent, sign_rfc9421_headers};
 use miraserve_config::{ConfigStore, parse_kdl};
-use miraserve_core::{CoreError, ListenerKind, MiraServeServer, ServerOptions};
+use miraserve_core::{CoreError, ListenerKind, MiraServeServer, RunningServer, ServerOptions};
 use miraserve_publish::{Ed25519SigningKey, SignedBundle, SiteBundle};
 use miraserve_tls::build_crypto_provider;
 use rustls::pki_types::pem::PemObject as _;
@@ -73,6 +73,31 @@ fn reserve_free_port() -> Result<u16, std::io::Error> {
         ErrorKind::AddrInUse,
         "failed to reserve a port free on both 127.0.0.1 TCP and UDP",
     ))
+}
+
+/// Starts the test server on loopback and retries `AddrInUse`.
+async fn start_server_with_port<F>(
+    kdl_name: &str,
+    options: ServerOptions,
+    mut make_kdl: F,
+) -> Result<(RunningServer, u16), Box<dyn std::error::Error>>
+where
+    F: FnMut(u16) -> String,
+{
+    let mut last_err: Option<CoreError> = None;
+    for _ in 0..16 {
+        let port = reserve_free_port()?;
+        let kdl = make_kdl(port);
+        let (cfg, _) = parse_kdl(kdl_name, &kdl)?;
+        match MiraServeServer::start(Arc::new(ConfigStore::new(cfg)), options.clone()).await {
+            Ok(server) => return Ok((server, port)),
+            Err(CoreError::Bind { source, addr }) if source.kind() == ErrorKind::AddrInUse => {
+                last_err = Some(CoreError::Bind { addr, source });
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(last_err.map_or_else(|| "exhausted bind retries".into(), Into::into))
 }
 
 async fn spawn_mock_mcp_upstream(
@@ -226,14 +251,20 @@ async fn live_ai_publish_rfc9421_markdown_and_mcp_gateway_end_to_end() -> TestRe
 
     let mcp_hits = Arc::new(AtomicUsize::new(0));
     let (mcp_upstream_addr, mcp_abort) = spawn_mock_mcp_upstream(Arc::clone(&mcp_hits)).await?;
-    let tls_port = reserve_free_port()?;
 
     let storage_str = storage_dir.to_string_lossy().replace('\\', "/");
     let pubkey_str = pubkey_path.to_string_lossy().replace('\\', "/");
     let mcp_pubkey_str = mcp_pubkey_path.to_string_lossy().replace('\\', "/");
 
-    let kdl = format!(
-        r#"
+    let (server, _tls_port) = start_server_with_port(
+        "ai-edge.kdl",
+        ServerOptions {
+            dev_tls: true,
+            ..ServerOptions::default()
+        },
+        |tls_port| {
+            format!(
+                r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
     tls {{
@@ -276,15 +307,8 @@ site "ai.example.test" {{
     }}
 }}
 "#,
-        mcp_upstream_addr.port()
-    );
-
-    let (cfg, _report) = parse_kdl("ai-edge.kdl", &kdl)?;
-    let server = MiraServeServer::start(
-        Arc::new(ConfigStore::new(cfg)),
-        ServerOptions {
-            dev_tls: true,
-            ..ServerOptions::default()
+                mcp_upstream_addr.port()
+            )
         },
     )
     .await?;
@@ -864,13 +888,19 @@ async fn live_mtls_publish_uses_tls_peer_identity() -> TestResult {
     let client_cert = miraserve_tls::generate_dev_cert_pem(&["deploy-client.internal".to_owned()])?;
     fs::write(&client_ca_path, client_cert.cert_pem.as_bytes())?;
 
-    let tls_port = reserve_free_port()?;
     let storage_str = storage_dir.to_string_lossy().replace('\\', "/");
     let pubkey_str = pubkey_path.to_string_lossy().replace('\\', "/");
     let ca_str = client_ca_path.to_string_lossy().replace('\\', "/");
 
-    let kdl = format!(
-        r#"
+    let (server, _tls_port) = start_server_with_port(
+        "mtls.kdl",
+        ServerOptions {
+            dev_tls: true,
+            ..ServerOptions::default()
+        },
+        |tls_port| {
+            format!(
+                r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
     tls {{
@@ -890,14 +920,7 @@ site "mtls.example.test" {{
     }}
 }}
 "#
-    );
-
-    let (cfg, _report) = parse_kdl("mtls.kdl", &kdl)?;
-    let server = MiraServeServer::start(
-        Arc::new(ConfigStore::new(cfg)),
-        ServerOptions {
-            dev_tls: true,
-            ..ServerOptions::default()
+            )
         },
     )
     .await?;
@@ -1015,12 +1038,15 @@ async fn live_cross_site_mtls_client_ca_isolation_tcp_and_quic() -> TestResult {
     fs::write(&ca_a_path, client_a.cert_pem.as_bytes())?;
     fs::write(&ca_b_path, client_b.cert_pem.as_bytes())?;
 
-    let mut last_bind_err: Option<CoreError> = None;
-    let mut started_server = None;
-    for _ in 0..16 {
-        let tls_port = reserve_free_port()?;
-        let kdl = format!(
-            r#"
+    let (server, _tls_port) = start_server_with_port(
+        "cross-site-mtls.kdl",
+        ServerOptions {
+            dev_tls: true,
+            ..ServerOptions::default()
+        },
+        |tls_port| {
+            format!(
+                r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h3,h2,h1"
     tls {{
@@ -1055,37 +1081,16 @@ site "site-b.example.test" {{
     }}
 }}
 "#,
-            ca_a_path.to_string_lossy().replace('\\', "/"),
-            storage_a.to_string_lossy().replace('\\', "/"),
-            pub_a_path.to_string_lossy().replace('\\', "/"),
-            ca_b_path.to_string_lossy().replace('\\', "/"),
-            storage_b.to_string_lossy().replace('\\', "/"),
-            pub_b_path.to_string_lossy().replace('\\', "/"),
-        );
-
-        let (cfg, _) = parse_kdl("cross-site-mtls.kdl", &kdl)?;
-        match MiraServeServer::start(
-            Arc::new(ConfigStore::new(cfg)),
-            ServerOptions {
-                dev_tls: true,
-                ..ServerOptions::default()
-            },
-        )
-        .await
-        {
-            Ok(srv) => {
-                started_server = Some(srv);
-                break;
-            }
-            Err(CoreError::Bind { source, addr }) if source.kind() == ErrorKind::AddrInUse => {
-                last_bind_err = Some(CoreError::Bind { addr, source });
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let Some(server) = started_server else {
-        return Err(last_bind_err.map_or_else(|| "exhausted bind retries".into(), Into::into));
-    };
+                ca_a_path.to_string_lossy().replace('\\', "/"),
+                storage_a.to_string_lossy().replace('\\', "/"),
+                pub_a_path.to_string_lossy().replace('\\', "/"),
+                ca_b_path.to_string_lossy().replace('\\', "/"),
+                storage_b.to_string_lossy().replace('\\', "/"),
+                pub_b_path.to_string_lossy().replace('\\', "/"),
+            )
+        },
+    )
+    .await?;
 
     let https_addr = server
         .bound_listeners()
@@ -1338,10 +1343,9 @@ async fn live_bot_auth_reload_revokes_removed_kdl_key_atomically() -> TestResult
     let pub1_b64 = encode_std_base64(kp1.public_key().as_ref());
     let pub2_b64 = encode_std_base64(kp2.public_key().as_ref());
 
-    let tls_port = reserve_free_port()?;
     let root_str = root_dir.to_string_lossy().replace('\\', "/");
 
-    let build_kdl = |key_id: &str, pub_b64: &str, bad_root: bool| -> String {
+    let build_kdl = |tls_port: u16, key_id: &str, pub_b64: &str, bad_root: bool| -> String {
         let r = if bad_root {
             "/nonexistent-dir-for-failed-reload-test"
         } else {
@@ -1371,13 +1375,13 @@ site "bot-reload.example.test" {{
         )
     };
 
-    let (cfg1, _) = parse_kdl("bot-v1.kdl", &build_kdl("k1", &pub1_b64, false))?;
-    let server = MiraServeServer::start(
-        Arc::new(ConfigStore::new(cfg1)),
+    let (server, tls_port) = start_server_with_port(
+        "bot-v1.kdl",
         ServerOptions {
             dev_tls: true,
             ..ServerOptions::default()
         },
+        |port| build_kdl(port, "k1", &pub1_b64, false),
     )
     .await?;
 
@@ -1414,7 +1418,7 @@ site "bot-reload.example.test" {{
     // 2. Failed reload referencing `k2` MUST NOT mutate live keys!
     assert!(
         server
-            .reload_from_str("bot-bad.kdl", &build_kdl("k2", &pub2_b64, true))
+            .reload_from_str("bot-bad.kdl", &build_kdl(tls_port, "k2", &pub2_b64, true))
             .is_err()
     );
     assert_eq!(
@@ -1427,7 +1431,7 @@ site "bot-reload.example.test" {{
     );
 
     // 3. Valid reload replacing `k1` with `k2` MUST immediately revoke `k1` (403) and trust `k2` (200)!
-    server.reload_from_str("bot-v2.kdl", &build_kdl("k2", &pub2_b64, false))?;
+    server.reload_from_str("bot-v2.kdl", &build_kdl(tls_port, "k2", &pub2_b64, false))?;
     assert_eq!(
         send_signed_bot_req(&mut tx, "k1", &kp1).await?.status(),
         StatusCode::FORBIDDEN,
@@ -1455,11 +1459,10 @@ async fn live_wildcard_site_uses_configured_jwt_audience() -> TestResult {
     let deploy_key = Ed25519SigningKey::generate()?;
     fs::write(&pubkey_path, deploy_key.verifying_key().to_encoded())?;
 
-    let tls_port = reserve_free_port()?;
     let kdl = format!(
         r#"
 server {{
-    listen "127.0.0.1:{tls_port}" protocols="h2,h1"
+    listen "127.0.0.1:8443" protocols="h2,h1"
     tls {{
         min-version "1.3"
         pqc-hybrid #true
@@ -1477,7 +1480,14 @@ site "*.example.test" {{
         pubkey_path.to_string_lossy().replace('\\', "/"),
     );
 
-    let (cfg, _) = parse_kdl("wild-pub.kdl", &kdl)?;
+    let (mut cfg, _) = parse_kdl("wild-pub.kdl", &kdl)?;
+    cfg.server
+        .listeners
+        .first_mut()
+        .ok_or("expected listener in fixture")?
+        .addr
+        .port = 0;
+
     let server = MiraServeServer::start(
         Arc::new(ConfigStore::new(cfg)),
         ServerOptions {
@@ -1644,9 +1654,15 @@ async fn live_mtls_publish_matches_the_full_subject_dn() -> TestResult {
     let legit_key = KeyPair::generate()?;
     let legit_cert = legit_params.signed_by(&legit_key, &ca_issuer)?;
 
-    let tls_port = reserve_free_port()?;
-    let kdl = format!(
-        r#"
+    let (server, _tls_port) = start_server_with_port(
+        "mtls-dn.kdl",
+        ServerOptions {
+            dev_tls: true,
+            ..ServerOptions::default()
+        },
+        |tls_port| {
+            format!(
+                r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
     tls {{
@@ -1668,17 +1684,10 @@ site "dn-test.example.test" {{
     }}
 }}
 "#,
-        ca_path.to_string_lossy().replace('\\', "/"),
-        storage_dir.to_string_lossy().replace('\\', "/"),
-        pubkey_path.to_string_lossy().replace('\\', "/"),
-    );
-
-    let (cfg, _) = parse_kdl("mtls-dn.kdl", &kdl)?;
-    let server = MiraServeServer::start(
-        Arc::new(ConfigStore::new(cfg)),
-        ServerOptions {
-            dev_tls: true,
-            ..ServerOptions::default()
+                ca_path.to_string_lossy().replace('\\', "/"),
+                storage_dir.to_string_lossy().replace('\\', "/"),
+                pubkey_path.to_string_lossy().replace('\\', "/"),
+            )
         },
     )
     .await?;
@@ -1896,8 +1905,7 @@ async fn live_reload_enforces_acme_overlap_symlink_and_strict_preflight() -> Tes
     };
     let good_rel = initial_store.publish(&SignedBundle::sign(good_bundle, &deploy_key))?;
 
-    let tls_port = reserve_free_port()?;
-    let make_kdl = |static_root: &std::path::Path| -> String {
+    let make_kdl = |tls_port: u16, static_root: &std::path::Path| -> String {
         format!(
             r#"
 server {{
@@ -1921,17 +1929,17 @@ site "pub-reload.example.test" {{
         )
     };
 
-    let initial_kdl = make_kdl(&www_dir);
-    let (cfg, _) = parse_kdl("reload-initial.kdl", &initial_kdl)?;
-    let server = MiraServeServer::start(
-        Arc::new(ConfigStore::new(cfg)),
+    let (server, tls_port) = start_server_with_port(
+        "reload-initial.kdl",
         ServerOptions {
             dev_tls: true,
             acme_state_dir: Some(acme_dir.clone()),
             ..ServerOptions::default()
         },
+        |port| make_kdl(port, &www_dir),
     )
     .await?;
+    let initial_kdl = make_kdl(tls_port, &www_dir);
 
     let https_addr = server
         .bound_listeners()
@@ -1956,7 +1964,7 @@ site "pub-reload.example.test" {{
     let client_tls = Arc::new(client_tls_cfg);
 
     // 1. Live reload pointing static site root at `--acme-dir` MUST BE REFUSED!
-    let acme_overlap_kdl = make_kdl(&acme_dir);
+    let acme_overlap_kdl = make_kdl(tls_port, &acme_dir);
     let reload_acme = server.reload_from_str("reload-acme-overlap.kdl", &acme_overlap_kdl);
     assert!(
         reload_acme.is_err(),
@@ -1989,7 +1997,7 @@ site "pub-reload.example.test" {{
     {
         let etc_link = tmp.path.join("etc-link");
         std::os::unix::fs::symlink("/etc", &etc_link)?;
-        let sym_kdl = make_kdl(&etc_link);
+        let sym_kdl = make_kdl(tls_port, &etc_link);
         let reload_sym = server.reload_from_str("reload-sym-etc.kdl", &sym_kdl);
         assert!(
             reload_sym.is_err(),
