@@ -436,6 +436,8 @@ struct CompiledSite {
     file_cache: Option<Arc<miraserve_static::FileCache>>,
     /// Cached boolean mirror of `file_cache.is_some()`, tested once per request at site dispatch.
     has_file_cache: bool,
+    /// Optional opaque per-site access-log tag (`site.log-tag`).
+    log_tag: Option<Arc<str>>,
     routes: Vec<CompiledRoute>,
 }
 
@@ -1754,6 +1756,15 @@ impl CompiledRouter {
         credentials: &CredentialSources,
         file_cache: Option<Arc<miraserve_static::FileCache>>,
     ) -> Result<Self, HttpError> {
+        for (site_idx, site) in config.sites.iter().enumerate() {
+            if let Some(tag) = &site.log_tag
+                && !miraserve_config::is_valid_log_tag(tag)
+            {
+                return Err(HttpError::Router(format!(
+                    "invalid 'log-tag' on site[{site_idx}]: must be 1 to 64 printable ASCII bytes without spaces, double quotes, backslashes, or control characters"
+                )));
+            }
+        }
         let global_allows_tls12 = config.server.tls.min_version == TlsVersion::V1_2;
         let global_client_ca = config.server.tls.client_ca.as_deref();
         let global_pqc = config.server.tls.pqc_hybrid;
@@ -2146,18 +2157,19 @@ impl CompiledRouter {
         let request_id = generate_request_id_inline();
         let alt_svc = alt_svc_h3_port.and_then(alt_svc_header_value);
         let mut req_slot = Some(req.map(PipeReqBody::from_http_body));
-        self.dispatch_with_request_id(
-            &mut req_slot,
-            ctx,
-            limits,
-            acme_challenges,
-            alt_svc.as_ref(),
-            telemetry,
-            request_id.as_str(),
-            "Not enabled",
-        )
-        .await
-        .map(PipeRespBody::into_http_body)
+        let (resp, _) = self
+            .dispatch_with_request_id(
+                &mut req_slot,
+                ctx,
+                limits,
+                acme_challenges,
+                alt_svc.as_ref(),
+                telemetry,
+                request_id.as_str(),
+                "Not enabled",
+            )
+            .await;
+        resp.map(PipeRespBody::into_http_body)
     }
 
     /// Dispatches an incoming HTTP request using an explicit server-generated `request_id`
@@ -2174,11 +2186,11 @@ impl CompiledRouter {
         telemetry: &TelemetryRegistry,
         request_id: &str,
         sandbox_state: &str,
-    ) -> Response<PipeRespBody> {
+    ) -> (Response<PipeRespBody>, Option<Arc<str>>) {
         let Some(req_ref) = req_slot.as_ref() else {
             let mut r = Response::new(PipeRespBody::empty());
             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            return r;
+            return (r, None);
         };
         let req_version = req_ref.version();
         let req_uri = req_ref.uri().clone();
@@ -2200,7 +2212,7 @@ impl CompiledRouter {
                 req_host.map(Cow::Borrowed),
                 request_id,
             );
-            return meta.framing_error(rejection.status);
+            return (meta.framing_error(rejection.status), None);
         }
 
         // Canonicalize the request path once and retain its decoding flags for handler-specific
@@ -2220,7 +2232,7 @@ impl CompiledRouter {
                 req_host.map(Cow::Borrowed),
                 request_id,
             );
-            return meta.framing_error(StatusCode::BAD_REQUEST);
+            return (meta.framing_error(StatusCode::BAD_REQUEST), None);
         };
 
         let mut err_meta = ErrorMeta::from_request(
@@ -2246,7 +2258,7 @@ impl CompiledRouter {
             ))
             .await
         {
-            return resp;
+            return (resp, None);
         }
 
         let Some((site_idx, site)) = self.match_site_indexed(req_host) else {
@@ -2280,7 +2292,7 @@ impl CompiledRouter {
                         req_version,
                         true,
                     );
-                    return resp;
+                    return (resp, None);
                 }
             }
 
@@ -2297,7 +2309,7 @@ impl CompiledRouter {
                     req_version,
                     true,
                 );
-                return resp;
+                return (resp, None);
             }
 
             // No site is configured at all: serve the built-in Welcome page on GET/HEAD, or
@@ -2330,7 +2342,7 @@ impl CompiledRouter {
                 req_version,
                 true,
             );
-            return resp;
+            return (resp, None);
         };
 
         // 4. Enforce TLS SNI/Host binding & per-site TLS 1.3 policy (for HTTP/2 coalescing).
@@ -2362,7 +2374,7 @@ impl CompiledRouter {
                         req_version,
                         true,
                     );
-                    return resp;
+                    return (resp, None);
                 }
             }
             if !tls.is_tls13 && !site.allows_tls_1_2 {
@@ -2381,7 +2393,7 @@ impl CompiledRouter {
                     req_version,
                     true,
                 );
-                return resp;
+                return (resp, None);
             }
         }
 
@@ -3186,7 +3198,7 @@ impl CompiledRouter {
                 make_private(resp.headers_mut());
             }
         }
-        resp
+        (resp, site.log_tag.clone())
     }
 
     /// Boxed post-guards site dispatch for sites with `site.has_file_cache == true` (never
@@ -5667,6 +5679,7 @@ fn compile_site(
         fallback_header_lookups: std::sync::atomic::AtomicUsize::new(0),
         has_file_cache: site_cache.is_some(),
         file_cache: site_cache.map(|(cache, _)| cache),
+        log_tag: site.log_tag.as_deref().map(Arc::<str>::from),
         routes,
     })
 }

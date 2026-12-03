@@ -248,6 +248,14 @@ limits, error pages, compression and precompressed files are described at
 <https://miraserve.org/docs/sites-static/>; proxy health checks, timeouts and upstream TLS at
 <https://miraserve.org/docs/reverse-proxy/>. Copy syntax from those pages, then run `miraserve check`.
 
+To attach an opaque per-site identifier to access-log records, add `log-tag "<value>"` inside a
+`site` block (1 to 64 printable ASCII bytes without spaces, double quotes, backslashes, or control
+characters; emitted as `log_tag="<value>"` as the final field of each access record emitted for
+that site, and omitted when unset or when no site block produced the response). Multiple sites may
+share a tag; assign a fresh identifier when a site is recreated if its records must be
+distinguished. On Unix, reload the configuration to apply a tag change; on Windows, restart the
+service.
+
 ## 3. Certificates
 
 Pick one.

@@ -1247,6 +1247,7 @@ impl<'a> ParserCtx<'a> {
         let mut basic_auth: Option<BasicAuthConfig> = None;
         let mut owner_dir: Option<String> = None;
         let mut file_cache: Option<Duration> = None;
+        let mut log_tag: Option<String> = None;
         let mut routes = Vec::new();
         let mut seen = HashSet::new();
 
@@ -1403,6 +1404,12 @@ impl<'a> ParserCtx<'a> {
                         }
                     }
                 }
+                "log-tag" => {
+                    self.record_span(format!("{prefix}.log-tag"), child.span());
+                    if let Some(raw) = self.expect_single_string_node(child) {
+                        log_tag = Some(raw.to_owned());
+                    }
+                }
                 "route" => {
                     let route_idx = routes.len();
                     let route_prefix = format!("{prefix}.route[{route_idx}]");
@@ -1444,6 +1451,7 @@ impl<'a> ParserCtx<'a> {
             basic_auth,
             owner_dir,
             file_cache,
+            log_tag,
             quarantine: None,
             quarantine_field: None,
         })

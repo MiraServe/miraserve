@@ -246,6 +246,18 @@ After adding a site, reload and check the reported outcome, quarantined sites an
 
 **Access log timing.** The access writer normally flushes at 64 KiB or on its 100 ms timer. Monitor the dropped-record counters, drain warnings and final-flush status. If the file cannot be written (a full disk, a quota), up to 1 MiB of lines is kept and retried in the background (100 ms, doubling to every 5 s), older whole lines beyond that are dropped, and the failure and later recovery with the dropped count are reported on stderr (at most once a minute). A line interrupted by a failed write is completed in the same file before anything else. If lines remain unwritten on shutdown, the server reports the unwritten count and exits with a failure status. With rotation, a batch is split between complete lines, and an empty file is never rotated. The runtime log (`--log-file`) is not batched.
 
+**Per-site access-log tags (`log-tag`).** A hosting panel that splits one shared access log across accounts can assign an opaque tag to each `site` block:
+
+```kdl
+site "shop.example.com" {
+    log-tag "550e8400-e29b-41d4-a716-446655440000"
+    owner-dir "/home/usr_shop"
+    root "/home/usr_shop/public_html"
+}
+```
+
+The value must be 1 to 64 printable ASCII bytes (`0x21`–`0x7E`) excluding double quotes (`"`) and backslashes (`\`); spaces, control characters, and non-ASCII bytes are rejected with `E007`. Multiple `site` blocks may share the same `log-tag` value; assign a fresh identifier when a site is recreated if its records must be distinguished. Each `miraserve::access` record emitted for that `site` block appends `log_tag="<value>"` as the final field (after `redacted=<bool>`, and after `scheme="http"` on plain HTTP). Access records emitted when no `site` block produced the response (such as pre-site framing or path rejections, unknown-host or TLS mismatch `421` responses, and server-level ACME HTTP-01 answers) and records for sites without `log-tag` omit `log_tag`; requests handled by the `redirect-https=#true` redirect responder emit no access record. On Unix, reload the configuration to apply a tag change. On Windows, restart the service. Each access record uses the tag from the site configuration that served its request. Upgrade every MiraServe program that reads the same configuration file (such as `miraserve keyd`) before writing `log-tag` into it.
+
 **Validators.** The `ETag` of a static file includes its inode change time as well as its size and modification time, so a file rewritten with the same size and its old modification time put back (`rsync -t`, `tar`) gets a new tag and clients do not keep the old copy. `If-Range` with a date is never honoured (the full file is sent); resuming works with the entity tag. All `ETag`s change once with this version, so clients fetch each file once more. Where the platform gives no inode change time (Windows) no `ETag` is sent: clients revalidate by date or fetch the file again, and `If-None-Match`/`If-Range` with an entity tag never match.
 
 ### 2.3b Redirects

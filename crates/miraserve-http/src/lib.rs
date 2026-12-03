@@ -1031,6 +1031,7 @@ impl HttpEngine {
                     client_ip: IpText::from_opt(ctx.client_ip),
                     peer_ip: IpText::from_opt(ctx.client_ip),
                     redacted: settings.redact_logs,
+                    log_tag: None,
                 };
                 let mut resp = Response::new(AccessLogBody {
                     inner: PipeRespBody::empty(),
@@ -1104,7 +1105,7 @@ impl HttpEngine {
             (proto, log_method, log_strings, effective_client_ip)
         };
         let request_id = pages::generate_request_id_inline();
-        let resp = router
+        let (resp, log_tag) = router
             .dispatch_with_request_id(
                 req_slot,
                 ctx,
@@ -1148,6 +1149,7 @@ impl HttpEngine {
             client_ip,
             peer_ip,
             redacted: settings.redact_logs,
+            log_tag,
         };
         // The outcome is allocated here, after dispatch and inside the measured interval, where
         // v0.1.2 allocated it (HTTP/3 and embedders; hyper connections pass `false`).
@@ -1819,6 +1821,83 @@ pub fn test_access_log_sink_override_guard(
     TestAccessLogSinkOverrideGuard { prev }
 }
 
+/// Queue variant observed at the offloaded access-log drainer's emission point (tests only).
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestOffloadAccessLogKind {
+    FormattedLine,
+    TracingRecord,
+}
+
+/// Item metadata recorded at the offloaded access-log queue drain point (tests only).
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestOffloadAccessLogDrained {
+    pub kind: TestOffloadAccessLogKind,
+    pub target: String,
+    pub completed: bool,
+    pub log_tag: Option<String>,
+}
+
+/// Integration-test observer invoked from the offloaded access-log drainer for each item.
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+pub type TestOffloadAccessLogObserver = Arc<dyn Fn(TestOffloadAccessLogDrained) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-h2-hooks"))]
+static TEST_OFFLOAD_ACCESS_LOG_OBSERVER: Mutex<Option<TestOffloadAccessLogObserver>> =
+    Mutex::new(None);
+
+/// Integration-test RAII guard installing an observer at the offloaded access-log drain point.
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+pub struct TestOffloadAccessLogObserverGuard {
+    prev: Option<TestOffloadAccessLogObserver>,
+}
+
+#[cfg(any(test, feature = "test-h2-hooks"))]
+impl Drop for TestOffloadAccessLogObserverGuard {
+    fn drop(&mut self) {
+        *TEST_OFFLOAD_ACCESS_LOG_OBSERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev.take();
+    }
+}
+
+/// Integration-test helper installing a drain-point observer on the offloaded access-log queue.
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+#[must_use]
+pub fn test_offload_access_log_observer_guard(
+    observer: TestOffloadAccessLogObserver,
+) -> TestOffloadAccessLogObserverGuard {
+    let prev = TEST_OFFLOAD_ACCESS_LOG_OBSERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(observer);
+    TestOffloadAccessLogObserverGuard { prev }
+}
+
+#[cfg(any(test, feature = "test-h2-hooks"))]
+fn observe_offload_access_log_drain(item: TestOffloadAccessLogDrained) {
+    let observer = TEST_OFFLOAD_ACCESS_LOG_OBSERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(observer) = observer {
+        observer(item);
+    }
+}
+
+#[cfg(any(test, feature = "test-h2-hooks"))]
+fn extract_quoted_field(line: &str, key: &str) -> Option<String> {
+    let (_, rest) = line.split_once(key)?;
+    let (val, _) = rest.split_once('"')?;
+    Some(val.to_owned())
+}
+
 /// Counts records rejected or evicted by the queue's admission limits.
 #[must_use]
 pub fn offloaded_access_log_dropped() -> u64 {
@@ -1846,7 +1925,11 @@ impl offload_queue::OffloadLogItem for OffloadAccessLogItem {
     fn approx_bytes(&self) -> usize {
         match self {
             Self::FormattedLine { bytes, .. } => bytes.len(),
-            Self::TracingRecord { record, .. } => record.strings.len().saturating_add(256),
+            Self::TracingRecord { record, .. } => record
+                .strings
+                .len()
+                .saturating_add(record.log_tag.as_deref().map_or(0, str::len))
+                .saturating_add(256),
         }
     }
 
@@ -1857,6 +1940,16 @@ impl offload_queue::OffloadLogItem for OffloadAccessLogItem {
                 #[cfg(any(test, feature = "test-h2-hooks"))]
                 test_sink,
             } => {
+                #[cfg(any(test, feature = "test-h2-hooks"))]
+                {
+                    let line = std::str::from_utf8(&bytes).unwrap_or("");
+                    observe_offload_access_log_drain(TestOffloadAccessLogDrained {
+                        kind: TestOffloadAccessLogKind::FormattedLine,
+                        target: extract_quoted_field(line, " target=\"").unwrap_or_default(),
+                        completed: line.contains(" completed=true"),
+                        log_tag: extract_quoted_field(line, " log_tag=\""),
+                    });
+                }
                 #[cfg(any(test, feature = "test-h2-hooks"))]
                 if let Some(sink) = test_sink {
                     sink(&bytes);
@@ -1875,6 +1968,13 @@ impl offload_queue::OffloadLogItem for OffloadAccessLogItem {
                 msg,
                 latency_us,
             } => {
+                #[cfg(any(test, feature = "test-h2-hooks"))]
+                observe_offload_access_log_drain(TestOffloadAccessLogDrained {
+                    kind: TestOffloadAccessLogKind::TracingRecord,
+                    target: record.strings.target().to_owned(),
+                    completed,
+                    log_tag: record.log_tag.as_deref().map(str::to_owned),
+                });
                 record.emit_tracing_event(
                     bytes_sent,
                     body_complete,
@@ -2360,6 +2460,7 @@ struct AccessLogRecord {
     client_ip: IpText,
     peer_ip: IpText,
     redacted: bool,
+    log_tag: Option<Arc<str>>,
 }
 
 /// Per-stream transport delivery observation recorded in access logs.
@@ -2436,6 +2537,10 @@ impl AccessLogRecord {
         if self.scheme != "https" {
             out.push_str(" scheme=");
             push_quoted(out, self.scheme);
+        }
+        if let Some(tag) = self.log_tag.as_deref() {
+            out.push_str(" log_tag=");
+            push_quoted(out, tag);
         }
         out.push('\n');
     }
@@ -2551,50 +2656,37 @@ impl AccessLogRecord {
         msg: &'static str,
         latency_us: u64,
     ) {
-        if self.scheme == "https" {
-            info!(
-                target: "miraserve::access",
-                request_id = %self.request_id,
-                proto = self.proto,
-                // The formatter quotes and escapes each structured field value.
-                host = self.strings.host(),
-                method = self.method.as_str(),
-                target = self.strings.target(),
-                status = self.status,
-                bytes_sent,
-                body_complete,
-                transport_delivery = delivery.as_str(),
-                completed,
-                latency_us,
-                client_ip = %self.client_ip,
-                peer_ip = %self.peer_ip,
-                user_agent = self.strings.user_agent(),
-                referer = self.strings.referer(),
-                redacted = self.redacted,
-                "{msg}"
-            );
-        } else {
-            info!(
-                target: "miraserve::access",
-                request_id = %self.request_id,
-                proto = self.proto,
-                host = self.strings.host(),
-                method = self.method.as_str(),
-                target = self.strings.target(),
-                status = self.status,
-                bytes_sent,
-                body_complete,
-                transport_delivery = delivery.as_str(),
-                completed,
-                latency_us,
-                client_ip = %self.client_ip,
-                peer_ip = %self.peer_ip,
-                user_agent = self.strings.user_agent(),
-                referer = self.strings.referer(),
-                redacted = self.redacted,
-                scheme = self.scheme,
-                "{msg}"
-            );
+        macro_rules! emit_access_event {
+            ($($extra:tt)*) => {
+                info!(
+                    target: "miraserve::access",
+                    request_id = %self.request_id,
+                    proto = self.proto,
+                    // The formatter quotes and escapes each structured field value.
+                    host = self.strings.host(),
+                    method = self.method.as_str(),
+                    target = self.strings.target(),
+                    status = self.status,
+                    bytes_sent,
+                    body_complete,
+                    transport_delivery = delivery.as_str(),
+                    completed,
+                    latency_us,
+                    client_ip = %self.client_ip,
+                    peer_ip = %self.peer_ip,
+                    user_agent = self.strings.user_agent(),
+                    referer = self.strings.referer(),
+                    redacted = self.redacted,
+                    $($extra)*
+                    "{msg}"
+                )
+            };
+        }
+        match (self.scheme == "https", self.log_tag.as_deref()) {
+            (true, None) => emit_access_event!(),
+            (false, None) => emit_access_event!(scheme = self.scheme,),
+            (true, Some(tag)) => emit_access_event!(log_tag = tag,),
+            (false, Some(tag)) => emit_access_event!(scheme = self.scheme, log_tag = tag,),
         }
     }
 }
@@ -4032,6 +4124,7 @@ mod access_line_tests {
             client_ip: IpText::from_opt(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             peer_ip: IpText::from_opt(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
             redacted,
+            log_tag: None,
         }
     }
 
@@ -4174,6 +4267,398 @@ mod access_line_tests {
         }
         // Keep the simple helper exercised for default record shape.
         let _ = record("curl/8.5.0");
+    }
+
+    fn record_with_tag(
+        host: &str,
+        target: &str,
+        user_agent: Option<&str>,
+        redacted: bool,
+        scheme: &'static str,
+        status: u16,
+        log_tag: Option<&str>,
+    ) -> AccessLogRecord {
+        let mut rec = record_full(host, target, user_agent, None, redacted, scheme);
+        rec.status = status;
+        rec.log_tag = log_tag.map(Arc::<str>::from);
+        rec
+    }
+
+    fn golden_fields(bytes_sent: u64, completed: bool) -> AccessLineFields<'static> {
+        let delivery = if completed {
+            TransportDelivery::Confirmed
+        } else {
+            TransportDelivery::Failed
+        };
+        AccessLineFields {
+            bytes_sent,
+            body_complete: completed,
+            delivery: delivery.as_str(),
+            completed,
+            latency_us: 42,
+        }
+    }
+
+    fn format_golden(
+        host: &str,
+        target: &str,
+        scheme: &'static str,
+        status: u16,
+        tag: Option<&str>,
+        msg: &str,
+        fields: AccessLineFields<'_>,
+    ) -> String {
+        let now = UNIX_EPOCH + Duration::from_micros(1_795_322_791_112_840);
+        let rec = record_with_tag(host, target, Some("curl/8.5.0"), true, scheme, status, tag);
+        let mut out = String::new();
+        rec.format_line(&mut out, now, msg, fields);
+        out
+    }
+
+    #[test]
+    fn golden_untagged_access_lines_match_v018_and_tagged_appends_last_field() {
+        let ok = golden_fields(1024, true);
+        let intr = golden_fields(512, false);
+        let e421 = golden_fields(256, true);
+
+        // Golden untagged bytes derived from v0.1.8 format_line for fixed inputs.
+        let v018_https_ok = "2026-11-22T04:46:31.112840Z  INFO http request completed request_id=01M80S7H68T38Y3SXC6EWWT8NA proto=\"h1\" host=\"example.com\" method=\"GET\" target=\"/1k.txt?q=1\" status=200 bytes_sent=1024 body_complete=true transport_delivery=\"confirmed\" completed=true latency_us=42 client_ip=127.0.0.1 peer_ip=::1 user_agent=\"curl/8.5.0\" referer=\"\" redacted=true\n";
+        let v018_https_interrupted = "2026-11-22T04:46:31.112840Z  INFO http request interrupted request_id=01M80S7H68T38Y3SXC6EWWT8NA proto=\"h1\" host=\"example.com\" method=\"GET\" target=\"/1k.txt?q=1\" status=200 bytes_sent=512 body_complete=false transport_delivery=\"failed\" completed=false latency_us=42 client_ip=127.0.0.1 peer_ip=::1 user_agent=\"curl/8.5.0\" referer=\"\" redacted=true\n";
+        let v018_plain_ok = "2026-11-22T04:46:31.112840Z  INFO http request completed request_id=01M80S7H68T38Y3SXC6EWWT8NA proto=\"h1\" host=\"example.com\" method=\"GET\" target=\"/1k.txt?q=1\" status=200 bytes_sent=1024 body_complete=true transport_delivery=\"confirmed\" completed=true latency_us=42 client_ip=127.0.0.1 peer_ip=::1 user_agent=\"curl/8.5.0\" referer=\"\" redacted=true scheme=\"http\"\n";
+        let v018_421 = "2026-11-22T04:46:31.112840Z  INFO http request completed request_id=01M80S7H68T38Y3SXC6EWWT8NA proto=\"h1\" host=\"unknown.example\" method=\"GET\" target=\"/\" status=421 bytes_sent=256 body_complete=true transport_delivery=\"confirmed\" completed=true latency_us=42 client_ip=127.0.0.1 peer_ip=::1 user_agent=\"curl/8.5.0\" referer=\"\" redacted=true\n";
+
+        let cmp = |h, t, s, st, tag, msg, f, exp: &str| {
+            assert_eq!(
+                format_golden(h, t, s, st, tag, msg, f).as_bytes(),
+                exp.as_bytes()
+            );
+        };
+        cmp(
+            "example.com",
+            "/1k.txt?q=1",
+            "https",
+            200,
+            None,
+            "http request completed",
+            ok,
+            v018_https_ok,
+        );
+        cmp(
+            "example.com",
+            "/1k.txt?q=1",
+            "https",
+            200,
+            None,
+            "http request interrupted",
+            intr,
+            v018_https_interrupted,
+        );
+        cmp(
+            "example.com",
+            "/1k.txt?q=1",
+            "http",
+            200,
+            None,
+            "http request completed",
+            ok,
+            v018_plain_ok,
+        );
+        cmp(
+            "unknown.example",
+            "/",
+            "https",
+            421,
+            None,
+            "http request completed",
+            e421,
+            v018_421,
+        );
+
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for (scheme, msg, fields, base, tag_val) in [
+            ("https", "http request completed", ok, v018_https_ok, uuid),
+            ("http", "http request completed", ok, v018_plain_ok, uuid),
+            (
+                "https",
+                "http request interrupted",
+                intr,
+                v018_https_interrupted,
+                uuid,
+            ),
+            (
+                "https",
+                "http request completed",
+                ok,
+                v018_https_ok,
+                "O'Brien",
+            ),
+        ] {
+            let expected = format!("{} log_tag=\"{tag_val}\"\n", base.trim_end_matches('\n'));
+            cmp(
+                "example.com",
+                "/1k.txt?q=1",
+                scheme,
+                200,
+                Some(tag_val),
+                msg,
+                fields,
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn direct_tagged_access_line_matches_tracing_formatter_and_field_sets() {
+        let _tracing_serial = crate::test_tracing_lock().blocking_lock();
+        let max_tag = "T".repeat(miraserve_config::MAX_LOG_TAG_BYTES);
+        let cases = [
+            (
+                "https",
+                true,
+                true,
+                Some("550e8400-e29b-41d4-a716-446655440000"),
+            ),
+            (
+                "http",
+                true,
+                true,
+                Some("550e8400-e29b-41d4-a716-446655440000"),
+            ),
+            ("https", false, false, Some("acct_1:site.7/prod")),
+            ("https", true, true, Some("O'Brien")),
+            ("http", false, true, Some(max_tag.as_str())),
+            ("https", true, true, Some("raw\"quote\\slash\nctrl")),
+        ];
+        for (scheme, complete, redacted, tag) in cases {
+            let capture = Capture::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let delivery = if complete {
+                TransportDelivery::Confirmed
+            } else {
+                TransportDelivery::Failed
+            };
+            tracing::subscriber::with_default(subscriber, || {
+                record_with_tag(
+                    "example.com",
+                    "/tagged",
+                    Some("curl/8.5.0"),
+                    redacted,
+                    scheme,
+                    200,
+                    tag,
+                )
+                .emit(None, 1024, complete, delivery);
+            });
+            let traced = String::from_utf8(capture.0.lock().map(|b| b.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            let latency = traced
+                .split(" latency_us=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let msg = if complete {
+                "http request completed"
+            } else {
+                "http request interrupted"
+            };
+            let fields = AccessLineFields {
+                bytes_sent: 1024,
+                body_complete: complete,
+                delivery: delivery.as_str(),
+                completed: complete && delivery != TransportDelivery::Failed,
+                latency_us: latency,
+            };
+            let mut direct = String::new();
+            record_with_tag(
+                "example.com",
+                "/tagged",
+                Some("curl/8.5.0"),
+                redacted,
+                scheme,
+                200,
+                tag,
+            )
+            .format_line(&mut direct, std::time::SystemTime::now(), msg, fields);
+            let after = |line: &str| line.split_once("Z ").map(|(_, r)| r.to_owned());
+            assert_eq!(
+                after(&direct),
+                after(&traced),
+                "parity mismatch for scheme={scheme} tag={tag:?}"
+            );
+            if let Some(t) = tag {
+                let mut quoted = String::new();
+                super::push_quoted(&mut quoted, t);
+                let suffix = format!(" log_tag={quoted}\n");
+                assert!(
+                    traced.ends_with(&suffix),
+                    "expected trailing {suffix:?}, got {traced:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tracing_event_metadata_preserves_untagged_field_sets_and_emits_str_log_tag() {
+        use std::collections::BTreeMap;
+        use tracing::field::{Field, Visit};
+
+        #[derive(Default)]
+        struct MetaRec {
+            declared_fields: Vec<String>,
+            str_fields: BTreeMap<String, String>,
+        }
+        impl Visit for MetaRec {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.str_fields
+                    .insert(field.name().to_owned(), value.to_owned());
+            }
+            fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+        }
+        type MetaEvent = (Vec<String>, BTreeMap<String, String>);
+        #[derive(Clone, Default)]
+        struct MetaSub(Arc<Mutex<Vec<MetaEvent>>>);
+        impl tracing::Subscriber for MetaSub {
+            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+                m.target() == "miraserve::access"
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut rec = MetaRec {
+                    declared_fields: event
+                        .metadata()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().to_owned())
+                        .collect(),
+                    str_fields: BTreeMap::new(),
+                };
+                event.record(&mut rec);
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push((rec.declared_fields, rec.str_fields));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let _tracing_serial = crate::test_tracing_lock().blocking_lock();
+        let sub = MetaSub::default();
+        tracing::subscriber::with_default(sub.clone(), || {
+            for (scheme, tag) in [
+                ("https", None),
+                ("http", None),
+                ("https", Some("site-uuid-1")),
+                ("http", Some("site-uuid-2")),
+            ] {
+                record_with_tag("example.com", "/", None, true, scheme, 200, tag).emit(
+                    None,
+                    0,
+                    true,
+                    TransportDelivery::Confirmed,
+                );
+            }
+        });
+        let captured = sub.0.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(captured.len(), 4);
+        let check = |idx: usize, has_scheme: bool, expected_tag: Option<&str>| {
+            let entry = captured.get(idx);
+            assert!(entry.is_some(), "missing event {idx}");
+            if let Some((declared, str_fields)) = entry {
+                assert_eq!(declared.iter().any(|f| f == "scheme"), has_scheme);
+                assert_eq!(
+                    declared.iter().any(|f| f == "log_tag"),
+                    expected_tag.is_some()
+                );
+                assert_eq!(str_fields.get("log_tag").map(String::as_str), expected_tag);
+            }
+        };
+        check(0, false, None);
+        check(1, true, None);
+        check(2, false, Some("site-uuid-1"));
+        check(3, true, Some("site-uuid-2"));
+    }
+
+    #[test]
+    fn offload_approx_bytes_accounts_for_max_length_log_tag() {
+        use crate::OffloadAccessLogItem;
+        use crate::offload_queue::OffloadLogItem as _;
+
+        let untagged = OffloadAccessLogItem::TracingRecord {
+            record: Box::new(record_with_tag(
+                "example.com",
+                "/x",
+                Some("ua"),
+                true,
+                "https",
+                200,
+                None,
+            )),
+            bytes_sent: 10,
+            body_complete: false,
+            delivery: TransportDelivery::Failed,
+            completed: false,
+            msg: "http request interrupted",
+            latency_us: 1,
+        };
+        let max_tag = "M".repeat(miraserve_config::MAX_LOG_TAG_BYTES);
+        let tagged = OffloadAccessLogItem::TracingRecord {
+            record: Box::new(record_with_tag(
+                "example.com",
+                "/x",
+                Some("ua"),
+                true,
+                "https",
+                200,
+                Some(&max_tag),
+            )),
+            bytes_sent: 10,
+            body_complete: false,
+            delivery: TransportDelivery::Failed,
+            completed: false,
+            msg: "http request interrupted",
+            latency_us: 1,
+        };
+        assert_eq!(
+            tagged.approx_bytes(),
+            untagged.approx_bytes() + miraserve_config::MAX_LOG_TAG_BYTES
+        );
+        let mut line = String::new();
+        record_with_tag(
+            "example.com",
+            "/x",
+            Some("ua"),
+            true,
+            "https",
+            200,
+            Some(&max_tag),
+        )
+        .format_line(
+            &mut line,
+            UNIX_EPOCH + Duration::from_micros(1_795_322_791_112_840),
+            "http request interrupted",
+            AccessLineFields {
+                bytes_sent: 10,
+                body_complete: false,
+                delivery: TransportDelivery::Failed.as_str(),
+                completed: false,
+                latency_us: 1,
+            },
+        );
+        let formatted = OffloadAccessLogItem::FormattedLine {
+            bytes: line.as_bytes().to_vec(),
+            test_sink: None,
+        };
+        assert_eq!(formatted.approx_bytes(), line.len());
     }
 
     #[test]

@@ -705,6 +705,19 @@ pub struct ErrorPagesConfig {
     pub pages: BTreeMap<u16, String>,
 }
 
+/// Maximum byte length of a per-site `log-tag` value (`64` bytes).
+pub const MAX_LOG_TAG_BYTES: usize = 64;
+
+/// Returns `true` when `tag` is a valid per-site `log-tag` value: 1 to [`MAX_LOG_TAG_BYTES`]
+/// printable ASCII bytes (`0x21..=0x7E`) excluding double quotes (`"`) and backslashes (`\`).
+#[must_use]
+pub fn is_valid_log_tag(tag: &str) -> bool {
+    (1..=MAX_LOG_TAG_BYTES).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\'))
+}
+
 /// Virtual host / site definition (`site "example.com" { ... }`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SiteConfig {
@@ -780,6 +793,12 @@ pub struct SiteConfig {
         serialize_with = "serialize_opt_duration_ms"
     )]
     pub file_cache: Option<Duration>,
+    /// Optional opaque per-site access-log identifier (`log-tag "<value>"`), appended as
+    /// `log_tag="<value>"` on access-log records emitted for this site.
+    ///
+    /// Rust callers constructing `SiteConfig` literally should set `log_tag: None` when untagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tag: Option<String>,
     /// Set by the server, never by the configuration: why this site is unavailable (an unsafe
     /// document root found when loading). The site then answers 503 and its roots are ignored.
     #[serde(skip)]

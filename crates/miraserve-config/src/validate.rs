@@ -1462,6 +1462,19 @@ impl ValidatorCtx<'_> {
             );
         }
 
+        if let Some(tag) = &site.log_tag
+            && !crate::schema::is_valid_log_tag(tag)
+        {
+            self.error(
+                "E007",
+                "'log-tag' must be 1 to 64 printable ASCII bytes without spaces, double quotes, backslashes, or control characters",
+                &format!("{prefix}.log-tag"),
+                Some(
+                    "use 1 to 64 printable ASCII characters without spaces, double quotes, backslashes, or control characters (for example a UUID)",
+                ),
+            );
+        }
+
         if let Some(error_pages) = &site.error_pages {
             self.validate_error_pages(error_pages, &prefix, site.root.is_some());
         }

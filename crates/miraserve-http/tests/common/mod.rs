@@ -1,33 +1,9 @@
-#[cfg(windows)]
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Returns the Unix path's display text for HTTP test fixtures.
-#[cfg(unix)]
-pub(crate) fn kdl_path(path: &Path) -> String {
-    path.display().to_string()
-}
-
-/// Formats a filesystem path for a double-quoted KDL string literal.
-#[cfg(windows)]
-pub(crate) fn kdl_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
-        {
-            format!("//{}", rest.get(4..).unwrap_or("").replace('\\', "/"))
-        } else {
-            rest.to_owned()
-        }
-    } else if let Some(unc) = raw.strip_prefix(r"\\").filter(|s| !s.starts_with(r".\")) {
-        format!("//{}", unc.replace('\\', "/"))
-    } else {
-        raw.into_owned()
-    };
-    let mut out = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
+fn escape_kdl_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -52,4 +28,31 @@ pub(crate) fn kdl_path(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Formats a filesystem path for a double-quoted KDL string literal.
+#[cfg(unix)]
+pub(crate) fn kdl_path(path: &Path) -> String {
+    escape_kdl_str(&path.to_string_lossy())
+}
+
+/// Formats a filesystem path for a double-quoted KDL string literal.
+#[cfg(windows)]
+pub(crate) fn kdl_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!("//{}", rest.get(4..).unwrap_or("").replace('\\', "/"))
+        } else {
+            rest.to_owned()
+        }
+    } else if let Some(unc) = raw.strip_prefix(r"\\").filter(|s| !s.starts_with(r".\")) {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        raw.into_owned()
+    };
+    escape_kdl_str(&stripped)
 }
