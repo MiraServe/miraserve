@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,115 @@ struct CorpusCase {
     config_path: PathBuf,
     cwd: PathBuf,
     extra_args: Vec<String>,
+    expect_systemd_resolved_note: bool,
+}
+
+const SYSTEMD_RESOLVED_DIR: &str = "/run/systemd/resolve";
+const SYSTEMD_RESOLVED_READ_TREE_NOTE: &str = r#"/etc/resolv.conf points into /run/systemd/resolve; add "/run/systemd/resolve" to read-tree in server.sandbox (see docs/DEPLOYMENT.md)"#;
+
+fn target_inside_systemd_resolve_dir(target: &Path) -> bool {
+    target
+        .strip_prefix(Path::new(SYSTEMD_RESOLVED_DIR))
+        .is_ok_and(|rest| {
+            let mut has_normal = false;
+            for comp in rest.components() {
+                match comp {
+                    Component::Normal(_) => has_normal = true,
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return false;
+                    }
+                }
+            }
+            has_normal
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn host_expects_systemd_resolved_note() -> bool {
+    if fs::read_link("/etc/resolv.conf").is_err() {
+        return false;
+    }
+    let Ok(target) = fs::canonicalize("/etc/resolv.conf") else {
+        return false;
+    };
+    target_inside_systemd_resolve_dir(&target)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn host_expects_systemd_resolved_note() -> bool {
+    false
+}
+
+fn append_note_to_pretty_json(
+    pretty_json: &str,
+    note: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let before: serde_json::Value = serde_json::from_str(pretty_json)?;
+    let before_obj = before
+        .as_object()
+        .ok_or("expected JSON check fixture to be a top-level object")?;
+    let encoded_note = serde_json::to_string(note)?;
+    let (updated, expected_notes_len) = match before_obj.get("notes") {
+        Some(serde_json::Value::Array(existing)) => {
+            if existing.is_empty() {
+                return Err("expected non-empty `notes` array in JSON check fixture".into());
+            }
+            let prefix = pretty_json
+                .strip_suffix("\n  ]\n}\n")
+                .ok_or("expected JSON check fixture with `notes` to end with `\\n  ]\\n}\\n`")?;
+            (
+                format!("{prefix},\n    {encoded_note}\n  ]\n}}\n"),
+                existing.len() + 1,
+            )
+        }
+        Some(_) => {
+            return Err("expected `notes` field in JSON check fixture to be an array".into());
+        }
+        None => {
+            let prefix = pretty_json
+                .strip_suffix("\n}\n")
+                .ok_or("expected JSON check fixture without `notes` to end with `\\n}\\n`")?;
+            (
+                format!("{prefix},\n  \"notes\": [\n    {encoded_note}\n  ]\n}}\n"),
+                1,
+            )
+        }
+    };
+    let after: serde_json::Value = serde_json::from_str(&updated)?;
+    let after_notes = after
+        .get("notes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("updated JSON check fixture missing `notes` array")?;
+    if after_notes.len() != expected_notes_len
+        || after_notes.last().and_then(serde_json::Value::as_str) != Some(note)
+    {
+        return Err("updated JSON check fixture `notes` verification failed".into());
+    }
+    Ok(updated)
+}
+
+fn expected_with_systemd_resolved_note(
+    mode_name: &str,
+    exp_snap: &CommandSnapshot,
+) -> Result<CommandSnapshot, Box<dyn std::error::Error>> {
+    let mut adjusted = exp_snap.clone();
+    match mode_name {
+        "check_fs" if exp_snap.exit_code == Some(0) => {
+            if !adjusted.stdout.ends_with('\n') {
+                return Err("expected `check_fs` stdout fixture to end with newline".into());
+            }
+            adjusted.stdout.push_str("note: ");
+            adjusted.stdout.push_str(SYSTEMD_RESOLVED_READ_TREE_NOTE);
+            adjusted.stdout.push('\n');
+        }
+        "check_fs_strict_json" => {
+            adjusted.stdout =
+                append_note_to_pretty_json(&exp_snap.stdout, SYSTEMD_RESOLVED_READ_TREE_NOTE)?;
+        }
+        _ => {}
+    }
+    Ok(adjusted)
 }
 
 fn parity_bin() -> PathBuf {
@@ -350,48 +459,56 @@ fn build_corpus(
             config_path: PathBuf::from("dev-local.kdl"),
             cwd: repo.join("examples"),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "examples_miraserve",
             config_path: repo.join("examples").join("miraserve.kdl"),
             cwd: cwd_examples,
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "packaging_nfpm",
             config_path: repo.join("packaging").join("nfpm").join("miraserve.kdl"),
             cwd: cwd_nfpm,
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_static",
             config_path: static_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_try_files",
             config_path: try_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_reverse_proxy",
             config_path: proxy_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_fastcgi_socket_tree",
             config_path: fastcgi_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_owner_dir",
             config_path: owner_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_acme",
@@ -401,12 +518,14 @@ fn build_corpus(
                 "--acme-dir".to_owned(),
                 acme_state.to_string_lossy().into_owned(),
             ],
+            expect_systemd_resolved_note: true,
         },
         CorpusCase {
             name: "gen_publish",
             config_path: publish_cfg,
             cwd: base.to_path_buf(),
             extra_args: Vec::new(),
+            expect_systemd_resolved_note: true,
         },
     ])
 }
@@ -468,6 +587,8 @@ fn check_output_matches_current_fixtures() -> TestResult {
         fs::create_dir_all(&fdir)?;
     }
 
+    let host_expects_resolver_note = host_expects_systemd_resolved_note();
+
     for case in &cases {
         let mut actual_commands = BTreeMap::new();
         for &(mode_name, base_args) in modes {
@@ -523,6 +644,11 @@ fn check_output_matches_current_fixtures() -> TestResult {
         );
 
         for (mode_name, exp_snap) in &expected.commands {
+            let exp_snap = if host_expects_resolver_note && case.expect_systemd_resolved_note {
+                expected_with_systemd_resolved_note(mode_name, exp_snap)?
+            } else {
+                exp_snap.clone()
+            };
             let act_snap = actual
                 .commands
                 .get(mode_name)
@@ -552,5 +678,83 @@ fn check_output_matches_current_fixtures() -> TestResult {
     }
 
     let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[test]
+fn systemd_resolved_parity_expected_adjustment_is_exact() -> TestResult {
+    assert!(target_inside_systemd_resolve_dir(Path::new(
+        "/run/systemd/resolve/stub-resolv.conf"
+    )));
+    assert!(!target_inside_systemd_resolve_dir(Path::new(
+        "/run/systemd/resolvex/stub-resolv.conf"
+    )));
+    assert!(!target_inside_systemd_resolve_dir(Path::new(
+        "/run/systemd/resolve"
+    )));
+
+    let text_ok = CommandSnapshot {
+        exit_code: Some(0),
+        stdout: "OK: 'a.kdl' is valid\nnote: sites that configure `precompressed`: static.example (br, gz)\n"
+            .to_owned(),
+        stderr: String::new(),
+    };
+    let adj_text_ok = expected_with_systemd_resolved_note("check_fs", &text_ok)?;
+    assert_eq!(
+        adj_text_ok.stdout,
+        format!(
+            "{}note: {SYSTEMD_RESOLVED_READ_TREE_NOTE}\n",
+            text_ok.stdout
+        )
+    );
+    assert_eq!(adj_text_ok.stderr, "");
+    assert_eq!(
+        expected_with_systemd_resolved_note("check", &text_ok)?,
+        text_ok
+    );
+    assert_eq!(
+        expected_with_systemd_resolved_note("check_fs_writable_set", &text_ok)?,
+        text_ok
+    );
+
+    let text_fail = CommandSnapshot {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "FAILED\n".to_owned(),
+    };
+    assert_eq!(
+        expected_with_systemd_resolved_note("check_fs", &text_fail)?,
+        text_fail
+    );
+
+    let json_with_notes = CommandSnapshot {
+        exit_code: Some(0),
+        stdout: "{\n  \"valid\": true,\n  \"notes\": [\n    \"existing note\"\n  ]\n}\n".to_owned(),
+        stderr: String::new(),
+    };
+    let adj_json_with =
+        expected_with_systemd_resolved_note("check_fs_strict_json", &json_with_notes)?;
+    assert_eq!(
+        adj_json_with.stdout,
+        format!(
+            "{{\n  \"valid\": true,\n  \"notes\": [\n    \"existing note\",\n    {}\n  ]\n}}\n",
+            serde_json::to_string(SYSTEMD_RESOLVED_READ_TREE_NOTE)?
+        )
+    );
+
+    let json_without_notes = CommandSnapshot {
+        exit_code: Some(1),
+        stdout: "{\n  \"valid\": false,\n  \"warnings\": []\n}\n".to_owned(),
+        stderr: String::new(),
+    };
+    let adj_json_without =
+        expected_with_systemd_resolved_note("check_fs_strict_json", &json_without_notes)?;
+    assert_eq!(
+        adj_json_without.stdout,
+        format!(
+            "{{\n  \"valid\": false,\n  \"warnings\": [],\n  \"notes\": [\n    {}\n  ]\n}}\n",
+            serde_json::to_string(SYSTEMD_RESOLVED_READ_TREE_NOTE)?
+        )
+    );
     Ok(())
 }

@@ -27,7 +27,7 @@
 //!
 //! Because every test is marked `#[ignore]`, setting `MIRASERVE_REQUIRE_SYSTEM_FILE_RELOAD=1`
 //! alone does not execute them. A required run must select the ignored suite and confirm that all
-//! 14 tests executed with 0 ignored:
+//! 17 tests executed with 0 ignored:
 //!
 //! ```sh
 //! MIRASERVE_REQUIRE_SYSTEM_FILE_RELOAD=1 cargo test \
@@ -151,8 +151,11 @@ exec "$@"
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 const SYSTEMD_RESOLVE_DIR: &str = "/run/systemd/resolve";
+const SYSTEMD_RESOLVE_PARENT_DIR: &str = "/run/systemd";
 const SYSTEMD_STUB_RESOLV: &str = "/run/systemd/resolve/stub-resolv.conf";
 const SYSTEMD_UPSTREAM_RESOLV: &str = "/run/systemd/resolve/resolv.conf";
+const SYSTEMD_RESOLVED_NOTE_TEXT: &str = r#"/etc/resolv.conf points into /run/systemd/resolve; add "/run/systemd/resolve" to read-tree in server.sandbox (see docs/DEPLOYMENT.md)"#;
+const SYSTEMD_RESOLVED_NOTE_LINE: &str = r#"note: /etc/resolv.conf points into /run/systemd/resolve; add "/run/systemd/resolve" to read-tree in server.sandbox (see docs/DEPLOYMENT.md)"#;
 const HOSTS_PATH: &str = "/etc/hosts";
 const NSSWITCH_CONF: &str = "/etc/nsswitch.conf";
 const GAI_CONF: &str = "/etc/gai.conf";
@@ -3806,6 +3809,420 @@ fn linux_proxy_resolv_symlink_target_replacement_with_read_tree() -> TestResult 
                     r1,
                 ),
                 combine_results(r2, r3),
+            )
+        },
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckJsonReport {
+    valid: bool,
+    strict: bool,
+    source: String,
+    summary: Option<serde_json::Value>,
+    errors: Vec<serde_json::Value>,
+    warnings: Vec<serde_json::Value>,
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
+    io_error: Option<String>,
+    #[serde(default)]
+    config: Option<serde_json::Value>,
+}
+
+fn parse_check_json(out: &Output) -> Result<CheckJsonReport, Box<dyn std::error::Error>> {
+    let raw: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    if !raw.is_object() {
+        return Err(format!(
+            "check JSON report must be a top-level object, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn check_fs_site_kdl(
+    tls: &TlsFixture,
+    root: &Path,
+    read_trees: &[&str],
+    compat_tls_1_2: bool,
+) -> String {
+    let mut read_tree_lines = String::new();
+    for tree in read_trees {
+        let _ = write!(&mut read_tree_lines, "\n        read-tree \"{tree}\"");
+    }
+    let site_tls_block = if compat_tls_1_2 {
+        "\n    tls {\n        compat-tls-1-2 #true\n    }"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+server {{
+    listen ":443"
+    tls {{
+        cert "{cert}"
+        key "{key}"
+    }}
+    sandbox {{
+        landlock #true
+        seccomp "strict"{read_tree_lines}
+    }}
+}}
+site "app.example" {{
+    security-headers "strict"{site_tls_block}
+    root "{root}"
+}}
+"#,
+        cert = tls.cert.display(),
+        key = tls.key.display(),
+        root = root.display(),
+    )
+}
+
+fn prepare_check_fs_site_fixture(
+    tmp: &TempDirGuard,
+) -> Result<(TlsFixture, PathBuf), Box<dyn std::error::Error>> {
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o750))?;
+    let tls_dir = tmp.path().join("tls");
+    let tls = generate_cert(&tls_dir, &["app.example"])?;
+    fs::set_permissions(&tls_dir, fs::Permissions::from_mode(0o750))?;
+    fs::set_permissions(&tls.cert, fs::Permissions::from_mode(0o640))?;
+    fs::set_permissions(&tls.key, fs::Permissions::from_mode(0o600))?;
+    let www = tmp.path().join("www");
+    fs::create_dir_all(&www)?;
+    fs::set_permissions(&www, fs::Permissions::from_mode(0o750))?;
+    fs::write(www.join("index.html"), b"<h1>ok</h1>\n")?;
+    Ok((tls, www))
+}
+
+fn run_check_fs(
+    cfg_path: &Path,
+    extra_args: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(candidate_bin());
+    cmd.arg("check").arg("--fs").args(extra_args).arg(cfg_path);
+    Ok(cmd.output()?)
+}
+
+fn assert_check_fs_valid_text_output(
+    out: &Output,
+    expected_note_count: usize,
+    context: &str,
+) -> TestResult {
+    let stdout = String::from_utf8(out.stdout.clone())?;
+    let stderr = String::from_utf8(out.stderr.clone())?;
+    if out.status.code() != Some(0) {
+        return Err(format!(
+            "{context}: expected exit 0, got {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status.code()
+        )
+        .into());
+    }
+    if !stdout.contains("is valid") {
+        return Err(format!("{context}: expected valid summary in stdout:\n{stdout}").into());
+    }
+    let matched_lines = stdout
+        .lines()
+        .filter(|line| *line == SYSTEMD_RESOLVED_NOTE_LINE)
+        .count();
+    let total_note_lines = stdout
+        .lines()
+        .filter(|line| line.starts_with("note: "))
+        .count();
+    if matched_lines != expected_note_count || total_note_lines != expected_note_count {
+        return Err(format!(
+            "{context}: expected {expected_note_count} resolver note line(s) in stdout, got matched={matched_lines} total_notes={total_note_lines}\nstdout:\n{stdout}"
+        )
+        .into());
+    }
+    if expected_note_count == 0 && stdout.contains(SYSTEMD_RESOLVED_NOTE_TEXT) {
+        return Err(
+            format!("{context}: unexpected resolver note text in stdout:\n{stdout}").into(),
+        );
+    }
+    if !stderr.is_empty() {
+        return Err(format!("{context}: expected empty stderr, got:\n{stderr}").into());
+    }
+    Ok(())
+}
+
+fn assert_check_fs_valid_json_output(
+    out: &Output,
+    cfg_path: &Path,
+    expected_notes: &[&str],
+    context: &str,
+) -> TestResult {
+    let stderr = String::from_utf8(out.stderr.clone())?;
+    if out.status.code() != Some(0) {
+        return Err(format!(
+            "{context}: expected exit 0, got {:?}\nstdout:\n{}\nstderr:\n{stderr}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout)
+        )
+        .into());
+    }
+    if !stderr.is_empty() {
+        return Err(format!("{context}: expected empty stderr, got:\n{stderr}").into());
+    }
+    let report = parse_check_json(out)?;
+    let expected_vec: Vec<String> = expected_notes.iter().map(|s| (*s).to_owned()).collect();
+    if !report.valid
+        || report.strict
+        || report.source != cfg_path.display().to_string()
+        || report.summary.is_none()
+        || !report.errors.is_empty()
+        || !report.warnings.is_empty()
+        || report.notes != expected_vec
+        || report.io_error.is_some()
+        || report.config.is_some()
+    {
+        return Err(format!(
+            "{context}: unexpected JSON check report: {report:?} (expected notes={expected_vec:?})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn stage_systemd_resolv_symlink(
+    stub_guard: &mut PathStateGuard,
+    resolv_guard: &mut PathStateGuard,
+) -> TestResult {
+    stub_guard.stage_regular_file(&resolv_conf_bytes("127.0.0.53"), Some(0o644))?;
+    resolv_guard.stage_symlink(Path::new(SYSTEMD_STUB_RESOLV))?;
+    if fs::read_link(RESOLV_CONF)? != Path::new(SYSTEMD_STUB_RESOLV)
+        || fs::canonicalize(RESOLV_CONF)? != Path::new(SYSTEMD_STUB_RESOLV)
+    {
+        return Err(
+            "failed to stage /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf".into(),
+        );
+    }
+    Ok(())
+}
+
+fn run_check_fs_symlink_suppressed_case(
+    fixture: &PrivateFixture,
+    label: &str,
+    covering_read_tree: &str,
+) -> TestResult {
+    fixture.verify_target_replaceable(Path::new(RESOLV_CONF))?;
+    let mut dirs = CreatedDirsGuard::new();
+    dirs.ensure_dir(fixture, Path::new(SYSTEMD_RESOLVE_DIR))?;
+    fixture.verify_target_replaceable(Path::new(SYSTEMD_STUB_RESOLV))?;
+    let mut resolv_guard = PathStateGuard::capture(RESOLV_CONF)?;
+    let mut stub_guard = PathStateGuard::capture(SYSTEMD_STUB_RESOLV)?;
+
+    let body_result = (|| -> TestResult {
+        stage_systemd_resolv_symlink(&mut stub_guard, &mut resolv_guard)?;
+        let tmp = TempDirGuard::new(label)?;
+        let (tls, www) = prepare_check_fs_site_fixture(&tmp)?;
+        let cfg_path = tmp.path().join("covered.kdl");
+        fs::write(
+            &cfg_path,
+            check_fs_site_kdl(&tls, &www, &[covering_read_tree], false),
+        )?;
+
+        let text_out = run_check_fs(&cfg_path, &[])?;
+        assert_check_fs_valid_text_output(&text_out, 0, &format!("{label} text"))?;
+
+        let json_out = run_check_fs(&cfg_path, &["--format", "json"])?;
+        assert_check_fs_valid_json_output(&json_out, &cfg_path, &[], &format!("{label} json"))?;
+
+        tmp.cleanup()
+    })();
+
+    let r1 = resolv_guard.restore();
+    let r2 = stub_guard.restore();
+    let r3 = dirs.cleanup();
+    combine_results(combine_results(combine_results(body_result, r1), r2), r3)
+}
+
+fn assert_check_fs_strict_warn_output(
+    cfg_path: &Path,
+    expected_json_notes: &[&str],
+    baseline_codes: Option<(Option<i32>, Option<i32>)>,
+    context: &str,
+) -> Result<(Option<i32>, Option<i32>), Box<dyn std::error::Error>> {
+    let text_out = run_check_fs(cfg_path, &["--strict"])?;
+    let json_out = run_check_fs(cfg_path, &["--strict", "--format", "json"])?;
+    let text_code = text_out.status.code();
+    let json_code = json_out.status.code();
+    if text_code != Some(1) || json_code != Some(1) {
+        return Err(format!(
+            "{context}: expected exit 1 for strict-warn text/json, got text={text_code:?}, json={json_code:?}"
+        )
+        .into());
+    }
+    if let Some((base_text_code, base_json_code)) = baseline_codes
+        && (text_code != base_text_code || json_code != base_json_code)
+    {
+        return Err(format!(
+            "{context}: exit status changed with symlink: text baseline={base_text_code:?} vs {text_code:?}; json baseline={base_json_code:?} vs {json_code:?}"
+        )
+        .into());
+    }
+    let text_stdout = String::from_utf8(text_out.stdout)?;
+    let text_stderr = String::from_utf8(text_out.stderr)?;
+    if !text_stdout.is_empty() || text_stderr.contains(SYSTEMD_RESOLVED_NOTE_TEXT) {
+        return Err(format!(
+            "{context}: strict-warn text unexpectedly emitted resolver note:\nstdout:\n{text_stdout}\nstderr:\n{text_stderr}"
+        )
+        .into());
+    }
+    let json_stderr = String::from_utf8(json_out.stderr.clone())?;
+    if !json_stderr.is_empty() {
+        return Err(format!(
+            "{context}: expected empty stderr for JSON check, got:\n{json_stderr}"
+        )
+        .into());
+    }
+    let report = parse_check_json(&json_out)?;
+    let expected_vec: Vec<String> = expected_json_notes
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if report.valid
+        || !report.strict
+        || report.source != cfg_path.display().to_string()
+        || report.summary.is_none()
+        || !report.errors.is_empty()
+        || report.warnings.is_empty()
+        || report.notes != expected_vec
+        || report.io_error.is_some()
+        || report.config.is_some()
+    {
+        return Err(format!(
+            "{context}: unexpected strict-warn JSON report: {report:?} (expected notes={expected_vec:?})"
+        )
+        .into());
+    }
+    Ok((text_code, json_code))
+}
+
+#[test]
+#[ignore = "runs inside a private Linux namespace fixture with Landlock enforcement"]
+fn linux_check_fs_systemd_resolved_note_without_covering_read_tree() -> TestResult {
+    run_in_private_fixture(
+        "linux_check_fs_systemd_resolved_note_without_covering_read_tree",
+        FixtureIsolation::MountOnly,
+        |fixture| {
+            fixture.verify_target_replaceable(Path::new(RESOLV_CONF))?;
+            let mut dirs = CreatedDirsGuard::new();
+            dirs.ensure_dir(fixture, Path::new(SYSTEMD_RESOLVE_DIR))?;
+            fixture.verify_target_replaceable(Path::new(SYSTEMD_STUB_RESOLV))?;
+            let mut resolv_guard = PathStateGuard::capture(RESOLV_CONF)?;
+            let mut stub_guard = PathStateGuard::capture(SYSTEMD_STUB_RESOLV)?;
+
+            let body_result = (|| -> TestResult {
+                if !fs::symlink_metadata(RESOLV_CONF)?.file_type().is_file() {
+                    return Err(
+                        "expected baseline /etc/resolv.conf in fixture to be a regular file".into(),
+                    );
+                }
+                let tmp = TempDirGuard::new("check-fs-resolv-no-read-tree")?;
+                let (tls, www) = prepare_check_fs_site_fixture(&tmp)?;
+                let valid_cfg = tmp.path().join("valid.kdl");
+                fs::write(&valid_cfg, check_fs_site_kdl(&tls, &www, &[], false))?;
+                let strict_warn_cfg = tmp.path().join("strict-warn.kdl");
+                fs::write(&strict_warn_cfg, check_fs_site_kdl(&tls, &www, &[], true))?;
+
+                // Baseline without the /etc/resolv.conf symlink.
+                let base_text = run_check_fs(&valid_cfg, &[])?;
+                assert_check_fs_valid_text_output(&base_text, 0, "baseline valid text")?;
+                let base_json = run_check_fs(&valid_cfg, &["--format", "json"])?;
+                assert_check_fs_valid_json_output(
+                    &base_json,
+                    &valid_cfg,
+                    &[],
+                    "baseline valid json",
+                )?;
+                let base_strict_codes = assert_check_fs_strict_warn_output(
+                    &strict_warn_cfg,
+                    &[],
+                    None,
+                    "baseline strict-warn",
+                )?;
+
+                // Stage /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf inside the fixture.
+                stage_systemd_resolv_symlink(&mut stub_guard, &mut resolv_guard)?;
+
+                let sym_text = run_check_fs(&valid_cfg, &[])?;
+                if sym_text.status.code() != base_text.status.code() {
+                    return Err(format!(
+                        "valid text exit status changed with symlink: baseline={:?}, symlink={:?}",
+                        base_text.status.code(),
+                        sym_text.status.code()
+                    )
+                    .into());
+                }
+                assert_check_fs_valid_text_output(&sym_text, 1, "symlink valid text")?;
+
+                let sym_json = run_check_fs(&valid_cfg, &["--format", "json"])?;
+                if sym_json.status.code() != base_json.status.code() {
+                    return Err(format!(
+                        "valid json exit status changed with symlink: baseline={:?}, symlink={:?}",
+                        base_json.status.code(),
+                        sym_json.status.code()
+                    )
+                    .into());
+                }
+                assert_check_fs_valid_json_output(
+                    &sym_json,
+                    &valid_cfg,
+                    &[SYSTEMD_RESOLVED_NOTE_TEXT],
+                    "symlink valid json",
+                )?;
+
+                // Failing --strict run: exit status unchanged, no resolver note on text stderr,
+                // and exactly one resolver note in JSON `notes`.
+                let _ = assert_check_fs_strict_warn_output(
+                    &strict_warn_cfg,
+                    &[SYSTEMD_RESOLVED_NOTE_TEXT],
+                    Some(base_strict_codes),
+                    "symlink strict-warn",
+                )?;
+
+                tmp.cleanup()
+            })();
+
+            let r1 = resolv_guard.restore();
+            let r2 = stub_guard.restore();
+            let r3 = dirs.cleanup();
+            combine_results(combine_results(combine_results(body_result, r1), r2), r3)
+        },
+    )
+}
+
+#[test]
+#[ignore = "runs inside a private Linux namespace fixture with Landlock enforcement"]
+fn linux_check_fs_systemd_resolved_note_suppressed_by_exact_read_tree() -> TestResult {
+    run_in_private_fixture(
+        "linux_check_fs_systemd_resolved_note_suppressed_by_exact_read_tree",
+        FixtureIsolation::MountOnly,
+        |fixture| {
+            run_check_fs_symlink_suppressed_case(
+                fixture,
+                "check-fs-resolv-exact-read-tree",
+                SYSTEMD_RESOLVE_DIR,
+            )
+        },
+    )
+}
+
+#[test]
+#[ignore = "runs inside a private Linux namespace fixture with Landlock enforcement"]
+fn linux_check_fs_systemd_resolved_note_suppressed_by_ancestor_read_tree() -> TestResult {
+    run_in_private_fixture(
+        "linux_check_fs_systemd_resolved_note_suppressed_by_ancestor_read_tree",
+        FixtureIsolation::MountOnly,
+        |fixture| {
+            run_check_fs_symlink_suppressed_case(
+                fixture,
+                "check-fs-resolv-ancestor-read-tree",
+                SYSTEMD_RESOLVE_PARENT_DIR,
             )
         },
     )

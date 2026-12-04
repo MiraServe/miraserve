@@ -677,6 +677,20 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
     if let Some(note) = miraserve_core::openat2_refused_advisory(config_for_advisory) {
         notes.push(note);
     }
+    #[cfg(target_os = "linux")]
+    let systemd_resolved_note = if args.fs {
+        let sandbox_enabled = loaded.config.server.sandbox.landlock && !args.no_sandbox;
+        probe_systemd_resolved_read_tree_note(
+            sandbox_enabled,
+            &loaded.config.server.sandbox.read_trees,
+        )
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(note) = systemd_resolved_note {
+        notes.push(note.to_owned());
+    }
 
     match args.format {
         OutputFormat::Json => {
@@ -2873,6 +2887,68 @@ fn landlock_availability_warning(
     })
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const SYSTEMD_RESOLVED_DIR: &str = "/run/systemd/resolve";
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const SYSTEMD_RESOLVED_READ_TREE_NOTE: &str = r#"/etc/resolv.conf points into /run/systemd/resolve; add "/run/systemd/resolve" to read-tree in server.sandbox (see docs/DEPLOYMENT.md)"#;
+
+/// Decides whether `miraserve check --fs` should emit the advisory note for a
+/// `/etc/resolv.conf` symbolic link resolving inside `/run/systemd/resolve/`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn systemd_resolved_read_tree_note(
+    resolved_target: Option<&Path>,
+    sandbox_enabled: bool,
+    read_trees: &[String],
+) -> Option<&'static str> {
+    if !sandbox_enabled {
+        return None;
+    }
+    let target = resolved_target?;
+    let resolve_dir = Path::new(SYSTEMD_RESOLVED_DIR);
+    let inside_resolve_dir = target.strip_prefix(resolve_dir).is_ok_and(|rest| {
+        let mut has_normal = false;
+        for comp in rest.components() {
+            match comp {
+                Component::Normal(_) => has_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+        has_normal
+    });
+    if !inside_resolve_dir {
+        return None;
+    }
+    let already_covered = read_trees.iter().any(|entry| {
+        let tree = Path::new(entry);
+        matches!(tree.components().next(), Some(Component::RootDir))
+            && resolve_dir.starts_with(tree)
+    });
+    if already_covered {
+        return None;
+    }
+    Some(SYSTEMD_RESOLVED_READ_TREE_NOTE)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_symlink_target_at(path: &Path) -> Option<PathBuf> {
+    fs::read_link(path).ok()?;
+    fs::canonicalize(path).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_systemd_resolved_read_tree_note(
+    sandbox_enabled: bool,
+    read_trees: &[String],
+) -> Option<&'static str> {
+    if !sandbox_enabled {
+        return None;
+    }
+    let resolved = resolve_symlink_target_at(Path::new("/etc/resolv.conf"));
+    systemd_resolved_read_tree_note(resolved.as_deref(), sandbox_enabled, read_trees)
+}
+
 #[cfg(test)]
 mod writable_set_unit_tests {
     use super::*;
@@ -3460,6 +3536,194 @@ site "a.example" { root "/var/www/a" }
             assert!(warn.is_none());
             assert_eq!(enforcement, LandlockEnforcement::Disabled);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod systemd_resolved_note_unit_tests {
+    use super::*;
+
+    const EXPECTED_NOTE: &str = r#"/etc/resolv.conf points into /run/systemd/resolve; add "/run/systemd/resolve" to read-tree in server.sandbox (see docs/DEPLOYMENT.md)"#;
+
+    #[test]
+    fn systemd_resolved_note_matches_target_inside_resolve_dir() {
+        for target in [
+            "/run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve/resolv.conf",
+            "/run/systemd/resolve/nested/stub-resolv.conf",
+        ] {
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(Path::new(target)), true, &[]),
+                Some(EXPECTED_NOTE),
+                "expected note for target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_no_symlink() {
+        assert_eq!(systemd_resolved_read_tree_note(None, true, &[]), None);
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_target_outside() {
+        for target in [
+            "/etc/resolv.conf",
+            "/etc/resolv.conf.static",
+            "/run/NetworkManager/resolv.conf",
+            "/var/run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve",
+            "/run/systemd/resolve/",
+        ] {
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(Path::new(target)), true, &[]),
+                None,
+                "expected no note for outside target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_for_resolvex_lookalike() {
+        for target in [
+            "/run/systemd/resolvex/stub-resolv.conf",
+            "/run/systemd/resolve.conf",
+            "/run/systemd/resolve/../resolvex/stub-resolv.conf",
+        ] {
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(Path::new(target)), true, &[]),
+                None,
+                "expected no note for lookalike target {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_read_tree_equal() {
+        let target = Path::new("/run/systemd/resolve/stub-resolv.conf");
+        for entry in ["/run/systemd/resolve", "/run/systemd/resolve/"] {
+            let trees = vec![entry.to_owned()];
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(target), true, &trees),
+                None,
+                "expected no note when read-tree equals {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_read_tree_is_ancestor() {
+        let target = Path::new("/run/systemd/resolve/stub-resolv.conf");
+        for entry in ["/run", "/run/", "/run/systemd", "/"] {
+            let trees = vec![entry.to_owned()];
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(target), true, &trees),
+                None,
+                "expected no note when read-tree ancestor is {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_unrelated_read_tree_precedes_covering_ancestor() {
+        let target = Path::new("/run/systemd/resolve/stub-resolv.conf");
+        for trees in [
+            vec!["/srv/www".to_owned(), "/run".to_owned()],
+            vec![
+                "/srv/www".to_owned(),
+                "/run/systemd/resolvex".to_owned(),
+                "/run/systemd".to_owned(),
+            ],
+            vec![
+                "/var/www".to_owned(),
+                "/run/systemd/resolve".to_owned(),
+                "/home".to_owned(),
+            ],
+        ] {
+            assert_eq!(
+                systemd_resolved_read_tree_note(Some(target), true, &trees),
+                None,
+                "expected no note when read-trees {trees:?} contain a covering ancestor after an unrelated entry"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_resolved_note_emits_when_read_tree_unrelated() {
+        let target = Path::new("/run/systemd/resolve/stub-resolv.conf");
+        let trees = vec![
+            "/var/www".to_owned(),
+            "/home".to_owned(),
+            "/run/systemd/resolvex".to_owned(),
+            "/run/systemd/res".to_owned(),
+            "/run/systemd/resolve/stub-resolv.conf".to_owned(),
+            String::new(),
+            "run/systemd/resolve".to_owned(),
+        ];
+        assert_eq!(
+            systemd_resolved_read_tree_note(Some(target), true, &trees),
+            Some(EXPECTED_NOTE)
+        );
+    }
+
+    #[test]
+    fn systemd_resolved_note_none_when_sandbox_off() {
+        assert_eq!(
+            systemd_resolved_read_tree_note(
+                Some(Path::new("/run/systemd/resolve/stub-resolv.conf")),
+                false,
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_symlink_target_at_probes_links_files_and_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = PathBuf::from(format!(
+            "/tmp/ms-resolv-probe-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let etc_dir = base.join("etc");
+        let target_dir = base.join("run/systemd/resolve");
+        fs::create_dir_all(&etc_dir)?;
+        fs::create_dir_all(&target_dir)?;
+
+        let real_file = target_dir.join("stub-resolv.conf");
+        fs::write(&real_file, b"nameserver 127.0.0.53\n")?;
+        let canon_real = fs::canonicalize(&real_file)?;
+
+        // Relative symlink -> resolves to canonical target.
+        let rel_link = etc_dir.join("resolv.rel");
+        symlink("../run/systemd/resolve/stub-resolv.conf", &rel_link)?;
+        assert_eq!(resolve_symlink_target_at(&rel_link), Some(canon_real));
+
+        // Regular file -> None (not a symlink).
+        let regular = etc_dir.join("resolv.regular");
+        fs::write(&regular, b"nameserver 1.1.1.1\n")?;
+        assert_eq!(resolve_symlink_target_at(&regular), None);
+
+        // Dangling symlink -> None (canonicalize error).
+        let dangling = etc_dir.join("resolv.dangling");
+        symlink("../run/systemd/resolve/missing.conf", &dangling)?;
+        assert_eq!(resolve_symlink_target_at(&dangling), None);
+
+        // Missing path -> None (read_link error).
+        assert_eq!(
+            resolve_symlink_target_at(&etc_dir.join("resolv.absent")),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

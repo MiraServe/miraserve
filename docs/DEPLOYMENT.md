@@ -467,7 +467,7 @@ On standard Debian and Ubuntu installations with `SSL_CERT_FILE` and `SSL_CERT_D
 
 On Linux with the sandbox enabled, restart MiraServe as soon as a tool replaces `/etc/hosts`, `/etc/resolv.conf`, or the file that `/etc/resolv.conf` points to. Also restart MiraServe if the tool changes which file `/etc/resolv.conf` points to. If a reload reports `restart required:`, restart MiraServe.
 
-If `/etc/resolv.conf` points into `/run/systemd/resolve` and the worker may read and list that entire tree, include `"/run/systemd/resolve"` in the `read-tree` directive in `server.sandbox`. Keep socket and writable grants disjoint from that tree, run `miraserve check --fs --strict <file>`, and restart MiraServe with the directory present. After that restart, leave MiraServe running when only the target file is replaced, and restart MiraServe if `/run/systemd/resolve` itself is recreated.
+If `/etc/resolv.conf` points into `/run/systemd/resolve` and the worker may read and list that entire tree, include `"/run/systemd/resolve"` in the `read-tree` directive in `server.sandbox`. Keep socket and writable grants disjoint from that tree, run `miraserve check --fs --strict <file>`, and restart MiraServe with the directory present. After that restart, leave MiraServe running when only the target file is replaced, and restart MiraServe if `/run/systemd/resolve` itself is recreated. Run `miraserve check --fs` for a note when no configured `read-tree` covers this directory.
 
 **Configuration load errors during reload vs. cold start (hosting panels):** Because a KDL load error (including `E202` for leading or trailing path whitespace) runs before tenant isolation and before applying any change, one load error rejects the entire candidate configuration:
 
