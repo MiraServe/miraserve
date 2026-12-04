@@ -359,6 +359,10 @@ parent folders once in the `sandbox` block (`read-tree "/var/www"`, `socket-tree
 once. After adding a site, reload and check the reported outcome, quarantined sites and restart
 requirement. Only list trees whose whole content the web server may read.
 
+On Linux with the sandbox enabled, restart MiraServe as soon as a tool replaces `/etc/hosts`, `/etc/resolv.conf`, or the file that `/etc/resolv.conf` points to. Also restart MiraServe if the tool changes which file `/etc/resolv.conf` points to. If a reload reports `restart required:`, restart MiraServe.
+
+For the optional `read-tree "/run/systemd/resolve"` setting and its conditions when `/etc/resolv.conf` points into `/run/systemd/resolve`, see `docs/DEPLOYMENT.md` (Section 2.4).
+
 **After every restart, check that the server really came up.** `systemctl restart` returns 0 even when
 the server then refuses to start, and the unit keeps retrying every few seconds:
 
