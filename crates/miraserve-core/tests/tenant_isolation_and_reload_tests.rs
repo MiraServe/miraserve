@@ -2236,3 +2236,135 @@ server {{
     server.shutdown().await;
     Ok(())
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn reload_refuses_uncovered_path_even_when_trust_socket_producer_is_added() -> TestResult {
+    let tmp = TempDir::new("tsp-uncovered")?;
+    let tree_a = tmp.path.join("tree-a");
+    let site_a = tree_a.join("site-a");
+    let tree_b = tmp.path.join("tree-b");
+    let site_b = tree_b.join("site-b");
+    fs::create_dir_all(&site_a)?;
+    fs::create_dir_all(&site_b)?;
+    fs::write(site_a.join("index.html"), b"covered-v1")?;
+    fs::write(site_b.join("index.html"), b"uncovered-v2")?;
+
+    #[cfg(unix)]
+    let (cert_path, key_path) = (tree_a.join("server.pem"), tree_a.join("server.key"));
+    #[cfg(not(unix))]
+    let (cert_path, key_path) = {
+        let tls_dir = tmp.path.join("tls");
+        fs::create_dir_all(&tls_dir)?;
+        (tls_dir.join("server.pem"), tls_dir.join("server.key"))
+    };
+    let (_, dev_pem) = miraserve_tls::generate_dev_certificate(
+        &["a.example".to_owned(), "b.example".to_owned()],
+        &build_crypto_provider(false),
+    )?;
+    fs::write(&cert_path, &dev_pem.cert_pem)?;
+    fs::write(&key_path, &dev_pem.key_pem)?;
+
+    #[cfg(unix)]
+    let read_tree_line = format!(
+        "\n        read-tree \"{}\"",
+        tree_a.to_string_lossy().replace('\\', "/")
+    );
+    #[cfg(not(unix))]
+    let read_tree_line = String::new();
+
+    let (server, tls_port, _) = start_server_with_free_port(
+        "tsp-uncovered-v1.kdl",
+        |tls_port| {
+            format!(
+                r#"
+server {{
+    listen "127.0.0.1:{tls_port}" protocols="h1"
+    tls {{
+        cert "{cert}"
+        key "{key}"
+    }}
+    sandbox {{
+        landlock true
+        seccomp "off"{read_tree_line}
+    }}
+}}
+site "a.example" {{
+    root "{site_a}"
+}}
+"#,
+                cert = cert_path.to_string_lossy().replace('\\', "/"),
+                key = key_path.to_string_lossy().replace('\\', "/"),
+                site_a = site_a.to_string_lossy().replace('\\', "/"),
+            )
+        },
+        ServerOptions {
+            apply_sandbox: true,
+            ..ServerOptions::default()
+        },
+    )
+    .await?;
+
+    let https_addr = server
+        .bound_listeners()
+        .iter()
+        .find(|l| l.kind == ListenerKind::HttpsTcp)
+        .map(|l| l.local_addr)
+        .ok_or("expected HTTPS listener")?;
+    let connector = build_h1_tls_connector(&dev_pem.cert_pem)?;
+
+    let (status, body) = https_get(https_addr, &connector, "a.example", "/").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "covered-v1");
+
+    // Adding `trust-socket-producer` alongside an uncovered site root is still refused with
+    // `CoreError::RestartRequired` and keeps the previous generation serving.
+    let kdl_uncovered = format!(
+        r#"
+server {{
+    listen "127.0.0.1:{tls_port}" protocols="h1"
+    tls {{
+        cert "{cert}"
+        key "{key}"
+    }}
+    sandbox {{
+        landlock true
+        seccomp "off"{read_tree_line}
+        trust-socket-producer dir="/run/php" user="www-data"
+    }}
+}}
+site "a.example" {{
+    root "{site_a}"
+}}
+site "b.example" {{
+    root "{site_b}"
+}}
+"#,
+        cert = cert_path.to_string_lossy().replace('\\', "/"),
+        key = key_path.to_string_lossy().replace('\\', "/"),
+        site_a = site_a.to_string_lossy().replace('\\', "/"),
+        site_b = site_b.to_string_lossy().replace('\\', "/"),
+    );
+    let err = server
+        .reload_from_str("tsp-uncovered-v2.kdl", &kdl_uncovered)
+        .err()
+        .ok_or("expected RestartRequired for uncovered site root")?;
+    assert!(
+        matches!(err, CoreError::RestartRequired(_)),
+        "expected CoreError::RestartRequired, got: {err:?}"
+    );
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("outside the startup Landlock policy") && err_msg.contains("site-b"),
+        "expected uncovered Landlock path refusal for site-b, got: {err_msg}"
+    );
+
+    let (s_a, b_a) = https_get(https_addr, &connector, "a.example", "/").await?;
+    assert_eq!(s_a, StatusCode::OK);
+    assert_eq!(b_a, "covered-v1");
+    let (s_b, _) = https_get(https_addr, &connector, "b.example", "/").await?;
+    assert_eq!(s_b, StatusCode::MISDIRECTED_REQUEST);
+
+    server.shutdown().await;
+    Ok(())
+}

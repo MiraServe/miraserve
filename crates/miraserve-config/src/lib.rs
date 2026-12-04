@@ -168,8 +168,15 @@ pub fn parse_kdl_detailed_with_base_dir(
     if let Some(dir) = base_dir {
         resolve_relative_dir_paths(&mut parsed, kdl, dir);
     }
-    let outcome =
-        validate::validate_config(&parsed.config, kdl, &parsed.spans, parsed.errors, base_dir);
+    let outcome = validate::validate_config(
+        &parsed.config,
+        kdl,
+        &parsed.spans,
+        parsed.errors,
+        base_dir,
+        &parsed.trusted_socket_producer_indices,
+        parsed.trusted_socket_producer_overflow,
+    );
 
     if !outcome.errors.is_empty() {
         return Err(ConfigError::Validation {

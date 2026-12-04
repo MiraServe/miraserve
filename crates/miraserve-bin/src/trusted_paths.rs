@@ -1,12 +1,16 @@
 //! Opt-in Linux trusted-path diagnostic (`--trusted-paths`, `W034`); roles: 0=tree, 1=sock, 2=acme, 3=dir.
 
 use crate::check::{CheckArgs, is_c0_del_c1};
+use crate::trusted_paths_producer::{
+    ProducerRegistry, logical_path, producer_lookup_eligible, resolve_producer_uid,
+};
 use miraserve_config::{ConfigIssue, FastCgiTarget, LoadedConfig, RouteHandler, Severity};
 use miraserve_tls::{KeydEndpoint, resolve_unix_user_uid};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, fstatfs, openat, readlinkat};
 use rustix::io::Errno;
 use rustix::path::Arg;
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -23,9 +27,16 @@ const TREE_WR: &str = "group or other writable";
 const STKY_OWN: &str = "owner not trusted in sticky directory";
 const MISS_INH: &str = "check the owner and mode after creation";
 type WalkRes = Result<Option<(PathBuf, OsString)>, Fail>;
-struct Ctx(Option<u32>, bool, Option<u32>, bool);
+struct Ctx {
+    service_uid: Option<u32>,
+    uid_map_ok: bool,
+    overflow_uid: Option<u32>,
+    protected_symlinks: bool,
+    producers: ProducerRegistry,
+    accepted_producer: Cell<bool>,
+}
 struct Fail(PathBuf, Option<(u32, u32)>, String, u8);
-struct Frame(OwnedFd, PathBuf, Stat, bool, bool);
+struct Frame(OwnedFd, PathBuf, Stat, bool, bool, bool);
 
 fn fst(p: &Path, st: &Stat, r: impl Into<String>, fl: u8) -> Fail {
     let m = Some((st.st_uid, st.st_mode & 0o7777));
@@ -86,6 +97,7 @@ pub(crate) fn obs(eu: u32, u: Option<&str>, r: fn(&str) -> Option<u32>) -> (Opti
     };
     (id, format!("trusted-paths: {msg}"))
 }
+#[allow(clippy::too_many_lines)]
 pub(crate) fn check(out: &mut Vec<ConfigIssue>, l: &LoadedConfig, a: &CheckArgs) -> Vec<String> {
     let (cfg, euid) = (&l.config, rustix::process::geteuid().as_raw());
     let lu = |u: &str| resolve_unix_user_uid(u).ok();
@@ -96,7 +108,18 @@ pub(crate) fn check(out: &mut Vec<ConfigIssue>, l: &LoadedConfig, a: &CheckArgs)
     let um = std::fs::read_to_string("/proc/self/uid_map");
     let id_ok = ov.is_some() && um.is_ok_and(|s| is_identity_uid_map(&s));
     let ps = ru("/proc/sys/fs/protected_symlinks").is_none_or(|v| v != 0);
-    let (ctx, mut notes) = (Ctx(suid, id_ok, ov, ps), vec![onote, NARROWED.into()]);
+    let ctx = Ctx {
+        service_uid: suid,
+        uid_map_ok: id_ok,
+        overflow_uid: ov,
+        protected_symlinks: ps,
+        producers: ProducerRegistry::new(
+            cfg.server.sandbox.trusted_socket_producers.clone(),
+            resolve_producer_uid,
+        ),
+        accepted_producer: Cell::new(false),
+    };
+    let mut notes = vec![onote, NARROWED.into()];
     let mut chk = |k: &str, lb: &str, p: &Path, loc: bool, r: Result<u8, Fail>| {
         let mut fs = Vec::new();
         match r.and_then(|x| walk_at(&ctx, Path::new("/"), p, x)) {
@@ -183,6 +206,13 @@ pub(crate) fn check(out: &mut Vec<ConfigIssue>, l: &LoadedConfig, a: &CheckArgs)
             chk(&k, &lb, Path::new(&pb.storage), true, Ok(3));
         }
     }
+    if euid == 0
+        && suid.is_none()
+        && ctx.accepted_producer.get()
+        && let Some(first) = notes.first_mut()
+    {
+        first.push_str(", except for declared trust-socket-producer directories");
+    }
     notes
 }
 fn split_segs(raw: &OsStr) -> (bool, Vec<OsString>) {
@@ -201,7 +231,7 @@ fn inspect_fd(c: &Ctx, fd: &OwnedFd, p: &Path) -> Result<(Stat, bool), Fail> {
     let st = fstat(fd).map_err(|e| fin(p, e))?;
     let fb = "inspect ownership and mode on the service filesystem";
     let fse = |d: &str| Err(fst(p, &st, format!("{fb} ({d})"), 1));
-    match (c.1, c.2 == Some(st.st_uid)) {
+    match (c.uid_map_ok, c.overflow_uid == Some(st.st_uid)) {
         (false, _) => return fse("identity mapping could not be established"),
         (_, true) => return fse("unmapped overflow uid"),
         _ => {}
@@ -213,7 +243,18 @@ fn inspect_fd(c: &Ctx, fd: &OwnedFd, p: &Path) -> Result<(Stat, bool), Fail> {
         _ => Ok((st, (sf.f_flags & 0x2000) != 0)),
     }
 }
-fn check_node(ctx: &Ctx, leaf: Option<u8>, path: &Path, st: &Stat) -> Result<bool, Fail> {
+fn lookup_producer_uid(c: &Ctx, root: &Path, cp: &Path) -> Option<u32> {
+    let logical = logical_path(root, cp)?;
+    c.producers.lookup(logical.as_bytes(), c.overflow_uid)
+}
+
+fn check_node(
+    ctx: &Ctx,
+    leaf: Option<u8>,
+    path: &Path,
+    st: &Stat,
+    producer_uid: Option<u32>,
+) -> Result<bool, Fail> {
     let ft = FileType::from_raw_mode(st.st_mode);
     let fail = |r: String, fl| Err(fst(path, st, r, fl));
     match (leaf, ft) {
@@ -223,19 +264,36 @@ fn check_node(ctx: &Ctx, leaf: Option<u8>, path: &Path, st: &Stat) -> Result<boo
         (Some(_), _) => return fail("exists but is not a directory".into(), 0),
     }
     let (uid, wr, stky) = (st.st_uid, st.st_mode & 0o022 != 0, st.st_mode & 0o1000 != 0);
-    let unt = uid != 0 && ctx.0 != Some(uid);
+    let used_prod = leaf != Some(2)
+        && leaf != Some(3)
+        && producer_uid == Some(uid)
+        && uid != 0
+        && ctx.service_uid != Some(uid);
+    let unt = uid != 0 && ctx.service_uid != Some(uid) && !used_prod;
     let unk = "service uid is unknown. Run as the configured service account";
     let ac = |s| format!("ACME directory must be owned by service uid {s} (owned by uid {uid})");
-    match (leaf, ctx.0, unt, wr) {
+    match (leaf, ctx.service_uid, unt, wr) {
         (Some(2), None, _, _) => fail(unk.into(), 0),
         (Some(2), Some(s), _, _) if uid != s => fail(ac(s), 0),
         (Some(0), _, true, false) => fail(prod(uid), 2),
         (Some(0), _, true, true) => fail(format!("{TREE_WR}; {}", prod(uid)), 0),
         (Some(0), _, false, true) => fail(TREE_WR.into(), 0),
-        (Some(0 | 2), _, _, false) => Ok(false),
+        (Some(0 | 2), _, _, false) => {
+            if used_prod {
+                ctx.accepted_producer.set(true);
+            }
+            Ok(false)
+        }
         (_, _, true, _) => fail("owner not trusted".into(), 0),
-        (_, _, _, true) if leaf.is_some() || !stky => fail("group or other writable".into(), 0),
-        _ => Ok(wr && stky),
+        (_, _, _, true) if leaf.is_some() || !stky || used_prod => {
+            fail("group or other writable".into(), 0)
+        }
+        _ => {
+            if used_prod {
+                ctx.accepted_producer.set(true);
+            }
+            Ok(wr && stky)
+        }
     }
 }
 #[allow(clippy::too_many_lines)]
@@ -254,8 +312,8 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
     }
     let rfd = op(CWD, root, OFlags::DIRECTORY).map_err(|e| fin(root, e))?;
     let (rst, rns) = inspect_fd(c, &rfd, root)?;
-    let rsk = check_node(c, None, root, &rst)?;
-    let mut stack = vec![Frame(rfd, root.into(), rst, rsk, rns)];
+    let rsk = check_node(c, None, root, &rst, None)?;
+    let mut stack = vec![Frame(rfd, root.into(), rst, rsk, rns, false)];
     let (mut hops, mut via, mut sym_rem) = (0_usize, None::<PathBuf>, 0_usize);
     let wrap = |v: &Option<PathBuf>, mut f: Fail| {
         if let (Some(l), 0) = (v, f.3 & 1) {
@@ -263,8 +321,8 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
         }
         f
     };
-    let done = |p, st, v| {
-        check_node(c, Some(role), p, st)
+    let done = |p, st, v, puid| {
+        check_node(c, Some(role), p, st, puid)
             .map(|_| None)
             .map_err(|f| wrap(v, f))
     };
@@ -304,7 +362,7 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
         let (st, nosym) = inspect_fd(c, &fd, &cp)?;
         let ft = FileType::from_raw_mode(st.st_mode);
         let is_leaf = ft != FileType::Symlink && pending.iter().all(|s| s == ".");
-        if cur.3 && st.st_uid != 0 && c.0 != Some(st.st_uid) {
+        if cur.3 && st.st_uid != 0 && c.service_uid != Some(st.st_uid) {
             let is_tr = is_leaf && role == 0 && ft == FileType::Directory;
             let (r, fl) = match (ft == FileType::Symlink, is_tr, st.st_mode & 0o022 != 0) {
                 (true, _, _) => (format!("{SYM_BAD} ({STKY_OWN})"), 0),
@@ -318,11 +376,18 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
             let (sw, pu) = (cur.2.st_mode & 0o1002 == 0o1002, cur.2.st_uid);
             let unk = "service uid is unknown for this sticky directory";
             let blk = "blocked by fs.protected_symlinks for service uid";
-            if let Some(w) = match (role == 2, cur.4 || nosym, sw, c.0) {
-                (true, _, _, _) => Some("symbolic links are not allowed for this role"),
-                (_, true, _, _) => Some("mount has nosymfollow"),
-                (_, _, true, None) => Some(unk),
-                (_, _, true, Some(su)) if c.3 && st.st_uid != pu && st.st_uid != su => Some(blk),
+            if let Some(w) = match (role == 2, cur.5, cur.4 || nosym, sw, c.service_uid) {
+                (true, _, _, _, _) => Some("symbolic links are not allowed for this role"),
+                (_, true, _, _, _) => Some(
+                    "symbolic links are not allowed inside a trusted socket-producer directory",
+                ),
+                (_, _, true, _, _) => Some("mount has nosymfollow"),
+                (_, _, _, true, None) => Some(unk),
+                (_, _, _, true, Some(su))
+                    if c.protected_symlinks && st.st_uid != pu && st.st_uid != su =>
+                {
+                    Some(blk)
+                }
                 _ => None,
             } {
                 return Err(fst(&cp, &st, format!("{SYM_BAD} ({w})"), 1));
@@ -346,16 +411,44 @@ fn walk_at(c: &Ctx, root: &Path, raw: &Path, role: u8) -> WalkRes {
             if !pending.is_empty() {
                 op(&fd, ".", OFlags::DIRECTORY).map_err(|e| fmeta(&cp, &st, e))?;
             }
-            return done(&cp, &st, &via);
+            let puid = if producer_lookup_eligible(
+                role,
+                true,
+                ft == FileType::Directory,
+                &pending,
+                st.st_uid,
+                c.service_uid,
+                st.st_mode,
+            ) {
+                lookup_producer_uid(c, root, &cp)
+            } else {
+                None
+            };
+            return done(&cp, &st, &via, puid);
         }
         if ft != FileType::Directory {
             return Err(fmeta(&cp, &st, Errno::NOTDIR));
         }
-        let sticky = check_node(c, None, &cp, &st).map_err(|f| wrap(&via, f))?;
-        stack.push(Frame(fd, cp, st, sticky, nosym));
+        let puid = if producer_lookup_eligible(
+            role,
+            false,
+            true,
+            &pending,
+            st.st_uid,
+            c.service_uid,
+            st.st_mode,
+        ) {
+            lookup_producer_uid(c, root, &cp)
+        } else {
+            None
+        };
+        let sticky = check_node(c, None, &cp, &st, puid).map_err(|f| wrap(&via, f))?;
+        let delegated =
+            puid == Some(st.st_uid) && st.st_uid != 0 && c.service_uid != Some(st.st_uid);
+        stack.push(Frame(fd, cp, st, sticky, nosym, delegated));
     }
     let cur = stack.last().ok_or_else(|| fin(root, "empty walk stack"))?;
-    done(&cur.1, &cur.2, &via)
+    done(&cur.1, &cur.2, &via, None)
 }
 
 #[cfg(test)]

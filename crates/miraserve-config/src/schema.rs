@@ -220,6 +220,19 @@ pub enum SeccompMode {
     Off,
 }
 
+/// Maximum number of `trust-socket-producer` declarations accepted in `server.sandbox`.
+pub const MAX_TRUSTED_SOCKET_PRODUCERS: usize = 64;
+
+/// One declared socket-directory producer (`trust-socket-producer dir="..." user="..."`),
+/// consulted by Linux `miraserve check --fs --trusted-paths` (`W034`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustedSocketProducer {
+    /// Canonical absolute Unix directory path.
+    pub dir: String,
+    /// Non-root OS account name or numeric UID (`1..=u32::MAX - 1`).
+    pub user: String,
+}
+
 /// `server.sandbox { ... }` OS confinement configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SandboxConfig {
@@ -246,6 +259,42 @@ pub struct SandboxConfig {
     /// (`socket-tree "/run/php"`), for FastCGI pools created after startup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub socket_trees: Vec<String>,
+    /// Declared socket-directory producers for Linux `miraserve check --fs --trusted-paths`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_socket_producers: Vec<TrustedSocketProducer>,
+}
+
+impl SandboxConfig {
+    /// Compares the six runtime OS confinement fields (`user`, `group`, `landlock`,
+    /// `seccomp`, `read_trees`, `socket_trees`), ignoring diagnostic-only
+    /// `trusted_socket_producers`.
+    #[must_use]
+    pub fn runtime_confinement_eq(&self, other: &Self) -> bool {
+        let Self {
+            user,
+            group,
+            landlock,
+            seccomp,
+            read_trees,
+            socket_trees,
+            trusted_socket_producers: _,
+        } = self;
+        let Self {
+            user: other_user,
+            group: other_group,
+            landlock: other_landlock,
+            seccomp: other_seccomp,
+            read_trees: other_read_trees,
+            socket_trees: other_socket_trees,
+            trusted_socket_producers: _,
+        } = other;
+        user == other_user
+            && group == other_group
+            && landlock == other_landlock
+            && seccomp == other_seccomp
+            && read_trees == other_read_trees
+            && socket_trees == other_socket_trees
+    }
 }
 
 impl Default for SandboxConfig {
@@ -257,6 +306,7 @@ impl Default for SandboxConfig {
             seccomp: SeccompMode::Strict,
             read_trees: Vec::new(),
             socket_trees: Vec::new(),
+            trusted_socket_producers: Vec::new(),
         }
     }
 }

@@ -3907,7 +3907,11 @@ fn restart_required_settings(
     if running.server.listeners != next.server.listeners {
         settings.push("server.listen");
     }
-    if running.server.sandbox != next.server.sandbox {
+    if !running
+        .server
+        .sandbox
+        .runtime_confinement_eq(&next.server.sandbox)
+    {
         settings.push("server.sandbox");
     }
     if running.server.telemetry.metrics_listen != next.server.telemetry.metrics_listen {
@@ -3966,7 +3970,11 @@ fn warn_on_non_reloadable_changes(prev: &Config, next: &Config) {
             "hot reload ignored changed `server.listen` bindings; restart MiraServe to rebind sockets"
         );
     }
-    if prev.server.sandbox != next.server.sandbox {
+    if !prev
+        .server
+        .sandbox
+        .runtime_confinement_eq(&next.server.sandbox)
+    {
         warn!(
             "hot reload ignored changed `server.sandbox` confinement; restart MiraServe to update OS sandbox"
         );
@@ -5119,6 +5127,50 @@ mod restart_required_tests {
         );
         assert_eq!(
             restart_required_settings(&startup, &reverted, &cas),
+            Vec::<&str>::new()
+        );
+        Ok(())
+    }
+
+    /// `trust-socket-producer` edits do not add `server.sandbox` to `restart_required`,
+    /// preserve a pending `server.sandbox` restart item against startup when a runtime
+    /// confinement edit is active, and clear it once the confinement edit is reverted.
+    #[test]
+    fn trust_socket_producer_preserves_startup_sandbox_restart_semantics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mk = |extra_sandbox: &str| {
+            let kdl = format!(
+                "server {{\n    listen \"127.0.0.1:8080\" protocols=\"h1\"\n    sandbox {{\n        user \"miraserve\"\n        landlock #true\n{extra_sandbox}\n    }}\n}}\nsite \"a.test\" {{\n    root \"/srv/a\"\n}}\n"
+            );
+            Ok::<_, Box<dyn std::error::Error>>(miraserve_config::parse_kdl("sbx.kdl", &kdl)?.0)
+        };
+        let startup = mk("        seccomp \"strict\"")?;
+        let producer_only = mk(
+            "        seccomp \"strict\"\n        trust-socket-producer dir=\"/run/php\" user=\"www-data\"",
+        )?;
+        let confinement_edit = mk("        seccomp \"standard\"")?;
+        let confinement_plus_producer = mk(
+            "        seccomp \"standard\"\n        trust-socket-producer dir=\"/run/php\" user=\"www-data\"",
+        )?;
+        let reverted_with_producer = mk(
+            "        seccomp \"strict\"\n        trust-socket-producer dir=\"/run/php\" user=\"www-data\"",
+        )?;
+        let cas = std::collections::BTreeMap::new();
+
+        assert_eq!(
+            restart_required_settings(&startup, &producer_only, &cas),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            restart_required_settings(&startup, &confinement_edit, &cas),
+            vec!["server.sandbox"]
+        );
+        assert_eq!(
+            restart_required_settings(&startup, &confinement_plus_producer, &cas),
+            vec!["server.sandbox"]
+        );
+        assert_eq!(
+            restart_required_settings(&startup, &reverted_with_producer, &cas),
             Vec::<&str>::new()
         );
         Ok(())

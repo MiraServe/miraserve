@@ -385,6 +385,16 @@ mod linux_tests {
             .collect()
     }
 
+    fn json_array<'a>(
+        val: &'a serde_json::Value,
+        field: &str,
+    ) -> Result<&'a [serde_json::Value], Box<dyn std::error::Error>> {
+        val.get(field)
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("missing '{field}' array in JSON: {val}").into())
+    }
+
     fn w029_of(val: &serde_json::Value) -> Vec<&serde_json::Value> {
         val.get("warnings")
             .and_then(serde_json::Value::as_array)
@@ -3418,6 +3428,2173 @@ mod linux_tests {
         assert_eq!(note_at(&val, 3), None, "unexpected extra note: {val}");
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[derive(Debug, Clone)]
+    struct PasswdAccount {
+        name: String,
+        uid: u32,
+        gid: u32,
+    }
+
+    struct FourAccounts {
+        worker: PasswdAccount,
+        php_prod: PasswdAccount,
+        keyd_prod: PasswdAccount,
+        third: PasswdAccount,
+    }
+
+    struct KeydChildGuard(Option<std::process::Child>);
+
+    impl KeydChildGuard {
+        fn assert_running(&mut self, context: &str) -> Result<(), Box<dyn std::error::Error>> {
+            let child = self
+                .0
+                .as_mut()
+                .ok_or("keyd child handle unexpectedly missing")?;
+            if let Some(status) = child.try_wait()? {
+                return Err(
+                    format!("miraserve keyd exited prematurely ({context}): {status}").into(),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for KeydChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    struct FixtureCleanupGuard {
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl Drop for FixtureCleanupGuard {
+        fn drop(&mut self) {
+            for f in self.files.iter().rev() {
+                let _ = fs::remove_file(f);
+            }
+            for d in self.dirs.iter().rev() {
+                let _ = fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    fn assert_privileged_container_preconditions() -> TestResult {
+        assert!(
+            rustix::process::geteuid().is_root(),
+            "precondition failed: privileged trusted-paths test must run as root (euid 0)"
+        );
+        assert_local_root_fs()?;
+        fs::create_dir_all("/srv")?;
+        for p in ["/run", "/srv"] {
+            let m = fs_magic_of(p)?;
+            assert!(
+                is_accepted_local_fs(m),
+                "precondition failed: {p} is on filesystem 0x{m:x} \
+                 (requires an accepted non-stacking local POSIX filesystem)"
+            );
+        }
+        let uid_map = fs::read_to_string("/proc/self/uid_map")?;
+        assert!(
+            uid_map.split_whitespace().eq(["0", "0", "4294967295"]),
+            "precondition failed: /proc/self/uid_map is not full identity mapping: {uid_map:?}"
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn select_four_passwd_accounts() -> Result<FourAccounts, Box<dyn std::error::Error>> {
+        let overflow_uid: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(65_534);
+        let content = fs::read_to_string("/etc/passwd")?;
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for line in content.lines() {
+            if let Some(name) = line.split(':').next() {
+                *counts.entry(name.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let mut valid: Vec<PasswdAccount> = Vec::new();
+        for line in content.lines() {
+            let mut fields = line.split(':');
+            let (
+                Some(name),
+                Some(_pw),
+                Some(uid_s),
+                Some(gid_s),
+                Some(_gecos),
+                Some(_home),
+                Some(_shell),
+                None,
+            ) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            )
+            else {
+                continue;
+            };
+            if counts.get(name).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if name.is_empty()
+                || name.len() > 64
+                || name.starts_with('-')
+                || name.eq_ignore_ascii_case("root")
+                || name.bytes().all(|b| b.is_ascii_digit())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                continue;
+            }
+            if uid_s.starts_with('0') || !uid_s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) else {
+                continue;
+            };
+            if uid == 0 || uid == u32::MAX || uid == overflow_uid {
+                continue;
+            }
+            valid.push(PasswdAccount {
+                name: name.to_owned(),
+                uid,
+                gid,
+            });
+        }
+
+        let mut used_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut take_preferred = |preferred: Option<&str>| -> Option<PasswdAccount> {
+            if let Some(pref) = preferred
+                && let Some(acc) = valid
+                    .iter()
+                    .find(|a| a.name == pref && !used_uids.contains(&a.uid))
+                    .cloned()
+            {
+                used_uids.insert(acc.uid);
+                return Some(acc);
+            }
+            let acc = valid
+                .iter()
+                .find(|a| !used_uids.contains(&a.uid))
+                .cloned()?;
+            used_uids.insert(acc.uid);
+            Some(acc)
+        };
+
+        let worker = take_preferred(Some("miraserve"))
+            .ok_or("need at least 4 distinct non-root accounts in /etc/passwd (worker)")?;
+        let php_prod = take_preferred(Some("www-data"))
+            .ok_or("need at least 4 distinct non-root accounts in /etc/passwd (php)")?;
+        let keyd_prod = take_preferred(Some("miraserve-keyd"))
+            .ok_or("need at least 4 distinct non-root accounts in /etc/passwd (keyd)")?;
+        let third = take_preferred(None)
+            .ok_or("need at least 4 distinct non-root accounts in /etc/passwd (third)")?;
+        Ok(FourAccounts {
+            worker,
+            php_prod,
+            keyd_prod,
+            third,
+        })
+    }
+
+    fn run_check_as(
+        cred: Option<(u32, u32)>,
+        args: &[&str],
+        cfg: &Path,
+    ) -> Result<std::process::Output, std::io::Error> {
+        use std::os::unix::process::CommandExt as _;
+        let mut cmd = Command::new(miraserve_bin());
+        cmd.arg("check").args(args).arg(cfg);
+        if let Some((uid, gid)) = cred {
+            cmd.uid(uid).gid(gid);
+        }
+        cmd.output()
+    }
+
+    fn active_systemd_service_values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+        let mut current_section: Option<&str> = None;
+        let mut values = Vec::new();
+        for raw in unit.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') {
+                current_section = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+                continue;
+            }
+            if current_section != Some("Service") {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == key
+            {
+                values.push(v.trim());
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn active_systemd_service_values_ignores_settings_outside_service_section() {
+        let empty: [&str; 0] = [];
+        let moved_to_install = "\
+[Unit]
+Description=MiraServe
+
+[Service]
+Type=simple
+
+[Install]
+WantedBy=multi-user.target
+ProtectHome=read-only
+TimeoutStopSec=62s
+";
+        assert_eq!(
+            active_systemd_service_values(moved_to_install, "ProtectHome"),
+            empty
+        );
+        assert_eq!(
+            active_systemd_service_values(moved_to_install, "TimeoutStopSec"),
+            empty
+        );
+
+        let mixed_sections = "\
+ProtectHome=yes
+[Unit]
+TimeoutStopSec=15s
+[Service]
+# ProtectHome=yes
+; TimeoutStopSec=30s
+TimeoutStopSec=62s
+ProtectHome=read-only
+[Install]
+WantedBy=multi-user.target
+ProtectHome=no
+TimeoutStopSec=99s
+";
+        assert_eq!(
+            active_systemd_service_values(mixed_sections, "TimeoutStopSec"),
+            ["62s"]
+        );
+        assert_eq!(
+            active_systemd_service_values(mixed_sections, "ProtectHome"),
+            ["read-only"]
+        );
+    }
+
+    fn verify_live_shared_config_keyd(
+        mode: &str,
+        shared_cfg: &Path,
+        auth_secret_file: &Path,
+        auth_secret: [u8; 32],
+        keyd_prod: &PasswdAccount,
+        expected_certs: &[rustls::pki_types::CertificateDer<'static>],
+        log_path: &Path,
+    ) -> TestResult {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe_listener.local_addr()?;
+        drop(probe_listener);
+
+        let log_out = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(log_path)?;
+        let log_err = log_out.try_clone()?;
+        set_mode(log_path, 0o644)?;
+
+        let socket_arg = format!("tcp://{addr}");
+        let child = Command::new(miraserve_bin())
+            .args(["keyd", "--key-storage", mode, "--socket", &socket_arg])
+            .args(["--auth-secret-file"])
+            .arg(auth_secret_file)
+            .args(["--config"])
+            .arg(shared_cfg)
+            .uid(keyd_prod.uid)
+            .gid(keyd_prod.gid)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .spawn()?;
+        let mut guard = KeydChildGuard(Some(child));
+
+        let client = miraserve_tls::KeydClient::with_auth_secret(
+            miraserve_tls::KeydEndpoint::LoopbackTcp(addr),
+            auth_secret,
+        )
+        .with_io_timeout(Duration::from_secs(2));
+
+        let mut bundle_opt = None;
+        let mut last_err = String::new();
+        for _ in 0..100 {
+            if let Err(err) = guard.assert_running(&format!("shared-config {mode} startup")) {
+                let dump = fs::read_to_string(log_path).unwrap_or_default();
+                return Err(format!("{err}\nkeyd ({mode}) log:\n{dump}").into());
+            }
+            match client.load_remote_certified_keys() {
+                Ok(bundle) => {
+                    bundle_opt = Some(bundle);
+                    break;
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        let Some(bundle) = bundle_opt else {
+            let dump = fs::read_to_string(log_path).unwrap_or_default();
+            return Err(format!(
+                "miraserve keyd ({mode}) did not serve shared-config certificates on {addr}: \
+                 {last_err}\nkeyd ({mode}) log:\n{dump}"
+            )
+            .into());
+        };
+        assert_eq!(
+            bundle.host_certs.len(),
+            0,
+            "shared-config keyd ({mode}) unexpectedly returned per-host certs alongside server-default"
+        );
+        let default_ck = bundle
+            .default_cert
+            .ok_or_else(|| format!("shared-config keyd ({mode}) returned no default cert"))?;
+        assert_eq!(
+            default_ck.cert.as_slice(),
+            expected_certs,
+            "shared-config keyd ({mode}) certificate chain did not match configured cert"
+        );
+        guard.assert_running(&format!("shared-config {mode} after ListCerts"))?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires privileged Linux container with accepted local POSIX root fs, full identity uid_map, working Landlock ABI query, and >=4 real /etc/passwd accounts"]
+    #[allow(clippy::too_many_lines)]
+    fn linux_privileged_php_and_keyd_producer_whole_command_success_and_peer_cases() -> TestResult {
+        use rustix::fs::{Gid, Uid, chown};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+
+        assert_privileged_container_preconditions()?;
+        let FourAccounts {
+            worker,
+            php_prod,
+            keyd_prod,
+            ..
+        } = select_four_passwd_accounts()?;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let fixture_root = PathBuf::from(format!("/srv/ms-tp-priv-{}-{nanos}", std::process::id()));
+        let mut cleanup = FixtureCleanupGuard {
+            files: Vec::new(),
+            dirs: Vec::new(),
+        };
+        fs::create_dir(&fixture_root)?;
+        cleanup.dirs.push(fixture_root.clone());
+        set_mode(&fixture_root, 0o755)?;
+
+        let www = fixture_root.join("www");
+        let certs_dir = fixture_root.join("certs");
+        let keys_dir = fixture_root.join("keys");
+        let conf_dir = fixture_root.join("conf");
+        for d in [&www, &certs_dir, &keys_dir, &conf_dir] {
+            fs::create_dir_all(d)?;
+            set_mode(d, 0o755)?;
+        }
+        fs::write(www.join("index.html"), b"ok\n")?;
+        set_mode(&www.join("index.html"), 0o644)?;
+
+        let cert = certs_dir.join("server.crt");
+        let key = keys_dir.join("server.key");
+        let cert_out = Command::new(miraserve_bin())
+            .args(["cert", "generate-dev", "--hosts", "priv.example", "--cert"])
+            .arg(&cert)
+            .arg("--key")
+            .arg(&key)
+            .output()?;
+        assert!(
+            cert_out.status.success(),
+            "cert generate-dev failed: {}",
+            String::from_utf8_lossy(&cert_out.stderr)
+        );
+        set_mode(&cert, 0o644)?;
+        set_mode(&keys_dir, 0o700)?;
+        set_mode(&key, 0o600)?;
+        chown(
+            &keys_dir,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(keyd_prod.gid)),
+        )?;
+        chown(
+            &key,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(keyd_prod.gid)),
+        )?;
+
+        let run_php = PathBuf::from("/run/php");
+        fs::create_dir(&run_php).map_err(|err| {
+            format!(
+                "precondition failed: could not exclusively create '{}': {err}",
+                run_php.display()
+            )
+        })?;
+        cleanup.dirs.push(run_php.clone());
+        set_mode(&run_php, 0o755)?;
+        chown(
+            &run_php,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(php_prod.gid)),
+        )?;
+        let fpm_sock = run_php.join("fpm.sock");
+        let _fpm_listener = UnixListener::bind(&fpm_sock)?;
+        cleanup.files.push(fpm_sock.clone());
+        set_mode(&fpm_sock, 0o660)?;
+        chown(
+            &fpm_sock,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+
+        let run_keyd = PathBuf::from("/run/miraserve-keyd");
+        fs::create_dir(&run_keyd).map_err(|err| {
+            format!(
+                "precondition failed: could not exclusively create '{}': {err}",
+                run_keyd.display()
+            )
+        })?;
+        cleanup.dirs.push(run_keyd.clone());
+        chown(
+            &run_keyd,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+        set_mode(&run_keyd, 0o2750)?;
+        let keyd_sock = run_keyd.join("keyd.sock");
+
+        // Start a real `miraserve keyd` process as `keyd_prod` with `--allow-peer-user <worker>`,
+        // capturing its log output so the refused-peer check proves keyd stayed alive and made
+        // an explicit peer-authorization decision.
+        let keyd_log = fixture_root.join("keyd.log");
+        let keyd_log_out = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&keyd_log)?;
+        let keyd_log_err = keyd_log_out.try_clone()?;
+        set_mode(&keyd_log, 0o644)?;
+        let keyd_child = Command::new(miraserve_bin())
+            .args(["keyd", "--socket"])
+            .arg(&keyd_sock)
+            .args(["--cert"])
+            .arg(&cert)
+            .args(["--key"])
+            .arg(&key)
+            .args(["--hosts", "priv.example", "--allow-peer-user", &worker.name])
+            .uid(keyd_prod.uid)
+            .gid(keyd_prod.gid)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::from(keyd_log_out))
+            .stderr(Stdio::from(keyd_log_err))
+            .spawn()?;
+        let mut keyd_guard = KeydChildGuard(Some(keyd_child));
+        let mut ready = false;
+        for _ in 0..100 {
+            if keyd_sock.exists() {
+                ready = true;
+                break;
+            }
+            if let Err(err) = keyd_guard.assert_running("startup") {
+                let log_dump = fs::read_to_string(&keyd_log).unwrap_or_default();
+                return Err(format!("{err}\nkeyd log:\n{log_dump}").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            ready,
+            "miraserve keyd did not bind {}\nkeyd log:\n{}",
+            keyd_sock.display(),
+            fs::read_to_string(&keyd_log).unwrap_or_default(),
+        );
+        cleanup.files.push(keyd_sock.clone());
+
+        let render_full = |keyd_endpoint: &Path, producer_lines: &str| {
+            format!(
+                "server {{\n\
+                     listen \":443\"\n\
+                     tls {{\n\
+                         key-isolation \"split-daemon\"\n\
+                         keyd-socket \"{}\"\n\
+                         cert \"{}\"\n\
+                         key \"{}\"\n\
+                     }}\n\
+                     sandbox {{\n\
+                         user \"{}\"\n\
+                         landlock #true\n\
+                         seccomp \"strict\"\n\
+                         socket-tree \"{}\"\n\
+                         {producer_lines}\n\
+                     }}\n\
+                 }}\n\
+                 site \"priv.example\" {{\n\
+                     root \"{}\"\n\
+                     route \"*.php\" {{ fastcgi-pass \"unix:{}\" }}\n\
+                 }}\n",
+                kdl_escape_path(keyd_endpoint),
+                kdl_escape_path(&cert),
+                kdl_escape_path(&key),
+                worker.name,
+                kdl_escape_path(&run_php),
+                kdl_escape_path(&www),
+                kdl_escape_path(&fpm_sock),
+            )
+        };
+
+        let cfg_before = conf_dir.join("before.kdl");
+        fs::write(&cfg_before, render_full(&keyd_sock, ""))?;
+        set_mode(&cfg_before, 0o644)?;
+
+        let empty_json: &[serde_json::Value] = &[];
+        let expected_worker_observer_note = format!(
+            "trusted-paths: trusting uid 0 and service uid {} (effective uid of this check)",
+            worker.uid
+        );
+        let root_only_qual = ", except for declared trust-socket-producer directories";
+        let expected_worker_json_notes = vec![
+            Some(expected_worker_observer_note.as_str()),
+            Some(NARROWED_NOTE_LITERAL),
+        ];
+        let expected_observer_text_line = format!("note: {expected_worker_observer_note}");
+        let expected_narrowed_text_line = format!("note: {NARROWED_NOTE_LITERAL}");
+
+        // 1. Run the ordinary panel check FIRST as the worker account and require a clean pass
+        //    (confirms working Landlock ABI query without W035 and real keyd ListCerts).
+        let panel_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--format", "json"],
+            &cfg_before,
+        )?;
+        assert_eq!(
+            panel_out.status.code(),
+            Some(0),
+            "ordinary panel check must pass cleanly (Landlock ABI + keyd ListCerts required):\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&panel_out.stdout),
+            String::from_utf8_lossy(&panel_out.stderr),
+        );
+        assert_eq!(panel_out.stderr.len(), 0);
+        let panel_val: serde_json::Value = serde_json::from_slice(&panel_out.stdout)?;
+        assert_eq!(panel_val.get("valid"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(
+            json_array(&panel_val, "errors")?,
+            empty_json,
+            "expected 0 errors in ordinary panel check: {panel_val}"
+        );
+        assert_eq!(
+            json_array(&panel_val, "warnings")?,
+            empty_json,
+            "expected 0 warnings in ordinary panel check: {panel_val}"
+        );
+
+        // 2. Opted-in check BEFORE declaration as worker: must emit 3 W034s (socket-tree,
+        //    fastcgi-pass, keyd-socket), 0 E301, 0 W033, exit 1 (asserted in both text & JSON).
+        let before_json_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &cfg_before,
+        )?;
+        assert_eq!(before_json_out.status.code(), Some(1));
+        assert_eq!(before_json_out.stderr.len(), 0);
+        let before_val: serde_json::Value = serde_json::from_slice(&before_json_out.stdout)?;
+        assert_eq!(
+            before_val.get("valid"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json_array(&before_val, "errors")?,
+            empty_json,
+            "expected 0 errors before declaration: {before_val}"
+        );
+        let before_warns = json_array(&before_val, "warnings")?;
+        let before_pairs: Vec<(Option<&str>, Option<&str>)> = before_warns
+            .iter()
+            .map(|w| (jstr(w, "code"), jstr(w, "path")))
+            .collect();
+        assert_eq!(
+            before_pairs,
+            vec![
+                (Some("W034"), Some("server.sandbox.socket-tree")),
+                (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+                (Some("W034"), Some("server.tls.keyd-socket")),
+            ],
+            "unexpected warnings before declaration: {before_val}"
+        );
+        let expected_before_msgs = [
+            format!(
+                "server.sandbox socket-tree root '/run/php': first untrusted component '/run/php' \
+                 (uid {}, mode 0755): directory is controlled by uid {} (the socket producer)",
+                php_prod.uid, php_prod.uid
+            ),
+            format!(
+                "site 'priv.example' FastCGI Unix socket '/run/php/fpm.sock': first untrusted \
+                 component '/run/php' (uid {}, mode 0755): owner not trusted",
+                php_prod.uid
+            ),
+            format!(
+                "server.tls.keyd-socket '/run/miraserve-keyd/keyd.sock': first untrusted \
+                 component '/run/miraserve-keyd' (uid {}, mode 2750): owner not trusted",
+                keyd_prod.uid
+            ),
+        ];
+        let before_msgs: Vec<Option<&str>> =
+            before_warns.iter().map(|w| jstr(w, "message")).collect();
+        assert_eq!(
+            before_msgs,
+            expected_before_msgs
+                .iter()
+                .map(|m| Some(m.as_str()))
+                .collect::<Vec<_>>(),
+            "unexpected before-declaration JSON W034 messages: {before_val}"
+        );
+        let before_notes: Vec<Option<&str>> = json_array(&before_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            before_notes, expected_worker_json_notes,
+            "unexpected before-declaration JSON notes: {before_val}"
+        );
+
+        let before_text_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths"],
+            &cfg_before,
+        )?;
+        assert_eq!(before_text_out.status.code(), Some(1));
+        assert_eq!(before_text_out.stdout.len(), 0);
+        let before_text_stderr = String::from_utf8(before_text_out.stderr)?;
+        let before_text_lines: Vec<&str> = before_text_stderr.lines().collect();
+        let expected_before_headers: Vec<String> = expected_before_msgs
+            .iter()
+            .map(|msg| format!("warning[W034]: {msg}"))
+            .collect();
+        let expected_help_prod = "  help: set the socket-tree directory owner to root or the \
+            service account, or pass --allow-warning W034 if you trust that socket producer \
+            (--allow-warning W034 applies to all W034 warnings under --strict)";
+        let expected_help_gen = "  help: keep every ancestor (and exclusive state directory) \
+            owned by root or the service account, not group/other-writable, on an ordinary local \
+            POSIX filesystem; use absolute paths";
+        let expected_strict_summary = format!(
+            "error: configuration '{}' failed --strict check due to 3 security warning(s) not \
+             covered by --allow-warning",
+            cfg_before.display()
+        );
+        assert_eq!(
+            before_text_lines,
+            vec![
+                expected_before_headers
+                    .first()
+                    .ok_or("missing header 0")?
+                    .as_str(),
+                expected_help_prod,
+                expected_before_headers
+                    .get(1)
+                    .ok_or("missing header 1")?
+                    .as_str(),
+                expected_help_gen,
+                expected_before_headers
+                    .get(2)
+                    .ok_or("missing header 2")?
+                    .as_str(),
+                expected_help_gen,
+                expected_observer_text_line.as_str(),
+                expected_narrowed_text_line.as_str(),
+                expected_strict_summary.as_str(),
+            ],
+            "unexpected ordered before-declaration text stderr:\n{before_text_stderr}"
+        );
+
+        // 3. Opted-in check AFTER declaration (both named accounts and numeric UID variant):
+        //    0 W034, 0 W033, 0 E301, exit 0, and exact worker observer notes (with no root-only
+        //    qualification appended) in both text and JSON.
+        for (label, php_user_decl) in [
+            ("named", php_prod.name.clone()),
+            ("numeric", php_prod.uid.to_string()),
+        ] {
+            let cfg_after = conf_dir.join(format!("after_{label}.kdl"));
+            fs::write(
+                &cfg_after,
+                render_full(
+                    &keyd_sock,
+                    &format!(
+                        "trust-socket-producer dir=\"/run/php\" user=\"{php_user_decl}\"\n\
+                         trust-socket-producer dir=\"/run/miraserve-keyd\" user=\"{}\"",
+                        keyd_prod.name,
+                    ),
+                ),
+            )?;
+            set_mode(&cfg_after, 0o644)?;
+
+            let after_json_out = run_check_as(
+                Some((worker.uid, worker.gid)),
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &cfg_after,
+            )?;
+            assert_eq!(
+                after_json_out.status.code(),
+                Some(0),
+                "{label} json failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&after_json_out.stdout),
+                String::from_utf8_lossy(&after_json_out.stderr),
+            );
+            assert_eq!(after_json_out.stderr.len(), 0);
+            let after_val: serde_json::Value = serde_json::from_slice(&after_json_out.stdout)?;
+            assert_eq!(after_val.get("valid"), Some(&serde_json::Value::Bool(true)));
+            assert_eq!(w034s(&after_val).len(), 0, "{label}: {after_val}");
+            assert_eq!(
+                json_array(&after_val, "warnings")?,
+                empty_json,
+                "{label} warnings: {after_val}"
+            );
+            assert_eq!(
+                json_array(&after_val, "errors")?,
+                empty_json,
+                "{label} errors: {after_val}"
+            );
+            let after_notes: Vec<Option<&str>> = json_array(&after_val, "notes")?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(
+                after_notes, expected_worker_json_notes,
+                "{label} JSON notes mismatch: {after_val}"
+            );
+            assert!(
+                after_notes
+                    .iter()
+                    .flatten()
+                    .all(|note| !note.contains(root_only_qual)),
+                "{label} JSON notes must not carry root-only qualification: {after_val}"
+            );
+
+            let after_text_out = run_check_as(
+                Some((worker.uid, worker.gid)),
+                &["--fs", "--strict", "--trusted-paths"],
+                &cfg_after,
+            )?;
+            assert_eq!(after_text_out.status.code(), Some(0));
+            let after_stdout = String::from_utf8(after_text_out.stdout)?;
+            let after_lines: Vec<&str> = after_stdout.lines().collect();
+            let expected_ok_line = format!(
+                "OK: '{}' is valid (1 listener(s), 1 site(s), 1 route(s), TLS >= 1.3, PQC: \
+                 X25519MLKEM768 enabled, 0 warning(s))",
+                cfg_after.display()
+            );
+            assert_eq!(
+                after_lines,
+                vec![
+                    expected_ok_line.as_str(),
+                    expected_observer_text_line.as_str(),
+                    expected_narrowed_text_line.as_str(),
+                ],
+                "{label} ordered text stdout mismatch:\n{after_stdout}"
+            );
+            assert!(
+                !after_stdout.contains(root_only_qual),
+                "{label} text output must not carry root-only qualification:\n{after_stdout}"
+            );
+            assert_eq!(after_text_out.stderr.len(), 0);
+        }
+
+        // 4. Check the root peer separately against keyd started with `--allow-peer-user <worker>`:
+        //    prove keyd is alive, logs its unauthorized-peer WARN for root, emits 0 warnings +
+        //    1 E301 on server.tls.keyd-socket (exit 1), and still answers the authorized worker.
+        let keyd_reject_warn = "keyd rejected Unix peer with unauthorized UID/GID";
+        keyd_guard.assert_running("before refused root peer check")?;
+        let keyd_log_before = fs::read_to_string(&keyd_log)?;
+        assert_eq!(
+            keyd_log_before
+                .lines()
+                .filter(|line| line.contains(keyd_reject_warn))
+                .count(),
+            0,
+            "unexpected unauthorized-peer WARN before root check:\n{keyd_log_before}"
+        );
+        let cfg_named = conf_dir.join("after_named.kdl");
+        let root_refused = run_check_as(
+            None,
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &cfg_named,
+        )?;
+        assert_eq!(root_refused.status.code(), Some(1));
+        assert_eq!(root_refused.stderr.len(), 0);
+        let root_refused_val: serde_json::Value = serde_json::from_slice(&root_refused.stdout)?;
+        assert_eq!(
+            root_refused_val.get("valid"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json_array(&root_refused_val, "warnings")?,
+            empty_json,
+            "expected 0 warnings for refused keyd peer: {root_refused_val}"
+        );
+        let root_fastcgi_note =
+            "FastCGI Unix socket access: run the check as the service account (current euid 0)";
+        let expected_root_named_observer = format!(
+            "trusted-paths: running as root; trusting uid 0 and service uid {} \
+             (from server.sandbox.user '{}')",
+            worker.uid, worker.name
+        );
+        let refused_notes: Vec<Option<&str>> = json_array(&root_refused_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            refused_notes,
+            vec![
+                Some(expected_root_named_observer.as_str()),
+                Some(NARROWED_NOTE_LITERAL),
+                Some(root_fastcgi_note),
+            ],
+            "unexpected notes on refused root peer check: {root_refused_val}"
+        );
+        let refused_errs = json_array(&root_refused_val, "errors")?;
+        assert_eq!(
+            refused_errs.len(),
+            1,
+            "expected exactly 1 E301 for refused keyd peer: {root_refused_val}"
+        );
+        let refused_err = refused_errs
+            .first()
+            .ok_or("missing refused-peer error entry")?;
+        assert_eq!(jstr(refused_err, "code"), Some("E301"));
+        assert_eq!(jstr(refused_err, "path"), Some("server.tls.keyd-socket"));
+        let expected_refusal_prefix = format!(
+            "server.tls.keyd-socket '{}' failed keyd protocol/peer authorization probe: ",
+            keyd_sock.display()
+        );
+        assert!(
+            jstr(refused_err, "message").is_some_and(|m| m.starts_with(&expected_refusal_prefix)),
+            "expected protocol/peer refusal reason ({expected_refusal_prefix:?}): {root_refused_val}"
+        );
+        keyd_guard.assert_running("after refused root peer check")?;
+        let mut keyd_log_after = String::new();
+        let mut saw_reject_warn = false;
+        for _ in 0..40 {
+            keyd_log_after = fs::read_to_string(&keyd_log)?;
+            let new_log = keyd_log_after.get(keyd_log_before.len()..).unwrap_or("");
+            if new_log
+                .lines()
+                .any(|line| line.contains("WARN") && line.contains(keyd_reject_warn))
+            {
+                saw_reject_warn = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            saw_reject_warn,
+            "expected keyd log to contain a new unauthorized-peer WARN for root:\n{keyd_log_after}"
+        );
+        // Confirm keyd is still alive and answers the authorized worker after refusing root.
+        let worker_followup_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &cfg_named,
+        )?;
+        assert_eq!(
+            worker_followup_out.status.code(),
+            Some(0),
+            "authorized worker check failed after root peer refusal: stdout={} stderr={}",
+            String::from_utf8_lossy(&worker_followup_out.stdout),
+            String::from_utf8_lossy(&worker_followup_out.stderr),
+        );
+        assert_eq!(worker_followup_out.stderr.len(), 0);
+        let worker_followup_val: serde_json::Value =
+            serde_json::from_slice(&worker_followup_out.stdout)?;
+        assert_eq!(
+            worker_followup_val.get("valid"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(json_array(&worker_followup_val, "warnings")?, empty_json);
+        assert_eq!(json_array(&worker_followup_val, "errors")?, empty_json);
+        let followup_notes: Vec<Option<&str>> = json_array(&worker_followup_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(followup_notes, expected_worker_json_notes);
+        keyd_guard.assert_running("after follow-up worker check")?;
+
+        // 5. Absent exact keyd-socket under producer-owned /run/miraserve-keyd:
+        //    0 warnings + full verified-prefix note, 1 E301 on server.tls.keyd-socket (missing), exit 1.
+        let absent_keyd = run_keyd.join("absent-keyd.sock");
+        let cfg_absent_keyd = conf_dir.join("absent_keyd.kdl");
+        fs::write(
+            &cfg_absent_keyd,
+            render_full(
+                &absent_keyd,
+                &format!(
+                    "trust-socket-producer dir=\"/run/php\" user=\"{}\"\n\
+                     trust-socket-producer dir=\"/run/miraserve-keyd\" user=\"{}\"",
+                    php_prod.name, keyd_prod.name,
+                ),
+            ),
+        )?;
+        set_mode(&cfg_absent_keyd, 0o644)?;
+        let abs_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &cfg_absent_keyd,
+        )?;
+        assert_eq!(abs_out.status.code(), Some(1));
+        assert_eq!(abs_out.stderr.len(), 0);
+        let abs_val: serde_json::Value = serde_json::from_slice(&abs_out.stdout)?;
+        assert_eq!(abs_val.get("valid"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            json_array(&abs_val, "warnings")?,
+            empty_json,
+            "expected 0 warnings for absent keyd-socket: {abs_val}"
+        );
+        let expected_prefix_note = format!(
+            "trusted-paths: server.tls.keyd-socket '{}': inspected existing prefix '{}' \
+             (stopped at 'absent-keyd.sock', not found by this lookup)",
+            absent_keyd.display(),
+            run_keyd.display(),
+        );
+        let abs_notes: Vec<Option<&str>> = json_array(&abs_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            abs_notes,
+            vec![
+                Some(expected_worker_observer_note.as_str()),
+                Some(NARROWED_NOTE_LITERAL),
+                Some(expected_prefix_note.as_str()),
+            ],
+            "unexpected notes for absent keyd-socket: {abs_val}"
+        );
+        let abs_errs = json_array(&abs_val, "errors")?;
+        assert_eq!(
+            abs_errs.len(),
+            1,
+            "expected exactly 1 E301 for absent keyd-socket: {abs_val}"
+        );
+        let abs_err = abs_errs
+            .first()
+            .ok_or("missing absent-socket error entry")?;
+        assert_eq!(jstr(abs_err, "code"), Some("E301"));
+        assert_eq!(jstr(abs_err, "path"), Some("server.tls.keyd-socket"));
+        let expected_missing_prefix = format!(
+            "server.tls.keyd-socket '{}' is missing or inaccessible: ",
+            absent_keyd.display()
+        );
+        assert!(
+            jstr(abs_err, "message").is_some_and(|m| m.starts_with(&expected_missing_prefix)),
+            "expected missing-socket reason ({expected_missing_prefix:?}): {abs_val}"
+        );
+
+        // 6. PHP-only (no keyd): clean pass as worker, and root-observer note qualification
+        //    distinguishing declaration acceptance from declaration presence (unused declaration
+        //    and failed-lookup declaration must both keep the exact declaration-free observer note
+        //    for unset and unresolved `server.sandbox.user`, while actual acceptance appends
+        //    `root_only_qual`).
+        let php_key = fixture_root.join("php_only.key");
+        fs::copy(&key, &php_key)?;
+        set_mode(&php_key, 0o600)?;
+        chown(
+            &php_key,
+            Some(Uid::from_raw(worker.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+        let root_php = fixture_root.join("root_php");
+        fs::create_dir(&root_php)?;
+        set_mode(&root_php, 0o755)?;
+        let root_fpm_sock = root_php.join("fpm.sock");
+        let _root_fpm_listener = UnixListener::bind(&root_fpm_sock)?;
+        cleanup.files.push(root_fpm_sock.clone());
+        set_mode(&root_fpm_sock, 0o660)?;
+
+        let render_php_only =
+            |sandbox_user_line: &str, tree_dir: &Path, sock_path: &Path, prod_line: &str| {
+                format!(
+                    "server {{\n\
+                         listen \":443\"\n\
+                         tls {{ cert \"{}\"; key \"{}\" }}\n\
+                         sandbox {{\n\
+                             {sandbox_user_line}\n\
+                             landlock #true\n\
+                             seccomp \"strict\"\n\
+                             socket-tree \"{}\"\n\
+                             {prod_line}\n\
+                         }}\n\
+                     }}\n\
+                     site \"php.example\" {{\n\
+                         root \"{}\"\n\
+                         route \"*.php\" {{ fastcgi-pass \"unix:{}\" }}\n\
+                     }}\n",
+                    kdl_escape_path(&cert),
+                    kdl_escape_path(&php_key),
+                    kdl_escape_path(tree_dir),
+                    kdl_escape_path(&www),
+                    kdl_escape_path(sock_path),
+                )
+            };
+
+        let cfg_php_only = conf_dir.join("php_only.kdl");
+        fs::write(
+            &cfg_php_only,
+            render_php_only(
+                "",
+                &run_php,
+                &fpm_sock,
+                &format!(
+                    "trust-socket-producer dir=\"/run/php\" user=\"{}\"",
+                    php_prod.name
+                ),
+            ),
+        )?;
+        set_mode(&cfg_php_only, 0o644)?;
+        let php_worker_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &cfg_php_only,
+        )?;
+        assert_eq!(php_worker_out.status.code(), Some(0));
+        assert_eq!(php_worker_out.stderr.len(), 0);
+        let php_worker_val: serde_json::Value = serde_json::from_slice(&php_worker_out.stdout)?;
+        assert_eq!(
+            php_worker_val.get("valid"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            json_array(&php_worker_val, "warnings")?,
+            empty_json,
+            "php-only worker warnings: {php_worker_val}"
+        );
+        assert_eq!(
+            json_array(&php_worker_val, "errors")?,
+            empty_json,
+            "php-only worker errors: {php_worker_val}"
+        );
+        let php_worker_notes: Vec<Option<&str>> = json_array(&php_worker_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            php_worker_notes, expected_worker_json_notes,
+            "php-only worker JSON notes mismatch: {php_worker_val}"
+        );
+
+        let expected_php_failed_msgs = [
+            format!(
+                "server.sandbox socket-tree root '/run/php': first untrusted component '/run/php' \
+                 (uid {}, mode 0755): directory is controlled by uid {} (the socket producer)",
+                php_prod.uid, php_prod.uid
+            ),
+            format!(
+                "site 'php.example' FastCGI Unix socket '/run/php/fpm.sock': first untrusted \
+                 component '/run/php' (uid {}, mode 0755): owner not trusted",
+                php_prod.uid
+            ),
+        ];
+
+        for (tag, sandbox_user_line, expected_base_observer) in [
+            (
+                "unset",
+                "",
+                "trusted-paths: running as root; service uid is unknown, so only uid 0 is \
+                 trusted (server.sandbox.user is unset)",
+            ),
+            (
+                "unresolved",
+                "user \"no-such-service-user-xyz\"",
+                "trusted-paths: running as root; server.sandbox.user 'no-such-service-user-xyz' \
+                 could not be resolved; service uid is unknown, so only uid 0 is trusted",
+            ),
+        ] {
+            // (a) Declaration-free control on root-owned directory.
+            let ctrl_cfg = conf_dir.join(format!("root_{tag}_control.kdl"));
+            fs::write(
+                &ctrl_cfg,
+                render_php_only(sandbox_user_line, &root_php, &root_fpm_sock, ""),
+            )?;
+            set_mode(&ctrl_cfg, 0o644)?;
+            let ctrl_out = run_check_as(
+                None,
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &ctrl_cfg,
+            )?;
+            assert_eq!(ctrl_out.status.code(), Some(0));
+            assert_eq!(ctrl_out.stderr.len(), 0);
+            let ctrl_val: serde_json::Value = serde_json::from_slice(&ctrl_out.stdout)?;
+            assert_eq!(ctrl_val.get("valid"), Some(&serde_json::Value::Bool(true)));
+            assert_eq!(json_array(&ctrl_val, "warnings")?, empty_json);
+            assert_eq!(json_array(&ctrl_val, "errors")?, empty_json);
+            let ctrl_notes: Vec<Option<&str>> = json_array(&ctrl_val, "notes")?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(
+                ctrl_notes,
+                vec![
+                    Some(expected_base_observer),
+                    Some(NARROWED_NOTE_LITERAL),
+                    Some(root_fastcgi_note),
+                ],
+                "unexpected root-{tag} declaration-free control notes: {ctrl_val}"
+            );
+
+            // (b) Unused declaration (resolvable account, unrelated directory) on root-owned
+            //     directory: observer note must equal the declaration-free control exactly.
+            let unused_cfg = conf_dir.join(format!("root_{tag}_unused.kdl"));
+            fs::write(
+                &unused_cfg,
+                render_php_only(
+                    sandbox_user_line,
+                    &root_php,
+                    &root_fpm_sock,
+                    &format!(
+                        "trust-socket-producer dir=\"/run/unused-producer\" user=\"{}\"",
+                        php_prod.name
+                    ),
+                ),
+            )?;
+            set_mode(&unused_cfg, 0o644)?;
+            let unused_out = run_check_as(
+                None,
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &unused_cfg,
+            )?;
+            assert_eq!(unused_out.status.code(), Some(0));
+            assert_eq!(unused_out.stderr.len(), 0);
+            let unused_val: serde_json::Value = serde_json::from_slice(&unused_out.stdout)?;
+            assert_eq!(
+                unused_val.get("valid"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(json_array(&unused_val, "warnings")?, empty_json);
+            assert_eq!(json_array(&unused_val, "errors")?, empty_json);
+            let unused_notes: Vec<Option<&str>> = json_array(&unused_val, "notes")?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(
+                unused_notes, ctrl_notes,
+                "root-{tag} unused declaration must keep exact declaration-free notes: {unused_val}"
+            );
+
+            // (c) Matching declaration whose producer lookup fails on producer-owned `/run/php`:
+            //     must emit the ordinary W034 warnings AND keep the exact declaration-free note.
+            let fail_cfg = conf_dir.join(format!("root_{tag}_failed_lookup.kdl"));
+            fs::write(
+                &fail_cfg,
+                render_php_only(
+                    sandbox_user_line,
+                    &run_php,
+                    &fpm_sock,
+                    "trust-socket-producer dir=\"/run/php\" user=\"no-such-producer-xyz\"",
+                ),
+            )?;
+            set_mode(&fail_cfg, 0o644)?;
+            let fail_out = run_check_as(
+                None,
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &fail_cfg,
+            )?;
+            assert_eq!(fail_out.status.code(), Some(1));
+            assert_eq!(fail_out.stderr.len(), 0);
+            let fail_val: serde_json::Value = serde_json::from_slice(&fail_out.stdout)?;
+            assert_eq!(fail_val.get("valid"), Some(&serde_json::Value::Bool(false)));
+            assert_eq!(json_array(&fail_val, "errors")?, empty_json);
+            let fail_warns = json_array(&fail_val, "warnings")?;
+            assert_eq!(
+                fail_warns
+                    .iter()
+                    .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (Some("W034"), Some("server.sandbox.socket-tree")),
+                    (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+                ],
+                "root-{tag} failed lookup must emit ordinary W034 warnings: {fail_val}"
+            );
+            assert_eq!(
+                fail_warns
+                    .iter()
+                    .map(|w| jstr(w, "message"))
+                    .collect::<Vec<_>>(),
+                expected_php_failed_msgs
+                    .iter()
+                    .map(|m| Some(m.as_str()))
+                    .collect::<Vec<_>>(),
+                "root-{tag} failed lookup W034 messages mismatch: {fail_val}"
+            );
+            let fail_notes: Vec<Option<&str>> = json_array(&fail_val, "notes")?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(
+                fail_notes, ctrl_notes,
+                "root-{tag} failed producer lookup must keep exact declaration-free notes: {fail_val}"
+            );
+
+            // (d) Matching declaration that actually accepts `/run/php`: appends `root_only_qual`.
+            let acc_cfg = conf_dir.join(format!("root_{tag}_accepted.kdl"));
+            fs::write(
+                &acc_cfg,
+                render_php_only(
+                    sandbox_user_line,
+                    &run_php,
+                    &fpm_sock,
+                    &format!(
+                        "trust-socket-producer dir=\"/run/php\" user=\"{}\"",
+                        php_prod.name
+                    ),
+                ),
+            )?;
+            set_mode(&acc_cfg, 0o644)?;
+            let acc_out = run_check_as(
+                None,
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &acc_cfg,
+            )?;
+            assert_eq!(acc_out.status.code(), Some(0));
+            assert_eq!(acc_out.stderr.len(), 0);
+            let acc_val: serde_json::Value = serde_json::from_slice(&acc_out.stdout)?;
+            assert_eq!(acc_val.get("valid"), Some(&serde_json::Value::Bool(true)));
+            assert_eq!(json_array(&acc_val, "warnings")?, empty_json);
+            assert_eq!(json_array(&acc_val, "errors")?, empty_json);
+            let expected_qualified_observer = format!("{expected_base_observer}{root_only_qual}");
+            let acc_notes: Vec<Option<&str>> = json_array(&acc_val, "notes")?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(
+                acc_notes,
+                vec![
+                    Some(expected_qualified_observer.as_str()),
+                    Some(NARROWED_NOTE_LITERAL),
+                    Some(root_fastcgi_note),
+                ],
+                "unexpected root-{tag} accepted JSON notes: {acc_val}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires privileged Linux container with accepted local POSIX root fs, full identity uid_map, and >=4 real /etc/passwd accounts"]
+    #[allow(clippy::too_many_lines)]
+    fn linux_privileged_producer_mutations_overlapping_roles_and_shared_commands() -> TestResult {
+        use rustix::fs::{Gid, Uid, chown};
+        use rustls::pki_types::pem::PemObject as _;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::process::CommandExt as _;
+
+        assert_privileged_container_preconditions()?;
+        let FourAccounts {
+            worker,
+            php_prod,
+            keyd_prod,
+            third,
+        } = select_four_passwd_accounts()?;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let fixture_root = PathBuf::from(format!("/srv/ms-tp-mut-{}-{nanos}", std::process::id()));
+        let mut cleanup = FixtureCleanupGuard {
+            files: Vec::new(),
+            dirs: Vec::new(),
+        };
+        fs::create_dir(&fixture_root)?;
+        cleanup.dirs.push(fixture_root.clone());
+        set_mode(&fixture_root, 0o755)?;
+
+        let www = fixture_root.join("www");
+        let certs_dir = fixture_root.join("certs");
+        let keys_dir = fixture_root.join("keys");
+        let conf_dir = fixture_root.join("conf");
+        let sticky_dir = fixture_root.join("sticky");
+        let sticky_php = sticky_dir.join("php");
+        let overlap_store = fixture_root.join("php_overlap_store");
+        let bundle_src = fixture_root.join("bundle_src");
+        let pub_store = fixture_root.join("releases").join("app");
+        let pub_keys = fixture_root.join("pub_keys");
+        for d in [
+            &www,
+            &certs_dir,
+            &keys_dir,
+            &conf_dir,
+            &sticky_dir,
+            &sticky_php,
+            &overlap_store,
+            &bundle_src,
+            &pub_store,
+            &pub_keys,
+        ] {
+            fs::create_dir_all(d)?;
+            set_mode(d, 0o755)?;
+        }
+        set_mode(&sticky_dir, 0o1777)?;
+        chown(
+            &sticky_php,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(php_prod.gid)),
+        )?;
+        chown(
+            &overlap_store,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(php_prod.gid)),
+        )?;
+        fs::write(www.join("index.html"), b"ok\n")?;
+        fs::write(bundle_src.join("index.html"), b"<h1>bundle</h1>\n")?;
+
+        let cert = certs_dir.join("server.crt");
+        let key = keys_dir.join("server.key");
+        let cert_out = Command::new(miraserve_bin())
+            .args(["cert", "generate-dev", "--hosts", "mut.example", "--cert"])
+            .arg(&cert)
+            .arg("--key")
+            .arg(&key)
+            .output()?;
+        assert!(cert_out.status.success());
+        set_mode(&cert, 0o644)?;
+        set_mode(&keys_dir, 0o700)?;
+        set_mode(&key, 0o600)?;
+        chown(
+            &keys_dir,
+            Some(Uid::from_raw(worker.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+        chown(
+            &key,
+            Some(Uid::from_raw(worker.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+
+        let pub_sec = pub_keys.join("publisher.key");
+        let pub_pub = pub_keys.join("publisher.pub");
+        let kg = Command::new(miraserve_bin())
+            .args(["publish", "keygen", "--secret"])
+            .arg(&pub_sec)
+            .arg("--public")
+            .arg(&pub_pub)
+            .output()?;
+        assert!(kg.status.success());
+        set_mode(&pub_pub, 0o644)?;
+
+        // Keep all mutation paths inside this test's isolated fixture root so it never
+        // interferes with parallel tests or any pre-existing `/run/php`.
+        let run_php = fixture_root.join("run_php");
+        fs::create_dir(&run_php)?;
+        set_mode(&run_php, 0o755)?;
+        chown(
+            &run_php,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(php_prod.gid)),
+        )?;
+        let fpm_sock = run_php.join("fpm.sock");
+        let _fpm_l = UnixListener::bind(&fpm_sock)?;
+        cleanup.files.push(fpm_sock.clone());
+        set_mode(&fpm_sock, 0o660)?;
+        chown(
+            &fpm_sock,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(worker.gid)),
+        )?;
+
+        let sym_sock = run_php.join("link.sock");
+        symlink(&fpm_sock, &sym_sock)?;
+        cleanup.files.push(sym_sock.clone());
+
+        let base_cfg = conf_dir.join("mut.kdl");
+        fs::write(
+            &base_cfg,
+            format!(
+                "server {{\n\
+                     listen \":443\"\n\
+                     tls {{ cert \"{}\"; key \"{}\" }}\n\
+                     sandbox {{\n\
+                         user \"{}\"\n\
+                         landlock #true\n\
+                         seccomp \"strict\"\n\
+                         socket-tree \"{}\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"{}\"\n\
+                         trust-socket-producer dir=\"/run/unused-ghost\" user=\"no-such-account-xyz\"\n\
+                     }}\n\
+                 }}\n\
+                 site \"mut.example\" {{\n\
+                     root \"{}\"\n\
+                     route \"/php/*\" {{ fastcgi-pass \"unix:{}\" }}\n\
+                     route \"/tcp/*\" {{ fastcgi-pass \"127.0.0.1:9000\" }}\n\
+                 }}\n",
+                kdl_escape_path(&cert),
+                kdl_escape_path(&key),
+                worker.name,
+                kdl_escape_path(&run_php),
+                kdl_escape_path(&run_php),
+                php_prod.name,
+                kdl_escape_path(&www),
+                kdl_escape_path(&fpm_sock),
+            ),
+        )?;
+        set_mode(&base_cfg, 0o644)?;
+
+        let empty_json: &[serde_json::Value] = &[];
+        let expected_worker_observer_note = format!(
+            "trusted-paths: trusting uid 0 and service uid {} (effective uid of this check)",
+            worker.uid
+        );
+        let expected_worker_json_notes = vec![
+            Some(expected_worker_observer_note.as_str()),
+            Some(NARROWED_NOTE_LITERAL),
+        ];
+
+        // 1. chmod 0775 fails with default writable/ownership reasons.
+        set_mode(&run_php, 0o775)?;
+        let gw_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &base_cfg,
+        )?;
+        assert_eq!(gw_out.status.code(), Some(1));
+        assert_eq!(gw_out.stderr.len(), 0);
+        let gw_val: serde_json::Value = serde_json::from_slice(&gw_out.stdout)?;
+        assert_eq!(gw_val.get("valid"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            json_array(&gw_val, "errors")?,
+            empty_json,
+            "unexpected errors on 0775: {gw_val}"
+        );
+        let gw_w = json_array(&gw_val, "warnings")?;
+        assert_eq!(
+            gw_w.iter()
+                .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("W034"), Some("server.sandbox.socket-tree")),
+                (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+            ],
+            "0775 must emit exactly 2 W034s: {gw_val}"
+        );
+        let expected_gw_tree_msg = format!(
+            "server.sandbox socket-tree root '{}': first untrusted component '{}' (uid {}, mode \
+             0775): group or other writable; directory is controlled by uid {} (the socket \
+             producer)",
+            run_php.display(),
+            run_php.display(),
+            php_prod.uid,
+            php_prod.uid,
+        );
+        let expected_gw_sock_msg = format!(
+            "site 'mut.example' FastCGI Unix socket '{}': first untrusted component '{}' \
+             (uid {}, mode 0775): owner not trusted",
+            fpm_sock.display(),
+            run_php.display(),
+            php_prod.uid,
+        );
+        assert_eq!(
+            gw_w.iter().map(|w| jstr(w, "message")).collect::<Vec<_>>(),
+            vec![
+                Some(expected_gw_tree_msg.as_str()),
+                Some(expected_gw_sock_msg.as_str()),
+            ],
+            "unexpected 0775 W034 messages: {gw_val}"
+        );
+        set_mode(&run_php, 0o755)?;
+
+        // 2. Real POSIX ACL write entry (`setfacl`): fails when
+        //    `MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS=1` and ACL setup cannot run;
+        //    prints an explicit skip note in optional runs.
+        let require_privileged =
+            std::env::var("MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS").as_deref() == Ok("1");
+        let acl_setup = Command::new("setfacl")
+            .args(["-m", &format!("u:{}:rwx", third.name)])
+            .arg(&run_php)
+            .output();
+        let acl_installed = match acl_setup {
+            Ok(out) if out.status.success() => true,
+            Ok(out) => {
+                let detail = format!(
+                    "setfacl failed on '{}' (status={:?}): stdout={} stderr={}",
+                    run_php.display(),
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+                if require_privileged {
+                    return Err(format!(
+                        "MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS=1 requires real POSIX ACL \
+                         installation: {detail}"
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "skipping real POSIX ACL check in \
+                     linux_privileged_producer_mutations_overlapping_roles_and_shared_commands: \
+                     {detail}; set MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS=1 to fail instead"
+                );
+                false
+            }
+            Err(err) => {
+                if require_privileged {
+                    return Err(format!(
+                        "MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS=1 requires `setfacl` \
+                         (install the `acl` package): {err}"
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "skipping real POSIX ACL check in \
+                     linux_privileged_producer_mutations_overlapping_roles_and_shared_commands: \
+                     `setfacl` unavailable ({err}); set \
+                     MIRASERVE_REQUIRE_PRIVILEGED_TRUSTED_PATHS=1 to fail instead"
+                );
+                false
+            }
+        };
+        if acl_installed {
+            let acl_out = run_check_as(
+                Some((worker.uid, worker.gid)),
+                &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+                &base_cfg,
+            )?;
+            let acl_clear = Command::new("setfacl").arg("-b").arg(&run_php).output()?;
+            assert!(
+                acl_clear.status.success(),
+                "setfacl -b cleanup failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&acl_clear.stdout),
+                String::from_utf8_lossy(&acl_clear.stderr),
+            );
+            set_mode(&run_php, 0o755)?;
+            assert_eq!(acl_out.status.code(), Some(1));
+            assert_eq!(acl_out.stderr.len(), 0);
+            let acl_val: serde_json::Value = serde_json::from_slice(&acl_out.stdout)?;
+            assert_eq!(acl_val.get("valid"), Some(&serde_json::Value::Bool(false)));
+            assert_eq!(
+                json_array(&acl_val, "errors")?,
+                empty_json,
+                "unexpected errors on ACL write mask: {acl_val}"
+            );
+            let acl_w = json_array(&acl_val, "warnings")?;
+            assert_eq!(
+                acl_w
+                    .iter()
+                    .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (Some("W034"), Some("server.sandbox.socket-tree")),
+                    (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+                ],
+                "ACL write mask must emit exactly 2 W034s: {acl_val}"
+            );
+            assert_eq!(
+                acl_w.iter().map(|w| jstr(w, "message")).collect::<Vec<_>>(),
+                vec![
+                    Some(expected_gw_tree_msg.as_str()),
+                    Some(expected_gw_sock_msg.as_str()),
+                ],
+                "unexpected ACL write-mask W034 messages: {acl_val}"
+            );
+        }
+
+        // 3. chown run_php to third UID fails.
+        chown(
+            &run_php,
+            Some(Uid::from_raw(third.uid)),
+            Some(Gid::from_raw(third.gid)),
+        )?;
+        let third_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &base_cfg,
+        )?;
+        assert_eq!(third_out.status.code(), Some(1));
+        assert_eq!(third_out.stderr.len(), 0);
+        let third_val: serde_json::Value = serde_json::from_slice(&third_out.stdout)?;
+        assert_eq!(
+            third_val.get("valid"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json_array(&third_val, "errors")?,
+            empty_json,
+            "unexpected errors on third uid: {third_val}"
+        );
+        let third_w = json_array(&third_val, "warnings")?;
+        assert_eq!(
+            third_w
+                .iter()
+                .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("W034"), Some("server.sandbox.socket-tree")),
+                (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+            ],
+            "third uid must fail with exactly 2 W034s: {third_val}"
+        );
+        let expected_third_tree_msg = format!(
+            "server.sandbox socket-tree root '{}': first untrusted component '{}' (uid {}, mode \
+             0755): directory is controlled by uid {} (the socket producer)",
+            run_php.display(),
+            run_php.display(),
+            third.uid,
+            third.uid,
+        );
+        let expected_third_sock_msg = format!(
+            "site 'mut.example' FastCGI Unix socket '{}': first untrusted component '{}' \
+             (uid {}, mode 0755): owner not trusted",
+            fpm_sock.display(),
+            run_php.display(),
+            third.uid,
+        );
+        assert_eq!(
+            third_w
+                .iter()
+                .map(|w| jstr(w, "message"))
+                .collect::<Vec<_>>(),
+            vec![
+                Some(expected_third_tree_msg.as_str()),
+                Some(expected_third_sock_msg.as_str()),
+            ],
+            "unexpected third-uid W034 messages: {third_val}"
+        );
+        chown(
+            &run_php,
+            Some(Uid::from_raw(php_prod.uid)),
+            Some(Gid::from_raw(php_prod.gid)),
+        )?;
+
+        // 4. Overlapping role 3 (`--log-file <run_php>/app.log --log-max-bytes 1024`) emits W034
+        //    on `server.log-file` while `run_php` socket roles pass (non-strict warning-only:
+        //    exit 0, valid=true, empty stderr).
+        let overlap_log = run_php.join("app.log");
+        let overlap_log_s = overlap_log.to_string_lossy().into_owned();
+        let log_overlap = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &[
+                "--fs",
+                "--trusted-paths",
+                "--log-file",
+                &overlap_log_s,
+                "--log-max-bytes",
+                "1024",
+                "--format",
+                "json",
+            ],
+            &base_cfg,
+        )?;
+        assert_eq!(
+            log_overlap.status.code(),
+            Some(0),
+            "non-strict warning-only log overlap must exit 0:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&log_overlap.stdout),
+            String::from_utf8_lossy(&log_overlap.stderr),
+        );
+        assert_eq!(log_overlap.stderr.len(), 0);
+        let log_val: serde_json::Value = serde_json::from_slice(&log_overlap.stdout)?;
+        assert_eq!(log_val.get("valid"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(
+            json_array(&log_val, "errors")?,
+            empty_json,
+            "unexpected errors on log overlap: {log_val}"
+        );
+        let log_w = json_array(&log_val, "warnings")?;
+        assert_eq!(
+            log_w
+                .iter()
+                .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                .collect::<Vec<_>>(),
+            vec![(Some("W034"), Some("server.log-file"))],
+            "expected role-3 W034 on server.log-file only: {log_val}"
+        );
+        let expected_log_msg = format!(
+            "rotating --log-file parent directory '{}': first untrusted component '{}' \
+             (uid {}, mode 0755): owner not trusted",
+            run_php.display(),
+            run_php.display(),
+            php_prod.uid,
+        );
+        assert_eq!(
+            log_w.first().and_then(|w| jstr(w, "message")),
+            Some(expected_log_msg.as_str()),
+            "unexpected log-overlap W034 message: {log_val}"
+        );
+        let log_notes: Vec<Option<&str>> = json_array(&log_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            log_notes, expected_worker_json_notes,
+            "unexpected log-overlap notes: {log_val}"
+        );
+
+        // 5. Symlink socket leaf inside run_php, sticky parent, and overlapping `ai-publish.storage`
+        //    on an allowed `/srv/...` directory that is ALSO accepted as `socket-tree` via
+        //    `trust-socket-producer` (zero warnings for `socket-tree`, while role-3 `W034` naming
+        //    that directory and its independent store-write `E301` are still reported; exit 1).
+        let combo_cfg = conf_dir.join("combo.kdl");
+        fs::write(
+            &combo_cfg,
+            format!(
+                "server {{\n\
+                     listen \":443\"\n\
+                     tls {{ cert \"{}\"; key \"{}\" }}\n\
+                     sandbox {{\n\
+                         user \"{}\"\n\
+                         landlock #true\n\
+                         seccomp \"strict\"\n\
+                         socket-tree \"{}\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"{}\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"{}\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"{}\"\n\
+                     }}\n\
+                 }}\n\
+                 site \"combo.example\" {{\n\
+                     root \"{}\"\n\
+                     route \"/sym/*\" {{ fastcgi-pass \"unix:{}\" }}\n\
+                     route \"/sticky/*\" {{ fastcgi-pass \"unix:{}/pool.sock\" }}\n\
+                 }}\n\
+                 site \"overlap-pub.example\" {{\n\
+                     ai-publish {{\n\
+                         storage \"{}\"\n\
+                         require-signature \"ed25519:{}\"\n\
+                     }}\n\
+                 }}\n",
+                kdl_escape_path(&cert),
+                kdl_escape_path(&key),
+                worker.name,
+                kdl_escape_path(&overlap_store),
+                kdl_escape_path(&run_php),
+                php_prod.name,
+                kdl_escape_path(&sticky_php),
+                php_prod.name,
+                kdl_escape_path(&overlap_store),
+                php_prod.name,
+                kdl_escape_path(&www),
+                kdl_escape_path(&sym_sock),
+                kdl_escape_path(&sticky_php),
+                kdl_escape_path(&overlap_store),
+                kdl_escape_path(&pub_pub),
+            ),
+        )?;
+        set_mode(&combo_cfg, 0o644)?;
+        let combo_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--trusted-paths", "--format", "json"],
+            &combo_cfg,
+        )?;
+        assert_eq!(
+            combo_out.status.code(),
+            Some(1),
+            "store overlap with E301 must exit 1:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&combo_out.stdout),
+            String::from_utf8_lossy(&combo_out.stderr),
+        );
+        assert_eq!(combo_out.stderr.len(), 0);
+        let combo_val: serde_json::Value = serde_json::from_slice(&combo_out.stdout)?;
+        assert_eq!(
+            combo_val.get("valid"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        let combo_w = json_array(&combo_val, "warnings")?;
+        let combo_pairs: Vec<(Option<&str>, Option<&str>)> = combo_w
+            .iter()
+            .map(|w| (jstr(w, "code"), jstr(w, "path")))
+            .collect();
+        assert_eq!(
+            combo_pairs,
+            vec![
+                (Some("W034"), Some("site[0].route[0].fastcgi-pass")),
+                (Some("W034"), Some("site[0].route[1].fastcgi-pass")),
+                (Some("W034"), Some("site[1].ai-publish.storage")),
+            ],
+            "expected zero warnings for accepted socket-tree overlap_store and W034 on symlink leaf, sticky parent, and overlapping publish store only: {combo_val}"
+        );
+        let sym_meta = fs::symlink_metadata(&sym_sock)?;
+        let sym_uid = std::os::unix::fs::MetadataExt::uid(&sym_meta);
+        let sym_mode = std::os::unix::fs::MetadataExt::mode(&sym_meta) & 0o7777;
+        assert_eq!(sym_uid, 0);
+        assert_eq!(sym_mode, 0o777);
+        let expected_sym_msg = format!(
+            "site 'combo.example' FastCGI Unix socket '{}': first untrusted component '{}' \
+             (uid {sym_uid}, mode {sym_mode:04o}): symbolic link whose own parent or target chain \
+             is untrusted (symbolic links are not allowed inside a trusted socket-producer \
+             directory)",
+            sym_sock.display(),
+            sym_sock.display(),
+        );
+        assert_eq!(
+            combo_w.first().and_then(|w| jstr(w, "message")),
+            Some(expected_sym_msg.as_str()),
+            "unexpected symlink leaf W034 message: {combo_val}"
+        );
+        let expected_sticky_msg = format!(
+            "site 'combo.example' FastCGI Unix socket '{}/pool.sock': first untrusted component \
+             '{}' (uid {}, mode 0755): owner not trusted",
+            sticky_php.display(),
+            sticky_php.display(),
+            php_prod.uid,
+        );
+        assert_eq!(
+            combo_w.get(1).and_then(|w| jstr(w, "message")),
+            Some(expected_sticky_msg.as_str()),
+            "unexpected sticky-parent W034 message: {combo_val}"
+        );
+        let expected_overlap_msg = format!(
+            "site 'overlap-pub.example' ai-publish storage '{}': first untrusted component '{}' \
+             (uid {}, mode 0755): owner not trusted",
+            overlap_store.display(),
+            overlap_store.display(),
+            php_prod.uid,
+        );
+        assert_eq!(
+            combo_w.get(2).and_then(|w| jstr(w, "message")),
+            Some(expected_overlap_msg.as_str()),
+            "unexpected role-3 overlap_store W034 message: {combo_val}"
+        );
+        // Assert the complete error set is the single independent ordinary `--fs` publish-store write error.
+        let combo_errs = json_array(&combo_val, "errors")?;
+        assert_eq!(
+            combo_errs
+                .iter()
+                .map(|e| (jstr(e, "code"), jstr(e, "path")))
+                .collect::<Vec<_>>(),
+            vec![(Some("E301"), Some("site[1].ai-publish.storage"))],
+            "expected single independent E301 store-write error for worker on producer-owned store: {combo_val}"
+        );
+        let expected_store_e301_prefix = format!(
+            "site 'overlap-pub.example' ai-publish.storage directory '{}' is not writable by the \
+             current user: ",
+            overlap_store.display(),
+        );
+        assert!(
+            combo_errs
+                .first()
+                .and_then(|e| jstr(e, "message"))
+                .is_some_and(|m| m.starts_with(&expected_store_e301_prefix)),
+            "expected E301 store-write message starting with {expected_store_e301_prefix:?}: {combo_val}"
+        );
+        let combo_notes: Vec<Option<&str>> = json_array(&combo_val, "notes")?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(
+            combo_notes, expected_worker_json_notes,
+            "unexpected store-overlap notes: {combo_val}"
+        );
+
+        // 6. Unresolved producer account leaves ordinary W034 unchanged.
+        let ghost_cfg = conf_dir.join("ghost.kdl");
+        fs::write(
+            &ghost_cfg,
+            format!(
+                "server {{\n\
+                     listen \":443\"\n\
+                     tls {{ cert \"{}\"; key \"{}\" }}\n\
+                     sandbox {{\n\
+                         user \"{}\"\n\
+                         landlock #true\n\
+                         seccomp \"strict\"\n\
+                         socket-tree \"{}\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"no-such-account-xyz\"\n\
+                     }}\n\
+                 }}\n\
+                 site \"ghost.example\" {{ root \"{}\" }}\n",
+                kdl_escape_path(&cert),
+                kdl_escape_path(&key),
+                worker.name,
+                kdl_escape_path(&run_php),
+                kdl_escape_path(&run_php),
+                kdl_escape_path(&www),
+            ),
+        )?;
+        set_mode(&ghost_cfg, 0o644)?;
+        let ghost_out = run_check_as(
+            Some((worker.uid, worker.gid)),
+            &["--fs", "--strict", "--trusted-paths", "--format", "json"],
+            &ghost_cfg,
+        )?;
+        assert_eq!(ghost_out.status.code(), Some(1));
+        assert_eq!(ghost_out.stderr.len(), 0);
+        let ghost_val: serde_json::Value = serde_json::from_slice(&ghost_out.stdout)?;
+        assert_eq!(
+            ghost_val.get("valid"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            json_array(&ghost_val, "errors")?,
+            empty_json,
+            "unexpected errors for unresolved user: {ghost_val}"
+        );
+        let ghost_w = json_array(&ghost_val, "warnings")?;
+        assert_eq!(
+            ghost_w
+                .iter()
+                .map(|w| (jstr(w, "code"), jstr(w, "path")))
+                .collect::<Vec<_>>(),
+            vec![(Some("W034"), Some("server.sandbox.socket-tree"))],
+            "unresolved user must emit exactly 1 W034: {ghost_val}"
+        );
+        let expected_ghost_msg = format!(
+            "server.sandbox socket-tree root '{}': first untrusted component '{}' (uid {}, mode \
+             0755): directory is controlled by uid {} (the socket producer)",
+            run_php.display(),
+            run_php.display(),
+            php_prod.uid,
+            php_prod.uid,
+        );
+        assert_eq!(
+            ghost_w.first().and_then(|w| jstr(w, "message")),
+            Some(expected_ghost_msg.as_str()),
+            "unexpected unresolved-user W034 message: {ghost_val}"
+        );
+
+        // 7. Shared-config multi-subcommand verification (`service generate`, `publish deploy`,
+        //    and `keyd --check-storage`).
+        let keyd_keys = fixture_root.join("keyd_keys");
+        fs::create_dir_all(&keyd_keys)?;
+        let keyd_key = keyd_keys.join("server.key");
+        fs::copy(&key, &keyd_key)?;
+        set_mode(&keyd_keys, 0o700)?;
+        set_mode(&keyd_key, 0o600)?;
+        chown(
+            &keyd_keys,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(keyd_prod.gid)),
+        )?;
+        chown(
+            &keyd_key,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(keyd_prod.gid)),
+        )?;
+
+        let shared_cfg = conf_dir.join("shared.kdl");
+        fs::write(
+            &shared_cfg,
+            format!(
+                "server {{\n\
+                     listen \":443\"\n\
+                     timeouts {{ graceful-drain \"47s\" }}\n\
+                     tls {{ cert \"{}\"; key \"{}\" }}\n\
+                     sandbox {{\n\
+                         user \"{}\"\n\
+                         landlock #true\n\
+                         seccomp \"strict\"\n\
+                         read-tree \"/home\"\n\
+                         trust-socket-producer dir=\"{}\" user=\"{}\"\n\
+                     }}\n\
+                 }}\n\
+                 site \"shared.example\" {{ root \"{}\" }}\n\
+                 site \"pub.example\" {{\n\
+                     ai-publish {{\n\
+                         storage \"{}\"\n\
+                         site-id \"priv-pub-site\"\n\
+                         keep-versions 3\n\
+                         require-signature \"ed25519:{}\"\n\
+                     }}\n\
+                 }}\n",
+                kdl_escape_path(&cert),
+                kdl_escape_path(&keyd_key),
+                worker.name,
+                kdl_escape_path(&run_php),
+                php_prod.name,
+                kdl_escape_path(&www),
+                kdl_escape_path(&pub_store),
+                kdl_escape_path(&pub_pub),
+            ),
+        )?;
+        set_mode(&shared_cfg, 0o644)?;
+
+        let svc_out = Command::new(miraserve_bin())
+            .args(["service", "generate", "--target", "systemd", "--config"])
+            .arg(&shared_cfg)
+            .output()?;
+        assert_eq!(svc_out.status.code(), Some(0));
+        assert_eq!(svc_out.stderr.len(), 0);
+        let unit = String::from_utf8(svc_out.stdout)?;
+        assert_eq!(
+            active_systemd_service_values(&unit, "TimeoutStopSec"),
+            vec!["62s"],
+            "expected one active [Service] TimeoutStopSec=62s in unit:\n{unit}"
+        );
+        assert_eq!(
+            active_systemd_service_values(&unit, "ProtectHome"),
+            vec!["read-only"],
+            "expected one active [Service] ProtectHome=read-only in unit:\n{unit}"
+        );
+
+        let deploy_out = Command::new(miraserve_bin())
+            .args(["publish", "deploy"])
+            .arg(&bundle_src)
+            .args(["--config"])
+            .arg(&shared_cfg)
+            .args(["--site", "priv-pub-site", "--key"])
+            .arg(&pub_sec)
+            .args(["--format", "json"])
+            .output()?;
+        assert_eq!(
+            deploy_out.status.code(),
+            Some(0),
+            "publish deploy failed: {}",
+            String::from_utf8_lossy(&deploy_out.stderr)
+        );
+        assert_eq!(deploy_out.stderr.len(), 0);
+        let deploy_val: serde_json::Value = serde_json::from_slice(&deploy_out.stdout)?;
+        assert_eq!(jstr(&deploy_val, "site_id"), Some("priv-pub-site"));
+        assert_eq!(
+            deploy_val
+                .get("signature_verified")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let keyd_check = Command::new(miraserve_bin())
+            .args(["keyd", "--check-storage", "--format", "json", "--config"])
+            .arg(&shared_cfg)
+            .uid(keyd_prod.uid)
+            .gid(keyd_prod.gid)
+            .output()?;
+        assert_eq!(
+            keyd_check.status.code(),
+            Some(0),
+            "keyd --check-storage json failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&keyd_check.stdout),
+            String::from_utf8_lossy(&keyd_check.stderr)
+        );
+        assert_eq!(keyd_check.stderr.len(), 0);
+        let keyd_val: serde_json::Value = serde_json::from_slice(&keyd_check.stdout)?;
+        assert_eq!(
+            keyd_val.get("passed"),
+            Some(&serde_json::Value::Bool(true)),
+            "keyd_val: {keyd_val}"
+        );
+        assert!(
+            keyd_val
+                .get("global_error")
+                .is_some_and(serde_json::Value::is_null),
+            "keyd_val: {keyd_val}"
+        );
+        let keyd_keys_arr = json_array(&keyd_val, "keys")?;
+        assert_eq!(
+            keyd_keys_arr.len(),
+            1,
+            "expected single configured server-default slot: {keyd_val}"
+        );
+        let slot0 = keyd_keys_arr.first().ok_or("missing server-default slot")?;
+        assert_eq!(jstr(slot0, "slot"), Some("server-default"));
+        assert_eq!(jstr(slot0, "origin"), Some("config"));
+        assert_eq!(slot0.get("passed"), Some(&serde_json::Value::Bool(true)));
+        assert!(
+            slot0.get("reason").is_some_and(serde_json::Value::is_null),
+            "unexpected failure reason on passing slot: {keyd_val}"
+        );
+
+        let keyd_text_check = Command::new(miraserve_bin())
+            .args(["keyd", "--check-storage", "--format", "text", "--config"])
+            .arg(&shared_cfg)
+            .uid(keyd_prod.uid)
+            .gid(keyd_prod.gid)
+            .output()?;
+        assert_eq!(
+            keyd_text_check.status.code(),
+            Some(0),
+            "keyd --check-storage text failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&keyd_text_check.stdout),
+            String::from_utf8_lossy(&keyd_text_check.stderr)
+        );
+        assert_eq!(keyd_text_check.stderr.len(), 0);
+        let keyd_text_stdout = String::from_utf8(keyd_text_check.stdout)?;
+        let keyd_text_lines: Vec<&str> = keyd_text_stdout.lines().collect();
+        assert_eq!(
+            keyd_text_lines.len(),
+            3,
+            "expected environment + note + single slot line:\n{keyd_text_stdout}"
+        );
+        let expected_env_prefix = format!(
+            "environment: euid={} egid={} ",
+            keyd_prod.uid, keyd_prod.gid
+        );
+        assert!(
+            keyd_text_lines
+                .first()
+                .is_some_and(|l| l.starts_with(&expected_env_prefix)),
+            "unexpected environment line:\n{keyd_text_stdout}"
+        );
+        assert_eq!(
+            keyd_text_lines.get(1).copied(),
+            Some(
+                "note: Run the check with the deployed service's identity, supplementary groups, \
+                 and mount view. Enforce-mode startup repeats the storage checks."
+            ),
+            "unexpected check-storage note line:\n{keyd_text_stdout}"
+        );
+        assert!(
+            keyd_text_lines
+                .get(2)
+                .is_some_and(|l| l.starts_with("slot server-default: OK origin=config ")),
+            "expected single passing server-default origin=config slot line:\n{keyd_text_stdout}"
+        );
+
+        // Live shared-config `miraserve keyd` in BOTH compat and enforce modes (without
+        // `--cert`/`--key` CLI flags): each must load `shared_cfg` and serve the exact configured
+        // certificate chain from `cert`.
+        let cert_pem = fs::read(&cert)?;
+        let expected_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
+                .collect::<Result<Vec<_>, _>>()?;
+        assert_ne!(
+            expected_certs.len(),
+            0,
+            "fixture certificate chain must not be empty"
+        );
+        let auth_secret = [0x42_u8; 32];
+        let auth_secret_file = keyd_keys.join("auth.secret");
+        fs::write(&auth_secret_file, "42".repeat(32))?;
+        set_mode(&auth_secret_file, 0o600)?;
+        chown(
+            &auth_secret_file,
+            Some(Uid::from_raw(keyd_prod.uid)),
+            Some(Gid::from_raw(keyd_prod.gid)),
+        )?;
+        for mode in ["compat", "enforce"] {
+            let log_path = fixture_root.join(format!("keyd_shared_{mode}.log"));
+            verify_live_shared_config_keyd(
+                mode,
+                &shared_cfg,
+                &auth_secret_file,
+                auth_secret,
+                &keyd_prod,
+                &expected_certs,
+                &log_path,
+            )?;
+        }
+
         Ok(())
     }
 }

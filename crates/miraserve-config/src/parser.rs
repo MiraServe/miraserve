@@ -14,14 +14,14 @@ use crate::schema::{
     BasicAuthConfig, BotAgentKeyConfig, BotAuthConfig, Config, DotfilesPolicy, ErrorPagesConfig,
     FastCgiConfig, FastCgiTarget, HeaderAction, HeaderRule, HeaderStatusMatcher, HealthCheckConfig,
     KeyIsolation, LimitsConfig, ListenConfig, LoadBalancePolicy, MAX_ACCESS_RULES,
-    MAX_HEADER_RULES, McpGatewayConfig, McpPublishEndpoint, PrecompressedPolicy, PreflightCheck,
-    PublishAuthMode, RateLimitConfig, RateLimitKey, RedirectConfig, ReverseProxyConfig,
-    RewriteAction, RewriteCondition, RewriteConditionKind, RewriteRule, RouteConfig, RouteHandler,
-    SandboxConfig, SeccompMode, SecurityHeadersPolicy, ServerConfig, SignatureAlgorithm,
-    SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset, SiteTlsConfig, StaticConfig,
-    StreamingFlushMode, TelemetryConfig, TimeoutsConfig, TlsConfig, TlsVersion, TryFilesConfig,
-    UnverifiedBotAction, UpstreamConfig, UpstreamTlsConfig, WasmPluginConfig,
-    header_rule_rejection, parse_header_status_list,
+    MAX_HEADER_RULES, MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, McpPublishEndpoint,
+    PrecompressedPolicy, PreflightCheck, PublishAuthMode, RateLimitConfig, RateLimitKey,
+    RedirectConfig, ReverseProxyConfig, RewriteAction, RewriteCondition, RewriteConditionKind,
+    RewriteRule, RouteConfig, RouteHandler, SandboxConfig, SeccompMode, SecurityHeadersPolicy,
+    ServerConfig, SignatureAlgorithm, SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset,
+    SiteTlsConfig, StaticConfig, StreamingFlushMode, TelemetryConfig, TimeoutsConfig, TlsConfig,
+    TlsVersion, TrustedSocketProducer, TryFilesConfig, UnverifiedBotAction, UpstreamConfig,
+    UpstreamTlsConfig, WasmPluginConfig, header_rule_rejection, parse_header_status_list,
 };
 use crate::units::{BindAddr, ByteSize, IpCidr, Protocol, parse_duration};
 
@@ -34,6 +34,8 @@ pub(crate) struct ParsedDocument {
     pub(crate) config: Config,
     pub(crate) spans: SpanMap,
     pub(crate) errors: Vec<ConfigIssue>,
+    pub(crate) trusted_socket_producer_indices: Vec<usize>,
+    pub(crate) trusted_socket_producer_overflow: Option<usize>,
 }
 
 pub(crate) const PATH_EDGE_WHITESPACE_HELP: &str = "verify which directory or file currently holds live data before editing the path; remove leading or trailing whitespace from the configured path";
@@ -93,6 +95,8 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
                 },
                 spans: SpanMap::new(),
                 errors: vec![*issue],
+                trusted_socket_producer_indices: Vec::new(),
+                trusted_socket_producer_overflow: None,
             };
         }
     };
@@ -125,6 +129,8 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
                 },
                 spans: SpanMap::new(),
                 errors,
+                trusted_socket_producer_indices: Vec::new(),
+                trusted_socket_producer_overflow: None,
             };
         }
     };
@@ -135,6 +141,8 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
         config,
         spans: ctx.spans,
         errors: ctx.errors,
+        trusted_socket_producer_indices: ctx.trusted_socket_producer_indices,
+        trusted_socket_producer_overflow: ctx.trusted_socket_producer_overflow,
     }
 }
 
@@ -143,6 +151,8 @@ struct ParserCtx<'a> {
     spans: SpanMap,
     errors: Vec<ConfigIssue>,
     path_scope: String,
+    trusted_socket_producer_indices: Vec<usize>,
+    trusted_socket_producer_overflow: Option<usize>,
 }
 
 impl<'a> ParserCtx<'a> {
@@ -152,6 +162,8 @@ impl<'a> ParserCtx<'a> {
             spans: SpanMap::new(),
             errors: Vec::new(),
             path_scope: String::new(),
+            trusted_socket_producer_indices: Vec::new(),
+            trusted_socket_producer_overflow: None,
         }
     }
 
@@ -675,10 +687,11 @@ impl<'a> ParserCtx<'a> {
 
         let mut cfg = SandboxConfig::default();
         let mut seen = HashSet::new();
+        let mut producer_occurrences: usize = 0;
 
         for child in children.nodes() {
             let name = child.name().value();
-            if !seen.insert(name.to_owned()) {
+            if name != "trust-socket-producer" && !seen.insert(name.to_owned()) {
                 self.push_error(
                     "E005",
                     format!("duplicate directive '{name}' inside 'sandbox'"),
@@ -734,6 +747,27 @@ impl<'a> ParserCtx<'a> {
                         }
                     }
                 }
+                "trust-socket-producer" => {
+                    let idx = producer_occurrences;
+                    producer_occurrences = producer_occurrences.saturating_add(1);
+                    if idx == MAX_TRUSTED_SOCKET_PRODUCERS {
+                        self.record_span(
+                            format!("server.sandbox.trust-socket-producer[{idx}]"),
+                            child.span(),
+                        );
+                        self.trusted_socket_producer_overflow = Some(idx);
+                        continue;
+                    }
+                    if idx > MAX_TRUSTED_SOCKET_PRODUCERS {
+                        continue;
+                    }
+                    let key = format!("server.sandbox.trust-socket-producer[{idx}]");
+                    self.record_span(&key, child.span());
+                    if let Some(entry) = self.parse_trust_socket_producer(child, &key) {
+                        cfg.trusted_socket_producers.push(entry);
+                        self.trusted_socket_producer_indices.push(idx);
+                    }
+                }
                 other => {
                     self.push_error(
                         "E002",
@@ -746,6 +780,88 @@ impl<'a> ParserCtx<'a> {
         }
 
         cfg
+    }
+
+    fn parse_trust_socket_producer(
+        &mut self,
+        node: &KdlNode,
+        key: &str,
+    ) -> Option<TrustedSocketProducer> {
+        let had_children = node.children().is_some();
+        self.expect_no_children(node, "trust-socket-producer");
+        let (args, props) = self.split_entries(node);
+        if !args.is_empty() {
+            self.push_error(
+                "E004",
+                "'trust-socket-producer' takes named properties 'dir' and 'user', not positional arguments",
+                Some(node.span()),
+                Some("example: trust-socket-producer dir=\"/run/php\" user=\"www-data\""),
+            );
+            return None;
+        }
+
+        let mut dir: Option<(&str, SourceSpan)> = None;
+        let mut user: Option<&str> = None;
+        let mut saw_dir = false;
+        let mut saw_user = false;
+        for (prop, entry) in props {
+            match prop {
+                "dir" => {
+                    saw_dir = true;
+                    if let Some(raw) = self.expect_string(entry, "dir") {
+                        dir = Some((raw, entry.span()));
+                    }
+                }
+                "user" => {
+                    saw_user = true;
+                    if let Some(raw) = self.expect_string(entry, "user") {
+                        user = Some(raw);
+                    }
+                }
+                other => {
+                    self.push_error(
+                        "E003",
+                        format!("unknown property '{other}' on 'trust-socket-producer'"),
+                        Some(entry.span()),
+                        Some("allowed properties on 'trust-socket-producer' are: dir, user"),
+                    );
+                }
+            }
+        }
+
+        let mut dir_edge_ws = false;
+        if let Some((raw_dir, span)) = dir
+            && edge_whitespace_reason(raw_dir).is_some()
+        {
+            self.check_path_ws(raw_dir, key, "sandbox 'trust-socket-producer' dir", span);
+            dir_edge_ws = true;
+        }
+        if !saw_dir {
+            self.push_error(
+                "E006",
+                "'trust-socket-producer' requires property 'dir=\"<path>\"'",
+                Some(node.span()),
+                Some("example: trust-socket-producer dir=\"/run/php\" user=\"www-data\""),
+            );
+        }
+        if !saw_user {
+            self.push_error(
+                "E006",
+                "'trust-socket-producer' requires property 'user=\"<account>\"'",
+                Some(node.span()),
+                Some("example: trust-socket-producer dir=\"/run/php\" user=\"www-data\""),
+            );
+        }
+        if had_children || dir_edge_ws {
+            return None;
+        }
+        let (Some((dir_val, _)), Some(user_val)) = (dir, user) else {
+            return None;
+        };
+        Some(TrustedSocketProducer {
+            dir: dir_val.to_owned(),
+            user: user_val.to_owned(),
+        })
     }
 
     #[allow(clippy::too_many_lines)]

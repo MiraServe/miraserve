@@ -10,12 +10,13 @@ use miette::SourceSpan;
 use url::Url;
 
 use crate::error::ConfigIssue;
-use crate::parser::SpanMap;
+use crate::parser::{PATH_EDGE_WHITESPACE_HELP, SpanMap, edge_whitespace_reason};
 use crate::schema::{
     AcmeChallenge, AiPublishConfig, AuditLogMode, Config, DotfilesPolicy, ErrorPagesConfig,
-    FastCgiTarget, KeyIsolation, McpGatewayConfig, PreflightCheck, PublishAuthMode,
-    RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode, SecurityHeadersPolicy,
-    ServerConfig, SiteConfig, SiteHttpMode, TelemetryConfig, TlsVersion, WasmPluginConfig,
+    FastCgiTarget, KeyIsolation, MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, PreflightCheck,
+    PublishAuthMode, RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode,
+    SecurityHeadersPolicy, ServerConfig, SiteConfig, SiteHttpMode, TelemetryConfig, TlsVersion,
+    WasmPluginConfig,
 };
 use crate::units::{ByteSize, Protocol};
 
@@ -33,11 +34,15 @@ pub(crate) fn validate_config(
     spans: &SpanMap,
     mut errors: Vec<ConfigIssue>,
     config_base_dir: Option<&std::path::Path>,
+    trusted_socket_producer_indices: &[usize],
+    trusted_socket_producer_overflow: Option<usize>,
 ) -> ValidationOutput {
     let mut ctx = ValidatorCtx {
         source,
         spans,
         allow_docroots: &config.server.allow_docroots,
+        trusted_socket_producer_indices,
+        trusted_socket_producer_overflow,
         errors: Vec::new(),
         warnings: Vec::new(),
     };
@@ -286,6 +291,8 @@ struct ValidatorCtx<'a> {
     source: &'a str,
     spans: &'a SpanMap,
     allow_docroots: &'a [String],
+    trusted_socket_producer_indices: &'a [usize],
+    trusted_socket_producer_overflow: Option<usize>,
     errors: Vec<ConfigIssue>,
     warnings: Vec<ConfigIssue>,
 }
@@ -812,6 +819,7 @@ impl ValidatorCtx<'_> {
                 }
             }
         }
+        self.validate_trusted_socket_producers(sb);
         if !sb.landlock {
             self.warn(
                 "W003",
@@ -827,6 +835,81 @@ impl ValidatorCtx<'_> {
                 "server.sandbox.seccomp",
                 Some("Set seccomp \"strict\" or \"standard\". Keep RestrictSUIDSGID=yes in the systemd unit if seccomp is \"off\"."),
             );
+        }
+    }
+
+    fn validate_trusted_socket_producers(&mut self, sb: &crate::schema::SandboxConfig) {
+        let overflow_idx = self.trusted_socket_producer_overflow.or_else(|| {
+            (sb.trusted_socket_producers.len() > MAX_TRUSTED_SOCKET_PRODUCERS)
+                .then_some(MAX_TRUSTED_SOCKET_PRODUCERS)
+        });
+        if let Some(idx) = overflow_idx {
+            self.error(
+                "E007",
+                format!(
+                    "more than {MAX_TRUSTED_SOCKET_PRODUCERS} 'trust-socket-producer' declarations inside 'sandbox'"
+                ),
+                &format!("server.sandbox.trust-socket-producer[{idx}]"),
+                Some("declare at most 64 'trust-socket-producer' entries"),
+            );
+        }
+        let mut seen_producer_dirs: HashMap<&str, (&str, usize)> = HashMap::new();
+        for (pos, entry) in sb.trusted_socket_producers.iter().enumerate() {
+            let idx = self
+                .trusted_socket_producer_indices
+                .get(pos)
+                .copied()
+                .unwrap_or(pos);
+            let key = format!("server.sandbox.trust-socket-producer[{idx}]");
+            let mut dir_ok = true;
+            if let Some(reason) = edge_whitespace_reason(&entry.dir) {
+                self.error(
+                    "E202",
+                    format!("sandbox 'trust-socket-producer' dir path {reason}"),
+                    &key,
+                    Some(PATH_EDGE_WHITESPACE_HELP),
+                );
+                dir_ok = false;
+            } else if let Some(reason) = trusted_socket_producer_dir_rejection(&entry.dir) {
+                self.error(
+                    "E202",
+                    format!("sandbox 'trust-socket-producer' dir is not allowed: {reason}"),
+                    &key,
+                    Some("specify a real, absolute, symlink-free Unix directory path without a trailing slash (for example \"/run/php\")"),
+                );
+                dir_ok = false;
+            }
+            if let Some(reason) = trusted_socket_producer_user_rejection(&entry.user) {
+                self.error(
+                    "E201",
+                    format!("sandbox 'trust-socket-producer' user is not allowed: {reason}"),
+                    &key,
+                    Some("specify a dedicated non-root OS account listed in /etc/passwd or a numeric UID (1 to 4294967294)"),
+                );
+            }
+            if dir_ok {
+                if let Some(&(first_user, first_idx)) = seen_producer_dirs.get(entry.dir.as_str()) {
+                    let msg = if first_user == entry.user.as_str() {
+                        format!(
+                            "duplicate 'trust-socket-producer' declaration for '{}' (index {first_idx})",
+                            entry.dir
+                        )
+                    } else {
+                        format!(
+                            "conflicting 'trust-socket-producer' declaration for '{}': already declared for user '{first_user}' (index {first_idx})",
+                            entry.dir
+                        )
+                    };
+                    self.error(
+                        "E005",
+                        msg,
+                        &key,
+                        Some("declare each socket directory at most once inside 'sandbox'"),
+                    );
+                } else {
+                    seen_producer_dirs.insert(entry.dir.as_str(), (entry.user.as_str(), idx));
+                }
+            }
         }
     }
 
@@ -3125,6 +3208,59 @@ fn is_valid_os_identity(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn trusted_socket_producer_dir_rejection(raw: &str) -> Option<&'static str> {
+    if !raw.starts_with('/') {
+        return Some("it must be an absolute Unix path starting with '/'");
+    }
+    if raw == "/" {
+        return Some("the filesystem root '/' is not allowed");
+    }
+    if raw.ends_with('/') {
+        return Some("it must not have a trailing '/'");
+    }
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
+        return Some("it must not contain a backslash or control character");
+    }
+    if raw
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Some("it must not contain empty, '.' or '..' segments");
+    }
+    None
+}
+
+fn trusted_socket_producer_user_rejection(raw: &str) -> Option<&'static str> {
+    if raw.is_empty() {
+        return Some("account identifier must not be empty");
+    }
+    if raw != raw.trim() {
+        return Some("account identifier must not have leading or trailing whitespace");
+    }
+    if raw.eq_ignore_ascii_case("root") {
+        return Some("root is not allowed");
+    }
+    if raw.starts_with('-') {
+        return Some("account identifier must not start with '-'");
+    }
+    if !is_valid_os_identity(raw) {
+        return Some("account identifier must be 1 to 64 ASCII [A-Za-z0-9_.-] characters");
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        if raw.starts_with('0') {
+            return Some("numeric UID must not be zero or have a leading zero");
+        }
+        match raw.parse::<u32>() {
+            Ok(0) => return Some("numeric UID 0 (root) is not allowed"),
+            Ok(u32::MAX) => return Some("reserved UID 4294967295 is not allowed"),
+            Ok(_) => {}
+            Err(_) => return Some("numeric UID overflows 32-bit unsigned integer"),
+        }
+    }
+    None
+}
+
 struct StackAscii<const N: usize> {
     buf: [u8; N],
     len: usize,
@@ -3585,5 +3721,91 @@ const fn respond_status_required_header(status: u16) -> Option<&'static str> {
         407 => Some("Proxy-Authenticate"),
         426 => Some("Upgrade"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod trusted_socket_producer_unit_tests {
+    use super::*;
+    use crate::schema::TrustedSocketProducer;
+
+    fn producer_diags(issues: &[ConfigIssue]) -> Vec<(&str, Option<&str>, Option<&str>)> {
+        issues
+            .iter()
+            .filter(|d| {
+                d.path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("server.sandbox.trust-socket-producer"))
+            })
+            .map(|d| (d.code.as_str(), d.path.as_deref(), d.help.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn programmatic_validate_config_enforces_cap_and_edge_whitespace() {
+        let empty: [(&str, Option<&str>, Option<&str>); 0] = [];
+        let mut cfg = Config {
+            server: ServerConfig::default(),
+            sites: Vec::new(),
+        };
+        for i in 0..=MAX_TRUSTED_SOCKET_PRODUCERS {
+            cfg.server
+                .sandbox
+                .trusted_socket_producers
+                .push(TrustedSocketProducer {
+                    dir: format!("/run/pool-{i}"),
+                    user: "www-data".to_owned(),
+                });
+        }
+        let spans = SpanMap::new();
+        let out = validate_config(&cfg, "", &spans, Vec::new(), None, &[], None);
+        assert_eq!(
+            producer_diags(&out.errors),
+            vec![(
+                "E007",
+                Some("server.sandbox.trust-socket-producer[64]"),
+                Some("declare at most 64 'trust-socket-producer' entries"),
+            )],
+            "expected single producer error E007 at [64], got errors={:?} warnings={:?}",
+            out.errors,
+            out.warnings
+        );
+        assert_eq!(
+            producer_diags(&out.warnings),
+            empty,
+            "expected no producer warnings for cap fixture, got warnings={:?}",
+            out.warnings
+        );
+
+        let mut ws_cfg = Config {
+            server: ServerConfig::default(),
+            sites: Vec::new(),
+        };
+        ws_cfg
+            .server
+            .sandbox
+            .trusted_socket_producers
+            .push(TrustedSocketProducer {
+                dir: " /run/php ".to_owned(),
+                user: "www-data".to_owned(),
+            });
+        let ws_out = validate_config(&ws_cfg, "", &spans, Vec::new(), None, &[], None);
+        assert_eq!(
+            producer_diags(&ws_out.errors),
+            vec![(
+                "E202",
+                Some("server.sandbox.trust-socket-producer[0]"),
+                Some(PATH_EDGE_WHITESPACE_HELP),
+            )],
+            "expected single producer error E202 at [0], got errors={:?} warnings={:?}",
+            ws_out.errors,
+            ws_out.warnings
+        );
+        assert_eq!(
+            producer_diags(&ws_out.warnings),
+            empty,
+            "expected no producer warnings for whitespace fixture, got warnings={:?}",
+            ws_out.warnings
+        );
     }
 }

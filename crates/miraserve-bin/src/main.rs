@@ -10,6 +10,8 @@ mod run;
 mod service;
 #[cfg(target_os = "linux")]
 mod trusted_paths;
+#[cfg(any(target_os = "linux", test))]
+mod trusted_paths_producer;
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;
