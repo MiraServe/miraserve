@@ -15,7 +15,10 @@ use instant_acme::{
     Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RenewalInfo, RetryPolicy,
 };
 use miraserve_config::{AcmeChallenge, AcmeConfig};
-use rcgen::{CertificateParams, CustomExtension, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
+use rcgen::{
+    CertificateParams, CustomExtension, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P384_SHA384, SanType,
+};
 use rustls::crypto::CryptoProvider;
 use rustls::sign::CertifiedKey;
 use tracing::{info, warn};
@@ -605,12 +608,14 @@ impl AcmeManager {
             )));
         }
 
-        let private_key_pem = Zeroizing::new(
-            tokio::time::timeout(ACME_OP_TIMEOUT, order.finalize())
-                .await
-                .map_err(|_| TlsError::Acme(format!("ACME finalize timed out for '{domain}'")))?
-                .map_err(|err| TlsError::Acme(format!("ACME finalize failed: {err}")))?,
-        );
+        let (leaf_key, csr) = generate_acme_leaf_csr(domain)?;
+
+        tokio::time::timeout(ACME_OP_TIMEOUT, order.finalize_csr(csr.der()))
+            .await
+            .map_err(|_| TlsError::Acme(format!("ACME finalize timed out for '{domain}'")))?
+            .map_err(acme_finalize_err)?;
+
+        let private_key_pem = Zeroizing::new(leaf_key.serialize_pem());
         let cert_chain_pem = tokio::time::timeout(
             ACME_POLL_TIMEOUT,
             order.poll_certificate(&RetryPolicy::default()),
@@ -2198,12 +2203,68 @@ pub fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), TlsError> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+fn acme_finalize_err(err: impl std::fmt::Display) -> TlsError {
+    TlsError::Acme(format!("ACME finalize failed: {err}"))
+}
+
+fn generate_acme_leaf_csr(
+    domain: &str,
+) -> Result<(KeyPair, rcgen::CertificateSigningRequest), TlsError> {
+    let mut csr_params = CertificateParams::default();
+    csr_params.distinguished_name = DistinguishedName::new();
+    let dns_name = domain.to_owned().try_into().map_err(acme_finalize_err)?;
+    csr_params.subject_alt_names = vec![SanType::DnsName(dns_name)];
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(acme_finalize_err)?;
+    let csr = csr_params
+        .serialize_request(&leaf_key)
+        .map_err(acme_finalize_err)?;
+    Ok((leaf_key, csr))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Local DNS-name conversion in `generate_acme_leaf_csr` and the shared `acme_finalize_err`
+    /// formatter preserve the finalize-error wrapper (`ACME error: ACME finalize failed: {err}`).
+    #[test]
+    fn acme_dns_conversion_and_finalize_formatter_preserve_error_wrapper()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bad_domain = "invalid-\u{00e9}.example.test";
+        let Err(raw_err) = rcgen::string::Ia5String::try_from(bad_domain.to_owned()) else {
+            return Err("expected non-ASCII DNS identifier to fail IA5String conversion".into());
+        };
+        let Err(err) = generate_acme_leaf_csr(bad_domain) else {
+            return Err(
+                "expected generate_acme_leaf_csr to reject non-ASCII DNS identifier".into(),
+            );
+        };
+        let expected_inner = format!("ACME finalize failed: {raw_err}");
+        let expected_display = format!("ACME error: {expected_inner}");
+        assert!(
+            matches!(err, TlsError::Acme(ref inner) if inner == &expected_inner),
+            "expected TlsError::Acme({expected_inner:?}), got {err:?}"
+        );
+        assert_eq!(err.to_string(), expected_display);
+
+        let wrapped = acme_finalize_err("simulated local finalize error");
+        assert!(matches!(
+            wrapped,
+            TlsError::Acme(ref inner) if inner == "ACME finalize failed: simulated local finalize error"
+        ));
+        assert_eq!(
+            wrapped.to_string(),
+            "ACME error: ACME finalize failed: simulated local finalize error"
+        );
+
+        assert!(generate_acme_leaf_csr("valid.example.test").is_ok());
+        Ok(())
+    }
+
     /// Ownership verification fails closed when the effective UID is
     /// unknown (`None`) and enforce strict leaf/ancestor rules independently of procfs.
+    #[cfg(unix)]
     #[test]
     fn acme_ownership_check_fails_closed_on_unknown_uid() {
         let p = Path::new("/var/lib/miraserve/acme");

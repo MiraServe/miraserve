@@ -2432,3 +2432,557 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod p384_keyd_tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    use miraserve_config::Protocol;
+    use rustls::pki_types::ServerName;
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio::net::TcpStream;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use crate::{AcmeChallengeStore, TlsConfigSet};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const IO_WAIT_DEADLINE: Duration = Duration::from_secs(15);
+    const KEYD_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+    const EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL: &str = "refused non-TLS-1.3-CertificateVerify / non-TLS-1.2-ECDHE signing request (anti-oracle guard T2)";
+    const OID_ID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+    const OID_SECP384R1: &str = "1.3.132.0.34";
+    const OID_ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn with_timeout<F, T>(
+        deadline: Duration,
+        label: &str,
+        fut: F,
+    ) -> Result<T, Box<dyn std::error::Error>>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(deadline, fut)
+            .await
+            .map_err(|_| format!("timed out waiting for {label} within {deadline:?}").into())
+    }
+
+    fn create_test_dir_with_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+
+    fn write_test_file_with_mode(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
+        std::fs::write(path, contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+
+    fn assert_p384_cert_der(cert_der: &[u8]) -> TestResult {
+        use x509_parser::prelude::{FromDer as _, X509Certificate};
+
+        let (rem, cert) = X509Certificate::from_der(cert_der)
+            .map_err(|err| format!("failed to parse X.509 cert DER: {err}"))?;
+        assert!(rem.is_empty(), "trailing DER bytes after certificate");
+        let spki = cert.public_key();
+        assert_eq!(
+            spki.algorithm.algorithm.to_id_string(),
+            OID_ID_EC_PUBLIC_KEY
+        );
+        let params = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .ok_or("missing EC named curve parameter in SPKI")?;
+        let curve_oid = params
+            .clone()
+            .oid()
+            .map_err(|err| format!("EC SPKI parameter is not an OID: {err}"))?;
+        assert_eq!(curve_oid.to_id_string(), OID_SECP384R1);
+        assert_eq!(
+            spki.subject_public_key.unused_bits, 0,
+            "certificate SPKI BIT STRING must have zero unused bits"
+        );
+        let pub_bytes = spki.subject_public_key.as_ref();
+        assert_eq!(pub_bytes.len(), 97);
+        assert_eq!(pub_bytes.first(), Some(&0x04_u8));
+        assert_eq!(
+            cert.signature_algorithm.algorithm.to_id_string(),
+            OID_ECDSA_WITH_SHA384
+        );
+        Ok(())
+    }
+
+    async fn shutdown_keyd_checked(mut keyd: RunningKeyd, deadline: Duration) -> TestResult {
+        let signaled = keyd.shutdown_tx.send(true).is_ok();
+        let Ok(join_res) = tokio::time::timeout(deadline, &mut keyd.task).await else {
+            keyd.task.abort();
+            #[cfg(unix)]
+            if let KeydEndpoint::Unix(path) = &keyd.endpoint {
+                remove_existing_unix_socket(path);
+            }
+            return Err(
+                format!("timed out waiting for KeydServer shutdown within {deadline:?}").into(),
+            );
+        };
+        #[cfg(unix)]
+        if let KeydEndpoint::Unix(path) = &keyd.endpoint {
+            remove_existing_unix_socket(path);
+        }
+        join_res.map_err(|err| format!("KeydServer task failed during shutdown: {err}"))?;
+        if !signaled {
+            return Err("KeydServer task exited before shutdown was requested".into());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_split_privilege_keyd_p384_remote_signer(enforced: bool) -> TestResult {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mode_tag = if enforced { "enforced" } else { "compat" };
+        let base_guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "miraserve-keyd-p384-{mode_tag}-{}-{nanos}",
+            std::process::id()
+        )));
+        let base = &base_guard.0;
+        let certs_dir = base.join("certs");
+        let keys_dir = base.join("keys");
+        create_test_dir_with_mode(base, 0o755)?;
+        create_test_dir_with_mode(&certs_dir, 0o755)?;
+        create_test_dir_with_mode(&keys_dir, 0o700)?;
+
+        let domain = "split-p384.example.test";
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()])?;
+        let now = std::time::SystemTime::now();
+        params.not_before = (now - Duration::from_hours(1)).into();
+        params.not_after = (now + Duration::from_hours(24 * 30)).into();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
+        let cert = params.self_signed(&key)?;
+        let cert_pem = cert.pem();
+        let key_pem = key.serialize_pem();
+        let cert_path = certs_dir.join("p384.crt");
+        let key_path = keys_dir.join("p384.key");
+        write_test_file_with_mode(&cert_path, cert_pem.as_bytes(), 0o644)?;
+        crate::write_secret_file(&key_path, key_pem.as_bytes())?;
+
+        let endpoint = KeydEndpoint::LoopbackTcp("127.0.0.1:0".parse()?);
+        let mut keyd_store = KeydKeyStore::new();
+        if enforced {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let ctx = crate::check_keyd_process_identity(
+                    &endpoint,
+                    KeydUnixPeerPolicy::SameUidOnly,
+                    None,
+                    None,
+                )
+                .map_err(|err| {
+                    format!("enforced P-384 keyd process identity check failed: {err:?}")
+                })?;
+                keyd_store
+                    .load_pem_pair_enforced_with_policy(
+                        "split-p384",
+                        vec![domain.to_owned()],
+                        true,
+                        &cert_path,
+                        &key_path,
+                        false,
+                        &ctx,
+                    )
+                    .map_err(|err| format!("enforced P-384 keyd load failed: {err:?}"))?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                return Err(
+                    "enforced keyd storage loader is not supported on this platform".into(),
+                );
+            }
+        } else {
+            keyd_store.load_pem_pair_with_policy(
+                "split-p384",
+                vec![domain.to_owned()],
+                true,
+                &cert_path,
+                &key_path,
+                false,
+            )?;
+        }
+
+        let keyd = with_timeout(
+            IO_WAIT_DEADLINE,
+            "KeydServer::start",
+            KeydServer::start(endpoint, keyd_store, false),
+        )
+        .await??;
+        let secret = keyd
+            .auth_secret()
+            .ok_or("expected LoopbackTcp keyd to generate an auth secret")?;
+        let worker_client = KeydClient::with_auth_secret(keyd.endpoint().clone(), secret)
+            .with_io_timeout(Duration::from_secs(5));
+
+        let client_for_list = worker_client.clone();
+        let list_resp = with_timeout(
+            IO_WAIT_DEADLINE,
+            "keyd ListCerts",
+            tokio::task::spawn_blocking(move || {
+                client_for_list.roundtrip_sync(&KeydRequest::ListCerts)
+            }),
+        )
+        .await???;
+        let KeydResponse::Certs { entries } = list_resp else {
+            return Err("expected KeydResponse::Certs from ListCerts".into());
+        };
+        assert_eq!(entries.len(), 1);
+        let desc = entries
+            .first()
+            .ok_or("expected one P-384 descriptor from ListCerts")?;
+        assert_eq!(desc.key_id, "split-p384");
+        assert_eq!(desc.hosts, vec![domain.to_owned()]);
+        assert!(desc.is_default);
+        assert_eq!(desc.algorithm_u8, u8::from(SignatureAlgorithm::ECDSA));
+        assert_eq!(
+            desc.supported_schemes_u16,
+            vec![u16::from(SignatureScheme::ECDSA_NISTP384_SHA384)],
+            "keyd ListCerts descriptor must advertise exactly [0x0503] for a P-384 key"
+        );
+        assert_eq!(desc.cert_chain_der_b64.len(), 1);
+        let desc_leaf_der = BASE64.decode(
+            desc.cert_chain_der_b64
+                .first()
+                .ok_or("missing cert chain entry in keyd descriptor")?
+                .as_bytes(),
+        )?;
+        assert_eq!(
+            desc_leaf_der,
+            cert.der().as_ref(),
+            "keyd ListCerts descriptor leaf DER must match loaded P-384 certificate"
+        );
+
+        let client_for_load = worker_client.clone();
+        let bundle = with_timeout(
+            IO_WAIT_DEADLINE,
+            "keyd load_remote_certified_keys",
+            tokio::task::spawn_blocking(move || client_for_load.load_remote_certified_keys()),
+        )
+        .await???;
+        assert_eq!(bundle.host_certs.len(), 1);
+        let (host, remote_ck) = bundle
+            .host_certs
+            .first()
+            .ok_or("expected one P-384 remote cert")?;
+        assert_eq!(host, domain);
+        assert_eq!(remote_ck.cert.len(), 1);
+        assert_eq!(
+            remote_ck.cert.first().map(AsRef::as_ref),
+            Some(cert.der().as_ref()),
+            "remote CertifiedKey leaf DER must match loaded P-384 certificate"
+        );
+        assert_eq!(remote_ck.key.algorithm(), SignatureAlgorithm::ECDSA);
+
+        let signer = remote_ck
+            .key
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP384_SHA384])
+            .ok_or("keyd remote signer must accept ECDSA_NISTP384_SHA384 (0x0503)")?;
+        assert_eq!(
+            signer.scheme(),
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            "keyd remote signer must return scheme 0x0503"
+        );
+        let mixed_signer = remote_ck
+            .key
+            .choose_scheme(&[
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ED448,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+            ])
+            .ok_or("keyd remote signer must select 0x0503 from mixed offered schemes")?;
+        assert_eq!(
+            mixed_signer.scheme(),
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            "keyd remote signer must return scheme 0x0503 from mixed offered schemes"
+        );
+        let non_p384_schemes: Vec<SignatureScheme> = (0_u16..=u16::MAX)
+            .filter(|&code| code != u16::from(SignatureScheme::ECDSA_NISTP384_SHA384))
+            .map(SignatureScheme::from)
+            .collect();
+        assert_eq!(
+            non_p384_schemes.len(),
+            usize::from(u16::MAX),
+            "expected all 65,535 non-0x0503 signature scheme codes"
+        );
+        assert!(
+            remote_ck.key.choose_scheme(&non_p384_schemes).is_none(),
+            "keyd remote signer must reject aggregate offer of every signature scheme outside 0x0503"
+        );
+        for &scheme in &non_p384_schemes {
+            assert!(
+                remote_ck.key.choose_scheme(&[scheme]).is_none(),
+                "keyd remote signer must reject unsupported single-element offer {scheme:?} (0x{:04x})",
+                u16::from(scheme)
+            );
+        }
+
+        let worker_resolver = Arc::new(DynamicCertResolver::new(Arc::new(
+            AcmeChallengeStore::new(),
+        )));
+        let client_for_pop = worker_client.clone();
+        let resolver_for_pop = Arc::clone(&worker_resolver);
+        let populated = with_timeout(
+            IO_WAIT_DEADLINE,
+            "keyd populate_resolver",
+            tokio::task::spawn_blocking(move || {
+                client_for_pop.populate_resolver(&resolver_for_pop)
+            }),
+        )
+        .await???;
+        assert_eq!(populated, 2);
+
+        let tls_set = TlsConfigSet::build(worker_resolver, &[Protocol::H2, Protocol::H1])?;
+        let acceptor = TlsAcceptor::from(Arc::clone(&tls_set.tls13_pqc));
+        let listener = with_timeout(
+            IO_WAIT_DEADLINE,
+            "keyd TLS test listener bind",
+            TcpListener::bind("127.0.0.1:0"),
+        )
+        .await??;
+        let addr = listener.local_addr()?;
+
+        let mut srv_task = tokio::spawn(async move {
+            tokio::time::timeout(IO_WAIT_DEADLINE, async move {
+                let (tcp, _) = listener.accept().await?;
+                let mut tls = acceptor.accept(tcp).await?;
+                tls.write_all(b"p384-keyd-ok").await?;
+                tls.shutdown().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out in keyd TLS test server within {IO_WAIT_DEADLINE:?}"),
+                )
+            })?
+        });
+
+        let mut roots = RootCertStore::empty();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<_, _>>()?;
+        let (added, _) = roots.add_parsable_certificates(certs);
+        assert_eq!(added, 1);
+
+        let client_cfg = ClientConfig::builder_with_provider(build_crypto_provider(true))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let exchange_res = tokio::time::timeout(IO_WAIT_DEADLINE, async {
+            let tcp = TcpStream::connect(addr).await?;
+            let mut client_tls = connector
+                .connect(ServerName::try_from(domain)?, tcp)
+                .await?;
+            let version = client_tls
+                .get_ref()
+                .1
+                .protocol_version()
+                .ok_or("missing negotiated TLS protocol version")?;
+            let leaf_der = client_tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or("missing peer certificate")?
+                .as_ref()
+                .to_vec();
+            let mut reply = Vec::new();
+            client_tls.read_to_end(&mut reply).await?;
+            (&mut srv_task).await??;
+            Ok::<(rustls::ProtocolVersion, Vec<u8>, Vec<u8>), Box<dyn std::error::Error>>((
+                version, leaf_der, reply,
+            ))
+        })
+        .await;
+        let (version, leaf_der, reply) = match exchange_res {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(err)) => {
+                srv_task.abort();
+                return Err(err);
+            }
+            Err(_) => {
+                srv_task.abort();
+                return Err(format!(
+                    "timed out during keyd P-384 TLS exchange within {IO_WAIT_DEADLINE:?}"
+                )
+                .into());
+            }
+        };
+
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(
+            leaf_der,
+            cert.der().as_ref(),
+            "keyd TLS 1.3 handshake must serve the exact loaded P-384 leaf DER"
+        );
+        assert_p384_cert_der(&leaf_der)?;
+        assert_eq!(reply, b"p384-keyd-ok");
+        assert_eq!(keyd.signatures_served(), 1);
+
+        // Non-handshake signing request must be rejected with keyd's anti-oracle refusal reason.
+        let client_for_sig = worker_client.clone();
+        let rejected = with_timeout(
+            IO_WAIT_DEADLINE,
+            "keyd non-handshake request_signature",
+            tokio::task::spawn_blocking(move || {
+                client_for_sig.request_signature(
+                    "split-p384",
+                    SignatureScheme::ECDSA_NISTP384_SHA384,
+                    b"non-handshake-signing-request",
+                )
+            }),
+        )
+        .await??;
+        match rejected {
+            Err(TlsError::KeyLoad(msg)) if msg == EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL => {}
+            Err(other) => {
+                return Err(format!(
+                    "expected keyd non-handshake signing refusal '{EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL}', got: {other}"
+                )
+                .into());
+            }
+            Ok(_) => {
+                return Err(
+                    "keyd must reject arbitrary non-handshake signing requests for P-384".into(),
+                );
+            }
+        }
+        assert_eq!(keyd.signatures_served(), 1);
+
+        shutdown_keyd_checked(keyd, IO_WAIT_DEADLINE).await?;
+        drop(base_guard);
+        Ok(())
+    }
+
+    struct BoundedRuntimeGuard {
+        runtime: Option<tokio::runtime::Runtime>,
+        timeout: Duration,
+    }
+
+    impl Drop for BoundedRuntimeGuard {
+        fn drop(&mut self) {
+            if let Some(rt) = self.runtime.take() {
+                rt.shutdown_timeout(self.timeout);
+            }
+        }
+    }
+
+    fn shutdown_owned_runtime_confirmed(
+        rt: tokio::runtime::Runtime,
+        timeout: Duration,
+    ) -> TestResult {
+        let (rt_tx, rt_rx) = std::sync::mpsc::channel::<tokio::runtime::Runtime>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = match std::thread::Builder::new()
+            .name("keyd-rt-shutdown".to_owned())
+            .spawn(move || {
+                if let Ok(rt) = rt_rx.recv_timeout(timeout) {
+                    drop(rt);
+                    let _ = done_tx.send(());
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                rt.shutdown_timeout(timeout);
+                return Err(
+                    format!("failed to spawn runtime shutdown helper thread: {err}").into(),
+                );
+            }
+        };
+        if let Err(err) = rt_tx.send(rt) {
+            err.0.shutdown_timeout(timeout);
+            drop(handle);
+            return Err("failed to transfer runtime to shutdown helper thread".into());
+        }
+        let outcome = match done_rx.recv_timeout(timeout) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "keyd test Tokio runtime did not complete full shutdown within {timeout:?}"
+            )
+            .into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(
+                "keyd test Tokio runtime shutdown thread disconnected before completing shutdown"
+                    .into(),
+            ),
+        };
+        drop(handle);
+        outcome
+    }
+
+    fn run_split_privilege_keyd_p384_remote_signer_on_owned_runtime(enforced: bool) -> TestResult {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let mut guard = BoundedRuntimeGuard {
+            runtime: Some(rt),
+            timeout: KEYD_RUNTIME_SHUTDOWN_TIMEOUT,
+        };
+        let res = match guard.runtime.as_ref() {
+            Some(rt) => rt.block_on(run_split_privilege_keyd_p384_remote_signer(enforced)),
+            None => return Err("keyd test runtime missing".into()),
+        };
+        if res.is_ok() {
+            let rt = guard
+                .runtime
+                .take()
+                .ok_or("keyd test runtime missing before shutdown")?;
+            shutdown_owned_runtime_confirmed(rt, KEYD_RUNTIME_SHUTDOWN_TIMEOUT)?;
+        }
+        res
+    }
+
+    /// Compatibility-loader P-384 remote signer test: runs on every platform (including Linux
+    /// root) and exercises `KeydKeyStore::load_pem_pair_with_policy` directly.
+    #[test]
+    fn split_privilege_keyd_p384_compat_remote_signer_advertises_0503_and_rejects_non_handshake()
+    -> TestResult {
+        run_split_privilege_keyd_p384_remote_signer_on_owned_runtime(false)
+    }
+
+    /// Enforced-loader P-384 remote signer test: requires `check_keyd_process_identity` and
+    /// `KeydKeyStore::load_pem_pair_enforced_with_policy` to succeed with no compatibility
+    /// fallback.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "requires non-root user and trusted local-FS root outside /tmp on Linux; run with: docker run --rm --tmpfs /work:rw,mode=0755,uid=1000 -v \"$PWD:/src:ro\" -v miraserve-linux-target:/target -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -e TMPDIR=/work -w /src rust:1-bookworm bash -c 'BIN=$(cargo test -p miraserve-tls --lib --no-run --locked --message-format=json | sed -n \"s/.*\\\"executable\\\":\\\"\\([^\\\"]*miraserve_tls[^\\\"]*\\)\\\".*/\\1/p\" | tail -n1) && test -n \"$BIN\" && setpriv --reuid=1000 --regid=1000 --clear-groups -- \"$BIN\" --ignored --nocapture keyd::p384_keyd_tests::split_privilege_keyd_p384_enforced_remote_signer_advertises_0503_and_rejects_non_handshake'"
+    )]
+    #[test]
+    fn split_privilege_keyd_p384_enforced_remote_signer_advertises_0503_and_rejects_non_handshake()
+    -> TestResult {
+        run_split_privilege_keyd_p384_remote_signer_on_owned_runtime(true)
+    }
+}

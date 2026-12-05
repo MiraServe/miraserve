@@ -26,6 +26,13 @@ pub(crate) const CLI_ECDSA_P256_CERT_DER_B64: &str = "MIIBgzCCASqgAwIBAgIUD0Abs0
 #[cfg(unix)]
 pub(crate) const CLI_ECDSA_P256_KEY_DER_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSK+9M8sMbgsglfaRabp3DLBbiCGsP+wtjarMvemRt5mhRANCAATTO6r5r8H3thhKMqLC24v0S1tVPTILibXo7nzpEZpxj+RxOyIXuczHr896wLiLXpaTp+sDR18HTxeeOWdbvKrQ";
 
+/// ECDSA P-384 leaf certificate (`p384.example.test`, `localhost`), DER base64.
+#[cfg(unix)]
+pub(crate) const SITE_ECDSA_P384_CERT_DER_B64: &str = "MIIBzjCCAVWgAwIBAgIUHz/rsIWdNGduxE6rffaKM+X0PB0wCgYIKoZIzj0EAwMwHDEaMBgGA1UEAwwRcDM4NC5leGFtcGxlLnRlc3QwHhcNMjYxMjA0MjMzOTM1WhcNNDYxMTI5MjMzOTM1WjAcMRowGAYDVQQDDBFwMzg0LmV4YW1wbGUudGVzdDB2MBAGByqGSM49AgEGBSuBBAAiA2IABFV+yfi+hz5GiUyQobaG8WTKPfVWRXLhbx34XgOOuV7rQXqvnTmk+KM9NX7+Dt/Ll++0Rc6BtSUtck9Mz16F8eBuhSmYtjL45VleeUIW26SyYkbpOLqc1SVRxiqkxJW13qNYMFYwJwYDVR0RBCAwHoIRcDM4NC5leGFtcGxlLnRlc3SCCWxvY2FsaG9zdDAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAwNnADBkAjB0vZSEAg5WlQS321M20Se0+LfUZQtEsD58HX1nmtPRaXpn8bDAQGQfcAvdlplD9J0CMAOdBdwLK922hAtm5AKHLGBvDwpqLMADbOagLAP9U7yxvI0aQnErzqwKV0rqHRc/Rw==";
+/// ECDSA P-384 PKCS#8 private key matching [`SITE_ECDSA_P384_CERT_DER_B64`], DER base64.
+#[cfg(unix)]
+pub(crate) const SITE_ECDSA_P384_KEY_DER_B64: &str = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDDwF+wfsh5HVMpCQKruEJomGJMmCYsmAgddxvjpKWw1afRyQNzMW2ut6/IeIT6UtpihZANiAARVfsn4voc+RolMkKG2hvFkyj31VkVy4W8d+F4Djrle60F6r505pPijPTV+/g7fy5fvtEXOgbUlLXJPTM9ehfHgboUpmLYy+OVZXnlCFtuksmJG6Ti6nNUlUcYqpMSVtd4=";
+
 /// Wraps a base64 DER string into standard 64-column PEM text.
 #[must_use]
 pub(crate) fn wrap_pem(label: &str, der_b64: &str) -> String {

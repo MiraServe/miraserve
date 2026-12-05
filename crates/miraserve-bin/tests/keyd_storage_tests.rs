@@ -32,6 +32,8 @@ use common::keyd_fixtures::{
     SERVER_ECDSA_P256_CERT_DER_B64, SERVER_ECDSA_P256_KEY_DER_B64, SITE_ED25519_CERT_DER_B64,
     SITE_ED25519_KEY_DER_B64, SITE_RSA_TLS12_CERT_DER_B64, SITE_RSA_TLS12_KEY_DER_B64, write_pair,
 };
+#[cfg(unix)]
+use common::keyd_fixtures::{SITE_ECDSA_P384_CERT_DER_B64, SITE_ECDSA_P384_KEY_DER_B64};
 use kdl_test_util::kdl_escape_path;
 #[cfg(unix)]
 use miraserve_tls::KeydCertDescriptor;
@@ -1895,6 +1897,9 @@ impl SigningKey for SlotSigningKey {
 }
 
 #[cfg(unix)]
+const EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL: &str = "refused non-TLS-1.3-CertificateVerify / non-TLS-1.2-ECDHE signing request (anti-oracle guard T2)";
+
+#[cfg(unix)]
 fn verify_slot_signatures(
     sock: &Path,
     desc: &KeydCertDescriptor,
@@ -1941,6 +1946,7 @@ fn verify_slot_signatures(
                 s,
                 SignatureScheme::RSA_PKCS1_SHA256
                     | SignatureScheme::ECDSA_NISTP256_SHA256
+                    | SignatureScheme::ECDSA_NISTP384_SHA384
                     | SignatureScheme::ED25519
                     | SignatureScheme::RSA_PSS_SHA256
             )
@@ -1952,11 +1958,20 @@ fn verify_slot_signatures(
             .map_err(|e| format!("TLS 1.2 handshake failed for '{}': {e}", desc.key_id))?;
     } else {
         let res12 = raw_sign_rpc(sock, &desc.key_id, tls12_scheme, &msg12)?;
-        if res12.is_ok() {
-            return Err(format!(
-                "expected TLS 1.2 sign refusal for TLS 1.3-only slot '{}'",
-                desc.key_id
-            ));
+        match res12 {
+            Err(ref msg) if msg == EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL => {}
+            Err(other) => {
+                return Err(format!(
+                    "expected TLS 1.2 sign refusal '{EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL}' for TLS 1.3-only slot '{}', got: {other:?}",
+                    desc.key_id
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "expected TLS 1.2 sign refusal for TLS 1.3-only slot '{}'",
+                    desc.key_id
+                ));
+            }
         }
     }
     Ok(())
@@ -4650,6 +4665,243 @@ fn keyd_enforce_live_daemon_serves_tls13_and_emits_summary() -> TestResult {
     assert_eq!(summary.get("mode").and_then(Value::as_str), Some("enforce"));
     assert_eq!(summary.get("slots").and_then(Value::as_u64), Some(1));
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_live_p384_keyd_daemon_test(storage_mode: &str) -> TestResult {
+    let temp_parent = std::env::temp_dir();
+    let enforce = storage_mode == "enforce";
+    if enforce {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Err(reason) = host_enforce_fixture_check(&temp_parent) {
+            return Err(format!(
+                "cannot run live enforce P-384 daemon fixture on this host: {reason}"
+            )
+            .into());
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err("enforced keyd storage mode is not supported on this platform".into());
+    }
+    let tmp = TempDir::new(&format!("{storage_mode}-p384")).map_err(|err| {
+        format!(
+            "cannot create live {storage_mode} P-384 daemon fixture in '{}': {err}",
+            temp_parent.display()
+        )
+    })?;
+    let base = tmp.path();
+    let certs = base.join("certs");
+    let keys = base.join("keys");
+    let sock_dir = base.join("sock");
+    for d in [&certs, &keys, &sock_dir] {
+        fs::create_dir_all(d)?;
+        set_mode(d, 0o755)?;
+    }
+    set_mode(&keys, 0o700)?;
+    let cert = certs.join("p384.crt");
+    let key = keys.join("p384.key");
+    let expected_leaf_der = b64_decode(SITE_ECDSA_P384_CERT_DER_B64)?;
+    write_pair(
+        &cert,
+        &key,
+        SITE_ECDSA_P384_CERT_DER_B64,
+        SITE_ECDSA_P384_KEY_DER_B64,
+    )?;
+    let sock = sock_dir.join("keyd.sock");
+    let _ = fs::remove_file(&sock);
+
+    // 1. Run `miraserve keyd --key-storage <mode>` directly with the P-384 pair, check that
+    //    `ListCerts` advertises `[0x0503]`, verify TLS 1.3 handshake + TLS 1.2 refusal via
+    //    `verify_slot_signatures`, and confirm a non-handshake signing request is rejected.
+    let mut cmd = Command::new(candidate_bin());
+    cmd.current_dir(base)
+        .args([
+            "keyd",
+            "--key-storage",
+            storage_mode,
+            "--socket",
+            &sock.to_string_lossy(),
+            "--cert",
+            &cert.to_string_lossy(),
+            "--key",
+            &key.to_string_lossy(),
+        ])
+        .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("MIRASERVE_KEYD_AUTH_SECRET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut proc = KeydProcess::spawn(&mut cmd, &format!("miraserve keyd {storage_mode} p384"))?;
+    let ready_timeout = Duration::from_secs(10);
+    let ready_deadline = Instant::now() + ready_timeout;
+    proc.wait_ready(&sock, ready_deadline, ready_timeout)?;
+    let frame = raw_unix_keyd_roundtrip_until(&sock, br#"{"op":"list_certs"}"#, ready_deadline)?;
+    let descriptors = parse_list_certs_frame(&frame)?;
+    assert_eq!(descriptors.len(), 1);
+    let desc = descriptors
+        .first()
+        .ok_or("expected one P-384 descriptor from ListCerts")?;
+    assert_eq!(desc.key_id, "cli-default");
+    assert_eq!(desc.algorithm_u8, u8::from(SignatureAlgorithm::ECDSA));
+    assert_eq!(
+        desc.supported_schemes_u16,
+        vec![u16::from(SignatureScheme::ECDSA_NISTP384_SHA384)],
+        "P-384 keyd slot must advertise only [0x0503]"
+    );
+    assert_eq!(desc.cert_chain_der_b64.len(), 1);
+    let desc_leaf_der = b64_decode(
+        desc.cert_chain_der_b64
+            .first()
+            .ok_or("missing CLI P-384 descriptor certificate")?,
+    )?;
+    assert_eq!(
+        desc_leaf_der, expected_leaf_der,
+        "CLI keyd descriptor leaf DER must match SITE_ECDSA_P384_CERT_DER_B64"
+    );
+
+    verify_slot_signatures(&sock, desc, false)?;
+
+    let non_handshake = raw_sign_rpc(
+        &sock,
+        &desc.key_id,
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        b"arbitrary non-handshake payload",
+    )?;
+    match non_handshake {
+        Err(ref msg) if msg == EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL => {}
+        Err(other) => {
+            return Err(format!(
+                "expected keyd non-handshake signing refusal '{EXPECTED_KEYD_NON_HANDSHAKE_REFUSAL}' for P-384, got: {other:?}"
+            )
+            .into());
+        }
+        Ok(_) => {
+            return Err("keyd must reject a non-handshake signing request for P-384".into());
+        }
+    }
+
+    proc.send_sigterm()?;
+    let out = proc.wait_with_timeout(Duration::from_secs(10))?;
+    assert_eq!(out.status.code(), Some(0));
+    match fs::symlink_metadata(&sock) {
+        Ok(_) => {
+            return Err(format!(
+                "socket '{}' remained on disk after clean shutdown",
+                sock.display()
+            )
+            .into());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect socket '{}' after shutdown: {err}",
+                sock.display()
+            )
+            .into());
+        }
+    }
+    if enforce {
+        let stderr_text = String::from_utf8(out.stderr)?;
+        assert_eq!(
+            stderr_text,
+            "INFO key_storage_enforced mode=\"enforce\" socket_policy=\"unix_same_uid_only\" worker_uid_comparison=\"not_known\" slots=1\n"
+        );
+    }
+
+    // 2. Also verify a KDL config enabling TLS 1.2 compatibility with the same P-384 pair.
+    let webroot = base.join("public");
+    fs::create_dir_all(&webroot)?;
+    let kdl_path = base.join("p384-compat.kdl");
+    let kdl = format!(
+        r#"server {{
+    listen "127.0.0.1:8443" protocols="h2,h1"
+    tls {{
+        min-version "1.2"
+        key-isolation "split-daemon"
+        keyd-socket "{}"
+        cert "{}"
+        key "{}"
+    }}
+}}
+site "p384.example.test" {{
+    root "{}"
+}}
+"#,
+        kdl_escape_path(&sock),
+        kdl_escape_path(&cert),
+        kdl_escape_path(&key),
+        kdl_escape_path(&webroot),
+    );
+    fs::write(&kdl_path, kdl)?;
+
+    let compat_res = run_keyd_daemon_case(
+        &candidate_bin(),
+        base,
+        &sock,
+        &[
+            "keyd".into(),
+            "--key-storage".into(),
+            storage_mode.to_owned(),
+            "--socket".into(),
+            sock.to_string_lossy().into_owned(),
+            "--config".into(),
+            kdl_path.to_string_lossy().into_owned(),
+        ],
+        &[],
+        &[],
+        &[("server-default", true)],
+    )?;
+    assert_eq!(compat_res.exit_code, Some(0));
+    assert_eq!(compat_res.descriptors.len(), 1);
+    let compat_desc = compat_res
+        .descriptors
+        .first()
+        .ok_or("expected server-default slot in KDL compat ListCerts")?;
+    assert_eq!(compat_desc.key_id, "server-default");
+    assert_eq!(
+        compat_desc.algorithm_u8,
+        u8::from(SignatureAlgorithm::ECDSA)
+    );
+    assert_eq!(
+        compat_desc.supported_schemes_u16,
+        vec![u16::from(SignatureScheme::ECDSA_NISTP384_SHA384)]
+    );
+    assert_eq!(compat_desc.cert_chain_der_b64.len(), 1);
+    let compat_leaf_der = b64_decode(
+        compat_desc
+            .cert_chain_der_b64
+            .first()
+            .ok_or("missing KDL P-384 descriptor certificate")?,
+    )?;
+    assert_eq!(
+        compat_leaf_der, expected_leaf_der,
+        "KDL keyd descriptor leaf DER must match SITE_ECDSA_P384_CERT_DER_B64"
+    );
+    if enforce {
+        let compat_stderr = String::from_utf8(compat_res.stderr_raw)?;
+        assert_eq!(
+            compat_stderr,
+            "INFO key_storage_enforced mode=\"enforce\" socket_policy=\"unix_same_uid_only\" worker_uid_comparison=\"not_known\" slots=1\n"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn keyd_compat_live_daemon_p384_advertises_0503_and_rejects_non_handshake() -> TestResult {
+    run_live_p384_keyd_daemon_test("compat")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires non-root user and trusted local-FS root outside /tmp on Linux; run with: docker run --rm --tmpfs /work:rw,mode=0755,uid=1000 -v \"$PWD:/src:ro\" -v miraserve-linux-target:/target -e CARGO_TARGET_DIR=/target -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -e TMPDIR=/work -w /src rust:1-bookworm bash -c 'BIN=$(cargo test -p miraserve-bin --test keyd_storage_tests --no-run --locked --message-format=json | sed -n \"s/.*\\\"executable\\\":\\\"\\([^\\\"]*keyd_storage_tests[^\\\"]*\\)\\\".*/\\1/p\" | tail -n1) && test -n \"$BIN\" && setpriv --reuid=1000 --regid=1000 --clear-groups -- \"$BIN\" --ignored --nocapture keyd_enforce_live_daemon_p384_advertises_0503_and_rejects_non_handshake'"
+)]
+#[test]
+fn keyd_enforce_live_daemon_p384_advertises_0503_and_rejects_non_handshake() -> TestResult {
+    run_live_p384_keyd_daemon_test("enforce")
 }
 
 #[cfg(target_os = "linux")]
