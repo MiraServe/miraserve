@@ -4290,10 +4290,20 @@ fn check_dump_normalized_examples_byte_identical_to_v012() -> TestResult {
     let dev_www = {
         let raw_dev_www = repo_root.join("examples").join("www");
         let raw_dev_www_str = raw_dev_www.to_string_lossy();
-        let clean_dev_www = if let Some(unc) = raw_dev_www_str.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else if let Some(stripped) = raw_dev_www_str.strip_prefix(r"\\?\") {
-            stripped.to_owned()
+        let clean_dev_www = if let Some(rest) = raw_dev_www_str.strip_prefix(r"\\?\") {
+            if rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+            {
+                format!("//{}", rest.get(4..).unwrap_or("").replace('\\', "/"))
+            } else {
+                rest.to_owned()
+            }
+        } else if let Some(unc) = raw_dev_www_str
+            .strip_prefix(r"\\")
+            .filter(|s| !s.starts_with(r".\"))
+        {
+            format!("//{}", unc.replace('\\', "/"))
         } else {
             raw_dev_www_str.into_owned()
         };
