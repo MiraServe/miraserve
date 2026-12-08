@@ -4,6 +4,7 @@
 
 mod basic_auth;
 mod buffered;
+pub mod deny_list;
 mod h2_intask;
 mod h2_stall;
 mod h3_quic;
@@ -49,6 +50,14 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 pub use basic_auth::users_file_alias_problem;
+pub use deny_list::{
+    CompiledDenyList, CompiledDenyLists, CompiledNamedDenyList, DenyListLoadError,
+    DenyListLoadOutcome, DenyListParseError, DenyListRefReport, DenyListScope,
+    DenyListShortPrefixWarning, MAX_DENY_LIST_AGGREGATE_BYTES, MAX_DENY_LIST_DISTINCT_FILES,
+    MAX_DENY_LIST_EXEMPT_ENTRIES, MAX_DENY_LIST_FILE_BYTES, MAX_DENY_LIST_TOTAL_ENTRIES,
+    ParentGrantCheck, ShortPrefixSummary, deny_list_refs_without_fs, load_deny_lists,
+    load_deny_lists_with_grant_check, load_deny_lists_with_limits,
+};
 pub use h2_intask::{H2ExecMode, H2ExecSelection, select_h2_exec_mode};
 #[cfg(any(test, feature = "test-h2-hooks"))]
 #[doc(hidden)]
@@ -56,7 +65,10 @@ pub use h2_intask::{
     TestH2ExecOverrideGuard, test_h2_exec_override_guard, test_h2_exec_stream_counts,
     test_h2_handoff_mismatch_count, test_h2_upgrade_tasks_spawned,
 };
-pub use h3_server::{serve_h3_connection, serve_h3_connection_with_control};
+pub use h3_server::{
+    handle_h3_request, mark_peer_migrated_if_changed, serve_h3_connection,
+    serve_h3_connection_with_control,
+};
 pub use miraserve_ai::AgentKeyRegistry as BotAuthKeyRegistry;
 #[cfg(feature = "test-h2-hooks")]
 #[doc(hidden)]
@@ -89,9 +101,14 @@ pub use pages::{
     generate_csp_nonce, generate_request_id, negotiate_format, render_error_response,
     render_welcome_response,
 };
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+pub use pages::{
+    test_rate_limit_site_page_selection_calls, test_reset_rate_limit_site_page_selection_calls,
+};
 pub use router::{
     CompiledRouter, CredentialSources, OfflineSite, configured_credential_paths,
-    serve_https_redirect,
+    serve_https_redirect, serve_https_redirect_with_telemetry,
 };
 #[cfg(any(test, feature = "test-h2-hooks"))]
 #[doc(hidden)]
@@ -292,6 +309,9 @@ pub enum HttpError {
     /// Request or response streaming body error.
     #[error("HTTP body error: {0}")]
     Body(String),
+    /// Deny-list or exempt file failed loading, validation, or budget checks (`E317`-`E321`).
+    #[error("{0}")]
+    DenyList(Box<crate::deny_list::DenyListLoadError>),
 }
 
 pub(crate) fn map_body_guard_error(err: miraserve_security::BodyGuardError) -> HttpError {
@@ -782,10 +802,20 @@ impl HttpEngine {
         self.router.load().has_static_work()
     }
 
+    #[cfg(test)]
     pub(crate) fn classify_h2_stream_exec<B>(&self, req: &Request<B>) -> h2_intask::StreamExec {
         self.router
             .load()
             .classify_h2_stream_exec(req, &self.acme_challenges)
+    }
+
+    pub(crate) fn classify_h2_stream_exec_carrying<B>(
+        &self,
+        req: &mut Request<B>,
+    ) -> h2_intask::StreamExec {
+        self.router
+            .load()
+            .classify_h2_stream_exec_carrying(req, &self.acme_challenges)
     }
 
     #[cfg(test)]
@@ -1011,7 +1041,7 @@ impl HttpEngine {
         conn_writer: Option<Arc<ConnWriteTracker>>,
         with_transport_outcome: bool,
     ) -> Response<AccessLogBody> {
-        let (proto, log_method, log_strings, effective_client_ip) = {
+        let (proto, log_method, mut log_strings, effective_client_ip) = {
             let Some(req) = req_slot.as_ref() else {
                 let record = AccessLogRecord {
                     started,
@@ -1031,6 +1061,7 @@ impl HttpEngine {
                     client_ip: IpText::from_opt(ctx.client_ip),
                     peer_ip: IpText::from_opt(ctx.client_ip),
                     redacted: settings.redact_logs,
+                    deny: None,
                     log_tag: None,
                 };
                 let mut resp = Response::new(AccessLogBody {
@@ -1105,7 +1136,7 @@ impl HttpEngine {
             (proto, log_method, log_strings, effective_client_ip)
         };
         let request_id = pages::generate_request_id_inline();
-        let (resp, log_tag) = router
+        let (resp, log_tag, deny_outcome) = router
             .dispatch_with_request_id(
                 req_slot,
                 ctx,
@@ -1131,11 +1162,23 @@ impl HttpEngine {
         let status_u16 = resp.status().as_u16();
         let stream_eof = http_body::Body::is_end_stream(resp.body());
         let record_telemetry = conn_writer.is_none().then(|| Arc::clone(&self.telemetry));
+        // A6: every deny record carries the strict policy address from the deciding router
+        // snapshot; non-deny lines keep the resolved effective address unchanged.
+        // Finding #12: Welcome denials carry the validated host (empty for hostless HTTP/1.0).
+        let (deny_reason, logged_client_ip) = match deny_outcome {
+            Some(outcome) => {
+                if let Some(validated_host) = outcome.validated_host.as_deref() {
+                    log_strings = log_strings.with_validated_host(validated_host);
+                }
+                (Some(outcome.cause), outcome.policy_ip)
+            }
+            None => (None, effective_client_ip),
+        };
         let peer_ip = IpText::from_opt(ctx.client_ip);
-        let client_ip = if effective_client_ip == ctx.client_ip {
+        let client_ip = if logged_client_ip == ctx.client_ip {
             peer_ip
         } else {
-            IpText::from_opt(effective_client_ip)
+            IpText::from_opt(logged_client_ip)
         };
         let access_record = AccessLogRecord {
             started,
@@ -1149,6 +1192,7 @@ impl HttpEngine {
             client_ip,
             peer_ip,
             redacted: settings.redact_logs,
+            deny: deny_reason,
             log_tag,
         };
         // The outcome is allocated here, after dispatch and inside the measured interval, where
@@ -1168,19 +1212,71 @@ impl HttpEngine {
         Response::from_parts(parts, tracked)
     }
 
+    /// Builds the ordinary access-log record for a redirect-branch deny-list refusal (§4.2).
+    #[allow(clippy::too_many_arguments)]
+    fn build_redirect_deny_record<B>(
+        req: &Request<B>,
+        deny_info: router::RedirectDenyInfo,
+        started: Instant,
+        request_id: pages::RequestId,
+        status: u16,
+        peer_ip: Option<IpAddr>,
+        redact_logs: bool,
+        telemetry: Option<Arc<TelemetryRegistry>>,
+    ) -> AccessLogRecord {
+        let proto = match req.version() {
+            Version::HTTP_3 => "h3",
+            Version::HTTP_2 => "h2",
+            _ => "h1",
+        };
+        let raw_target = req
+            .uri()
+            .path_and_query()
+            .map_or_else(|| req.uri().path(), http::uri::PathAndQuery::as_str);
+        let raw_referer = req
+            .headers()
+            .get(http::header::REFERER)
+            .and_then(|v| v.to_str().ok());
+        let raw_ua = req
+            .headers()
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok());
+        let strings = AccessLogStrings::from_raw_parts(
+            Some(deny_info.validated_host.as_str()),
+            raw_target,
+            raw_ua,
+            raw_referer,
+            redact_logs,
+        );
+        AccessLogRecord {
+            started,
+            telemetry,
+            request_id,
+            proto,
+            scheme: "http",
+            method: req.method().clone(),
+            strings,
+            status,
+            client_ip: IpText::from_opt(deny_info.policy_ip),
+            peer_ip: IpText::from_opt(peer_ip),
+            redacted: redact_logs,
+            deny: Some(deny_info.cause),
+            log_tag: None,
+        }
+    }
+
     /// Handles a request received on a plaintext `redirect-https=true` listener.
     #[must_use]
     pub fn handle_redirect(&self, req: &Request<HttpBody>) -> Response<HttpBody> {
         let router = self.router.load();
         let settings = self.settings.load();
-        let request_id = pages::generate_request_id_inline();
-        router::serve_https_redirect_with_request_id(
+        router::serve_https_redirect_with_telemetry(
             req,
             settings.https_redirect_port,
             &settings.limits,
             &router,
             &self.acme_challenges,
-            request_id.as_str(),
+            &self.telemetry,
         )
     }
 
@@ -1251,18 +1347,50 @@ impl HttpEngine {
                 return (resp, None);
             }
         }
+        let redirect_started = router.server_lists_active().then(Instant::now);
         let request_id = pages::generate_request_id_inline();
         let resp = if let Some(req_ref) = req_slot.as_ref() {
-            router::serve_https_redirect_with_request_id_async(
+            let (resp, deny_info) = router::serve_https_redirect_with_request_id_async(
                 req_ref,
                 settings.https_redirect_port,
                 &settings.limits,
                 &router,
                 &self.acme_challenges,
                 request_id.as_str(),
+                ctx.client_ip,
+                Some(&self.telemetry),
             )
-            .await
-            .map(HyperResponseBody::Plain)
+            .await;
+            if let Some(deny_info) = deny_info {
+                let status_u16 = resp.status().as_u16();
+                let stream_eof = http_body::Body::is_end_stream(resp.body());
+                let record_telemetry = conn_writer.is_none().then(|| Arc::clone(&self.telemetry));
+                let access_record = Self::build_redirect_deny_record(
+                    req_ref,
+                    deny_info,
+                    redirect_started.unwrap_or_else(Instant::now),
+                    request_id,
+                    status_u16,
+                    ctx.client_ip,
+                    settings.redact_logs,
+                    record_telemetry,
+                );
+                let transport_outcome = with_transport_outcome.then(TransportOutcome::new);
+                let (parts, body) = resp.into_parts();
+                let tracked = AccessLogBody {
+                    inner: body,
+                    bytes_sent: 0,
+                    stream_eof,
+                    body_errored: false,
+                    conn_writer: conn_writer.map(Arc::clone),
+                    transport_outcome,
+                    idle_state: None,
+                    record: Some(access_record),
+                };
+                Response::from_parts(parts, HyperResponseBody::Direct(tracked))
+            } else {
+                resp.map(|b| HyperResponseBody::Plain(b.into_http_body()))
+            }
         } else {
             let mut r = Response::new(HyperResponseBody::Plain(empty_http_body()));
             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
@@ -1415,7 +1543,7 @@ impl HttpEngine {
             redirect_only,
         });
 
-        let svc = service_fn(move |req: Request<Incoming>| {
+        let svc = service_fn(move |mut req: Request<Incoming>| {
             if !first_req_seen_svc.load(Ordering::Relaxed) {
                 first_req_seen_svc.store(true, Ordering::Release);
             }
@@ -1427,7 +1555,9 @@ impl HttpEngine {
                     } else if conn_shared.redirect_only {
                         h2_intask::StreamExec::InTask
                     } else {
-                        conn_shared.engine.classify_h2_stream_exec(&req)
+                        conn_shared
+                            .engine
+                            .classify_h2_stream_exec_carrying(&mut req)
                     };
                     handoff.set(decision);
                 }
@@ -1928,6 +2058,7 @@ impl offload_queue::OffloadLogItem for OffloadAccessLogItem {
             Self::TracingRecord { record, .. } => record
                 .strings
                 .len()
+                .saturating_add(record.deny.as_ref().map_or(0, |d| d.as_str().len()))
                 .saturating_add(record.log_tag.as_deref().map_or(0, str::len))
                 .saturating_add(256),
         }
@@ -2375,6 +2506,81 @@ impl AccessLogStrings {
         }
     }
 
+    /// Replaces the logged host field with a validated, port-stripped host while preserving the
+    /// already-escaped target, user-agent, and referer slices.
+    fn with_validated_host(&self, validated_host: &str) -> Self {
+        let host_cow = escape_log_controls_cow(validated_host);
+        let host_slice = if host_cow.len() > 255 {
+            let mut cut = 255;
+            while !host_cow.is_char_boundary(cut) {
+                cut = cut.saturating_sub(1);
+            }
+            host_cow.get(..cut).unwrap_or("")
+        } else {
+            host_cow.as_ref()
+        };
+        let target = self.target();
+        let ua = self.user_agent();
+        let referer = self.referer();
+        let host_len = host_slice.len();
+        let target_len = target.len();
+        let ua_len = ua.len();
+        let referer_len = referer.len();
+        let total_len = host_len
+            .saturating_add(target_len)
+            .saturating_add(ua_len)
+            .saturating_add(referer_len);
+        if total_len <= ACCESS_LOG_INLINE_CAP
+            && let (Ok(host_end), Ok(target_end), Ok(ua_end), Ok(len)) = (
+                u8::try_from(host_len),
+                u8::try_from(host_len + target_len),
+                u8::try_from(host_len + target_len + ua_len),
+                u8::try_from(total_len),
+            )
+        {
+            let mut buf = [0_u8; ACCESS_LOG_INLINE_CAP];
+            let h_end = usize::from(host_end);
+            let t_end = usize::from(target_end);
+            let u_end = usize::from(ua_end);
+            let total = usize::from(len);
+            if let Some(dst) = buf.get_mut(..h_end) {
+                dst.copy_from_slice(host_slice.as_bytes());
+                dst.make_ascii_lowercase();
+            }
+            if let Some(dst) = buf.get_mut(h_end..t_end) {
+                dst.copy_from_slice(target.as_bytes());
+            }
+            if let Some(dst) = buf.get_mut(t_end..u_end) {
+                dst.copy_from_slice(ua.as_bytes());
+            }
+            if let Some(dst) = buf.get_mut(u_end..total) {
+                dst.copy_from_slice(referer.as_bytes());
+            }
+            return Self::Inline {
+                buf,
+                host_end,
+                target_end,
+                ua_end,
+                len,
+            };
+        }
+        let mut buf = String::with_capacity(total_len);
+        buf.push_str(host_slice);
+        buf.make_ascii_lowercase();
+        let host_end = buf.len();
+        buf.push_str(target);
+        let target_end = buf.len();
+        buf.push_str(ua);
+        let ua_end = buf.len();
+        buf.push_str(referer);
+        Self::Heap {
+            buf,
+            host_end,
+            target_end,
+            ua_end,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => usize::from(*len),
@@ -2460,6 +2666,7 @@ struct AccessLogRecord {
     client_ip: IpText,
     peer_ip: IpText,
     redacted: bool,
+    deny: Option<router::DenyCause>,
     log_tag: Option<Arc<str>>,
 }
 
@@ -2533,6 +2740,10 @@ impl AccessLogRecord {
         push_quoted(out, self.strings.referer());
         out.push_str(" redacted=");
         out.push_str(flag(self.redacted));
+        if let Some(deny) = self.deny.as_ref() {
+            out.push_str(" deny=");
+            push_quoted(out, deny.as_str());
+        }
         // Keep HTTPS lines byte-for-byte identical to v0.1.2; emit `scheme="http"` on plain HTTP.
         if self.scheme != "https" {
             out.push_str(" scheme=");
@@ -2682,11 +2893,21 @@ impl AccessLogRecord {
                 )
             };
         }
-        match (self.scheme == "https", self.log_tag.as_deref()) {
-            (true, None) => emit_access_event!(),
-            (false, None) => emit_access_event!(scheme = self.scheme,),
-            (true, Some(tag)) => emit_access_event!(log_tag = tag,),
-            (false, Some(tag)) => emit_access_event!(scheme = self.scheme, log_tag = tag,),
+        match (
+            self.deny.as_ref().map(router::DenyCause::as_str),
+            self.scheme == "https",
+            self.log_tag.as_deref(),
+        ) {
+            (None, true, None) => emit_access_event!(),
+            (None, false, None) => emit_access_event!(scheme = self.scheme,),
+            (None, true, Some(tag)) => emit_access_event!(log_tag = tag,),
+            (None, false, Some(tag)) => emit_access_event!(scheme = self.scheme, log_tag = tag,),
+            (Some(deny), true, None) => emit_access_event!(deny = deny,),
+            (Some(deny), false, None) => emit_access_event!(deny = deny, scheme = self.scheme,),
+            (Some(deny), true, Some(tag)) => emit_access_event!(deny = deny, log_tag = tag,),
+            (Some(deny), false, Some(tag)) => {
+                emit_access_event!(deny = deny, scheme = self.scheme, log_tag = tag,);
+            }
         }
     }
 }
@@ -3419,6 +3640,46 @@ fn box_access_log_response(resp: Response<AccessLogBody>) -> Response<HttpBody> 
     Response::from_parts(parts, tracked.boxed())
 }
 
+/// Wraps a redirect-branch deny-list `403` response in the ordinary tracked [`AccessLogBody`] so
+/// both peerless (`HttpEngine::handle_redirect`, `serve_https_redirect`) and peer-aware entry
+/// points share identical access-log reporting (bytes sent, body completion, delivery status).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wrap_redirect_deny_response<B>(
+    req: &Request<B>,
+    resp: Response<PipeRespBody>,
+    deny_info: router::RedirectDenyInfo,
+    started: Instant,
+    request_id: pages::RequestId,
+    peer_ip: Option<IpAddr>,
+    redact_logs: bool,
+    telemetry: Option<Arc<TelemetryRegistry>>,
+) -> Response<HttpBody> {
+    let status_u16 = resp.status().as_u16();
+    let stream_eof = http_body::Body::is_end_stream(resp.body());
+    let access_record = HttpEngine::build_redirect_deny_record(
+        req,
+        deny_info,
+        started,
+        request_id,
+        status_u16,
+        peer_ip,
+        redact_logs,
+        telemetry,
+    );
+    let (parts, body) = resp.into_parts();
+    let tracked = AccessLogBody {
+        inner: body,
+        bytes_sent: 0,
+        stream_eof,
+        body_errored: false,
+        conn_writer: None,
+        transport_outcome: Some(TransportOutcome::new()),
+        idle_state: None,
+        record: Some(access_record),
+    };
+    box_access_log_response(Response::from_parts(parts, tracked))
+}
+
 /// Immutable per-connection state shared across every request on a hyper connection under one
 /// `Arc` instead of cloning individual handles and config structs per request.
 struct ConnShared {
@@ -4124,6 +4385,7 @@ mod access_line_tests {
             client_ip: IpText::from_opt(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             peer_ip: IpText::from_opt(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
             redacted,
+            deny: None,
             log_tag: None,
         }
     }
@@ -4586,6 +4848,97 @@ mod access_line_tests {
         check(1, true, None);
         check(2, false, Some("site-uuid-1"));
         check(3, true, Some("site-uuid-2"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_deny_access_line_matches_tracing_formatter_and_field_ordering() {
+        let _tracing_serial = crate::test_tracing_lock().blocking_lock();
+        for (deny_val, scheme, tag) in [
+            (None, "https", None),
+            (None, "http", None),
+            (None, "https", Some("tenant-a")),
+            (None, "http", Some("tenant-a")),
+            (Some("deny-list:feed-a"), "https", None),
+            (Some("deny-list-unknown-client"), "http", None),
+            (Some("access"), "https", Some("tenant-a")),
+            (Some("rewrite-unknown-client:#2"), "http", Some("tenant-a")),
+        ] {
+            let make_rec = || {
+                let mut rec = record_with_tag(
+                    "example.com",
+                    "/secret",
+                    Some("curl/8.5.0"),
+                    false,
+                    scheme,
+                    403,
+                    tag,
+                );
+                rec.deny = deny_val.map(|s| crate::router::DenyCause::Shared(Arc::from(s)));
+                rec
+            };
+            let capture = Capture::default();
+            let writer_clone = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer_clone.clone())
+                .with_ansi(false)
+                .with_target(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                make_rec().emit(None, 211, true, TransportDelivery::Confirmed);
+            });
+            let traced = String::from_utf8(capture.0.lock().map(|b| b.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            let latency = traced
+                .split(" latency_us=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let fields = AccessLineFields {
+                bytes_sent: 211,
+                body_complete: true,
+                delivery: TransportDelivery::Confirmed.as_str(),
+                completed: true,
+                latency_us: latency,
+            };
+            let mut direct = String::new();
+            make_rec().format_line(
+                &mut direct,
+                std::time::SystemTime::now(),
+                "http request completed",
+                fields,
+            );
+            let after = |line: &str| line.split_once("Z ").map(|(_, r)| r.to_owned());
+            assert_eq!(
+                after(&direct),
+                after(&traced),
+                "direct vs tracing mismatch for deny={deny_val:?} scheme={scheme} tag={tag:?}"
+            );
+            let expected_tail = match (deny_val, scheme == "https", tag) {
+                (None, true, None) => " redacted=false\n".to_owned(),
+                (None, false, None) => " redacted=false scheme=\"http\"\n".to_owned(),
+                (None, true, Some(t)) => format!(" redacted=false log_tag=\"{t}\"\n"),
+                (None, false, Some(t)) => {
+                    format!(" redacted=false scheme=\"http\" log_tag=\"{t}\"\n")
+                }
+                (Some(d), true, None) => format!(" redacted=false deny=\"{d}\"\n"),
+                (Some(d), false, None) => {
+                    format!(" redacted=false deny=\"{d}\" scheme=\"http\"\n")
+                }
+                (Some(d), true, Some(t)) => {
+                    format!(" redacted=false deny=\"{d}\" log_tag=\"{t}\"\n")
+                }
+                (Some(d), false, Some(t)) => {
+                    format!(" redacted=false deny=\"{d}\" scheme=\"http\" log_tag=\"{t}\"\n")
+                }
+            };
+            assert!(
+                direct.ends_with(&expected_tail),
+                "expected tail {expected_tail:?}, got {direct:?}"
+            );
+        }
     }
 
     #[test]

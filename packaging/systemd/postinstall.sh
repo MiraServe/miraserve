@@ -54,6 +54,9 @@ else
     if [ ! -e /etc/miraserve/certs ]; then
         install -d -m 0750 -o root -g miraserve /etc/miraserve/certs
     fi
+    if [ ! -e /etc/miraserve/lists ]; then
+        install -d -m 0750 -o root -g miraserve /etc/miraserve/lists
+    fi
     if [ ! -e /etc/miraserve/keys ]; then
         install -d -m 0700 -o miraserve-keyd -g miraserve-keyd /etc/miraserve/keys
     fi

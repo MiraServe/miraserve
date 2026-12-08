@@ -4010,7 +4010,7 @@ fn keyd_packaged_unit_settings_and_version_features() -> TestResult {
         .ok_or("missing features line")?;
     assert_eq!(
         features,
-        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless"
+        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list"
     );
     let _ = KeydEndpoint::parse("tcp://127.0.0.1:9444")?;
     Ok(())

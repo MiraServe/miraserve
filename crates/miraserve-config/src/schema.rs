@@ -50,6 +50,230 @@ pub struct ServerConfig {
     /// How connections are run (`workers "shared"`, `workers "auto"` or `workers <N>`).
     #[serde(default, skip_serializing_if = "Workers::is_shared")]
     pub workers: Workers,
+    /// Optional server-wide deny-list exemption file (`deny-list-exempt "<path>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_list_exempt: Option<String>,
+    /// Server-wide IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_lists: Vec<DenyListConfig>,
+}
+
+/// Maximum number of server-wide `deny-list` declarations accepted in `server`.
+pub const MAX_SERVER_DENY_LISTS: usize = 16;
+
+/// Maximum number of per-site `deny-list` declarations accepted in one `site`.
+pub const MAX_SITE_DENY_LISTS: usize = 4;
+
+/// Maximum distinct deny-list path keys permitted per activation (A1, `E319`).
+pub const MAX_DENY_LIST_DISTINCT_FILES: usize = 4_096;
+
+/// Maximum byte length of a deny-list or rewrite-rule `label` (`32` bytes).
+pub const MAX_DENY_LIST_LABEL_BYTES: usize = 32;
+
+/// One configured IP/CIDR deny-list reference (`deny-list "<path>" label="<label>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DenyListConfig {
+    /// Absolute path to the deny-list file.
+    pub path: String,
+    /// Stable ASCII label identifying this list in diagnostics and access logs.
+    pub label: String,
+}
+
+/// Returns `true` when `label` matches `[a-z0-9][a-z0-9_-]{0,31}`.
+#[must_use]
+pub fn is_valid_deny_list_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= MAX_DENY_LIST_LABEL_BYTES
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && rest
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+#[cfg(windows)]
+fn is_windows_device_file_root(device: &std::ffi::OsStr) -> bool {
+    let Some(s) = device.to_str() else {
+        return false;
+    };
+    let bytes = s.as_bytes();
+    // Drive device namespace: `\\.\C:\...`
+    if bytes.len() == 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        return true;
+    }
+    // Volume GUID device namespace: `\\.\Volume{...}\...`
+    s.len() > "Volume{}".len()
+        && s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("volume{"))
+        && s.ends_with('}')
+}
+
+/// Splits a recognized Windows native absolute file prefix (`Disk`, `UNC`, `VerbatimDisk`,
+/// `VerbatimUNC`, or a file-path `DeviceNS`) from its remaining raw tail using
+/// [`std::path::Path::components`], preserving the raw prefix spelling.
+#[cfg(windows)]
+pub(crate) fn split_windows_deny_list_prefix(raw: &str) -> Option<(&str, &str)> {
+    use std::path::{Component, Path, Prefix};
+
+    let mut comps = Path::new(raw).components();
+    let Component::Prefix(prefix_comp) = comps.next()? else {
+        return None;
+    };
+    let prefix_str = prefix_comp.as_os_str().to_str()?;
+    let tail = raw.strip_prefix(prefix_str)?;
+
+    let valid_unc_part = |part: &std::ffi::OsStr, forbid_qmark: bool, forbid_slash: bool| -> bool {
+        let Some(s) = part.to_str() else {
+            return false;
+        };
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && (!forbid_qmark || s != "?")
+            && (!forbid_slash || !s.contains('/'))
+    };
+
+    match prefix_comp.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+            if !matches!(comps.next(), Some(Component::RootDir)) || !tail.starts_with(['/', '\\']) {
+                return None;
+            }
+            Some((prefix_str, tail))
+        }
+        Prefix::UNC(server, share) => {
+            if !valid_unc_part(server, true, false) || !valid_unc_part(share, false, false) {
+                return None;
+            }
+            Some((prefix_str, tail))
+        }
+        Prefix::VerbatimUNC(server, share) => {
+            if !valid_unc_part(server, false, true) || !valid_unc_part(share, false, true) {
+                return None;
+            }
+            Some((prefix_str, tail))
+        }
+        Prefix::DeviceNS(device) => {
+            if !is_windows_device_file_root(device)
+                || !matches!(comps.next(), Some(Component::RootDir))
+                || !tail.starts_with(['/', '\\'])
+            {
+                return None;
+            }
+            Some((prefix_str, tail))
+        }
+        Prefix::Verbatim(_) => None,
+    }
+}
+
+/// Computes the platform-native lexical duplicate-detection key for a deny-list or exempt path:
+/// - On Unix, only `/` is a path separator (backslashes are ordinary filename bytes, and a leading
+///   `//` collapses like any other repeated `/`).
+/// - On Windows, native absolute prefixes (`Disk`, `UNC`, `VerbatimDisk`, `VerbatimUNC`, and
+///   file-path `DeviceNS`) keep their raw spelling while repeated separators in the tail collapse
+///   without normalizing separator direction.
+#[cfg(not(windows))]
+#[must_use]
+pub fn deny_list_path_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+/// Computes the platform-native lexical duplicate-detection key for a deny-list or exempt path:
+/// - On Unix, only `/` is a path separator (backslashes are ordinary filename bytes, and a leading
+///   `//` collapses like any other repeated `/`).
+/// - On Windows, native absolute prefixes (`Disk`, `UNC`, `VerbatimDisk`, `VerbatimUNC`, and
+///   file-path `DeviceNS`) keep their raw spelling while repeated separators in the tail collapse
+///   without normalizing separator direction.
+#[cfg(windows)]
+#[must_use]
+pub fn deny_list_path_key(raw: &str) -> String {
+    let (prefix, rest) = split_windows_deny_list_prefix(raw).unwrap_or(("", raw));
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(prefix);
+    let mut prev_sep: Option<char> = None;
+    for ch in rest.chars() {
+        if ch == '/' || ch == '\\' {
+            if prev_sep != Some(ch) {
+                out.push(ch);
+                prev_sep = Some(ch);
+            }
+        } else {
+            out.push(ch);
+            prev_sep = None;
+        }
+    }
+    out
+}
+
+/// Counts distinct deny-list path keys in §6.3 report order (exempt, server lists, then sites in
+/// order) and returns `Some((ref_name, path, reason))` for the first reference that exceeds
+/// `max_distinct_files` (`E319`), without opening any file or directory.
+#[must_use]
+pub fn first_deny_list_distinct_file_overflow_with_limit(
+    config: &Config,
+    max_distinct_files: usize,
+) -> Option<(String, String, String)> {
+    let mut distinct = std::collections::HashSet::new();
+    let mut check = |ref_name: String, path: &str| -> Option<(String, String, String)> {
+        let key = deny_list_path_key(path);
+        if distinct.insert(key) && distinct.len() > max_distinct_files {
+            Some((
+                ref_name,
+                path.to_owned(),
+                format!("distinct deny-list files exceed maximum of {max_distinct_files}"),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(exempt) = &config.server.deny_list_exempt
+        && let Some(hit) = check("server.deny_list_exempt".to_owned(), exempt)
+    {
+        return Some(hit);
+    }
+    for (idx, list) in config.server.deny_lists.iter().enumerate() {
+        if let Some(hit) = check(format!("server.deny_lists[{idx}]"), &list.path) {
+            return Some(hit);
+        }
+    }
+    for (site_idx, site) in config.sites.iter().enumerate() {
+        for (list_idx, list) in site.deny_lists.iter().enumerate() {
+            if let Some(hit) = check(
+                format!("sites[{site_idx}].deny_lists[{list_idx}]"),
+                &list.path,
+            ) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+/// Same as [`first_deny_list_distinct_file_overflow_with_limit`] using
+/// [`MAX_DENY_LIST_DISTINCT_FILES`] (`4,096`), formatted per A14 item 10
+/// (`E319 <ref> <path>: distinct deny-list files exceed maximum of 4096`).
+#[must_use]
+pub fn format_deny_list_distinct_file_overflow_e319(config: &Config) -> Option<String> {
+    let (ref_name, path, reason) =
+        first_deny_list_distinct_file_overflow_with_limit(config, MAX_DENY_LIST_DISTINCT_FILES)?;
+    Some(format!("E319 {ref_name} {path}: {reason}"))
 }
 
 /// How HTTPS connections over TCP are run (`workers` in `server`).
@@ -849,6 +1073,9 @@ pub struct SiteConfig {
     /// Rust callers constructing `SiteConfig` literally should set `log_tag: None` when untagged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_tag: Option<String>,
+    /// Per-site IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked after server lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_lists: Vec<DenyListConfig>,
     /// Set by the server, never by the configuration: why this site is unavailable (an unsafe
     /// document root found when loading). The site then answers 503 and its roots are ignored.
     #[serde(skip)]
@@ -1920,6 +2147,9 @@ pub struct RewriteRule {
     /// Further conditions from the rule's child block, all of which must hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<RewriteCondition>,
+    /// Optional stable rule label (`label="<label>"`) reported in access-log `deny` fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Largest number of child conditions on one rewrite rule.

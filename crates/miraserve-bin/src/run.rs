@@ -1496,14 +1496,32 @@ pub(crate) fn prepare_runtime_startup_policy(
         return Err(docroot_violations);
     }
 
+    // A1 / finding #15: count distinct deny-list path keys (cap 4,096, E319) BEFORE building
+    // any list grant at startup.
+    if let Some(e319) = miraserve_config::format_deny_list_distinct_file_overflow_e319(config) {
+        return Err(vec![e319]);
+    }
+
     let config_path_opt = inputs.config_path;
     let acme_arg_opt = inputs.acme_dir;
+    let extra_writable_dirs = miraserve_core::rotating_log_parent_dirs(&log_rotation_paths);
     let mut worker_sandbox_policy =
         miraserve_core::prepare_startup_policy(config, &|cfg: &Config| {
-            SandboxPolicy::from_config_with_file(cfg, config_path_opt, acme_arg_opt)
+            SandboxPolicy::from_config_with_file_and_extra_paths(
+                cfg,
+                config_path_opt,
+                acme_arg_opt,
+                &secret_file_paths,
+                &extra_writable_dirs,
+            )
         });
     if inputs.no_sandbox {
         worker_sandbox_policy.landlock = false;
+    }
+    if worker_sandbox_policy.landlock
+        && let Some(fail) = worker_sandbox_policy.deny_list_grant_failures().first()
+    {
+        return Err(vec![fail.format_e320()]);
     }
 
     let log_specs: Vec<CliLogSpec> = log_file_paths
@@ -1604,10 +1622,17 @@ pub(crate) fn prepare_runtime_startup_policy_for_inspection(
 
     let config_path_opt = inputs.config_path;
     let acme_arg_opt = inputs.acme_dir;
+    let extra_writable_dirs = miraserve_core::rotating_log_parent_dirs(&log_rotation_paths);
     let resource_err: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     let mut worker_sandbox_policy =
         miraserve_core::prepare_startup_policy(config, &|cfg: &Config| {
-            let policy = SandboxPolicy::from_config_with_file(cfg, config_path_opt, acme_arg_opt);
+            let policy = SandboxPolicy::from_config_with_file_and_extra_paths(
+                cfg,
+                config_path_opt,
+                acme_arg_opt,
+                &secret_file_paths,
+                &extra_writable_dirs,
+            );
             if resource_err.borrow().is_none()
                 && let Some(first) = policy.resource_failure_grants().into_iter().next()
             {

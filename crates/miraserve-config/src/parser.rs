@@ -11,23 +11,34 @@ use crate::error::{ConfigIssue, MAX_CONFIG_FILE_BYTES};
 use crate::schema::Workers;
 use crate::schema::{
     AccessRule, AcmeChallenge, AcmeConfig, AiPublishConfig, AllowedAgentConfig, AuditLogMode,
-    BasicAuthConfig, BotAgentKeyConfig, BotAuthConfig, Config, DotfilesPolicy, ErrorPagesConfig,
-    FastCgiConfig, FastCgiTarget, HeaderAction, HeaderRule, HeaderStatusMatcher, HealthCheckConfig,
-    KeyIsolation, LimitsConfig, ListenConfig, LoadBalancePolicy, MAX_ACCESS_RULES,
-    MAX_HEADER_RULES, MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, McpPublishEndpoint,
-    PrecompressedPolicy, PreflightCheck, PublishAuthMode, RateLimitConfig, RateLimitKey,
-    RedirectConfig, ReverseProxyConfig, RewriteAction, RewriteCondition, RewriteConditionKind,
-    RewriteRule, RouteConfig, RouteHandler, SandboxConfig, SeccompMode, SecurityHeadersPolicy,
-    ServerConfig, SignatureAlgorithm, SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset,
-    SiteTlsConfig, StaticConfig, StreamingFlushMode, TelemetryConfig, TimeoutsConfig, TlsConfig,
-    TlsVersion, TrustedSocketProducer, TryFilesConfig, UnverifiedBotAction, UpstreamConfig,
-    UpstreamTlsConfig, WasmPluginConfig, header_rule_rejection, parse_header_status_list,
+    BasicAuthConfig, BotAgentKeyConfig, BotAuthConfig, Config, DenyListConfig, DotfilesPolicy,
+    ErrorPagesConfig, FastCgiConfig, FastCgiTarget, HeaderAction, HeaderRule, HeaderStatusMatcher,
+    HealthCheckConfig, KeyIsolation, LimitsConfig, ListenConfig, LoadBalancePolicy,
+    MAX_ACCESS_RULES, MAX_HEADER_RULES, MAX_SERVER_DENY_LISTS, MAX_SITE_DENY_LISTS,
+    MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, McpPublishEndpoint, PrecompressedPolicy,
+    PreflightCheck, PublishAuthMode, RateLimitConfig, RateLimitKey, RedirectConfig,
+    ReverseProxyConfig, RewriteAction, RewriteCondition, RewriteConditionKind, RewriteRule,
+    RouteConfig, RouteHandler, SandboxConfig, SeccompMode, SecurityHeadersPolicy, ServerConfig,
+    SignatureAlgorithm, SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset, SiteTlsConfig,
+    StaticConfig, StreamingFlushMode, TelemetryConfig, TimeoutsConfig, TlsConfig, TlsVersion,
+    TrustedSocketProducer, TryFilesConfig, UnverifiedBotAction, UpstreamConfig, UpstreamTlsConfig,
+    WasmPluginConfig, header_rule_rejection, parse_header_status_list,
 };
 use crate::units::{BindAddr, ByteSize, IpCidr, Protocol, parse_duration};
 
 /// Index mapping semantic configuration paths (e.g. `"site[1].tls.compat-tls-1-2"`)
 /// to their byte spans in the original KDL source text.
 pub(crate) type SpanMap = HashMap<String, SourceSpan>;
+
+/// Per-document occurrence tracking for `deny-list` directives (preserving original
+/// occurrence indices and overflow positions for validation diagnostics).
+#[derive(Default)]
+pub(crate) struct DenyListParseMeta {
+    pub(crate) server_indices: Vec<usize>,
+    pub(crate) server_overflow: Option<usize>,
+    pub(crate) site_indices: Vec<Vec<usize>>,
+    pub(crate) site_overflows: Vec<Option<usize>>,
+}
 
 /// Output of the parsing stage before semantic/security validation.
 pub(crate) struct ParsedDocument {
@@ -36,6 +47,7 @@ pub(crate) struct ParsedDocument {
     pub(crate) errors: Vec<ConfigIssue>,
     pub(crate) trusted_socket_producer_indices: Vec<usize>,
     pub(crate) trusted_socket_producer_overflow: Option<usize>,
+    pub(crate) deny_list_meta: DenyListParseMeta,
 }
 
 pub(crate) const PATH_EDGE_WHITESPACE_HELP: &str = "verify which directory or file currently holds live data before editing the path; remove leading or trailing whitespace from the configured path";
@@ -97,6 +109,7 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
                 errors: vec![*issue],
                 trusted_socket_producer_indices: Vec::new(),
                 trusted_socket_producer_overflow: None,
+                deny_list_meta: DenyListParseMeta::default(),
             };
         }
     };
@@ -131,6 +144,7 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
                 errors,
                 trusted_socket_producer_indices: Vec::new(),
                 trusted_socket_producer_overflow: None,
+                deny_list_meta: DenyListParseMeta::default(),
             };
         }
     };
@@ -143,6 +157,7 @@ pub(crate) fn parse_document(source: &str) -> ParsedDocument {
         errors: ctx.errors,
         trusted_socket_producer_indices: ctx.trusted_socket_producer_indices,
         trusted_socket_producer_overflow: ctx.trusted_socket_producer_overflow,
+        deny_list_meta: ctx.deny_list_meta,
     }
 }
 
@@ -153,6 +168,7 @@ struct ParserCtx<'a> {
     path_scope: String,
     trusted_socket_producer_indices: Vec<usize>,
     trusted_socket_producer_overflow: Option<usize>,
+    deny_list_meta: DenyListParseMeta,
 }
 
 impl<'a> ParserCtx<'a> {
@@ -164,6 +180,7 @@ impl<'a> ParserCtx<'a> {
             path_scope: String::new(),
             trusted_socket_producer_indices: Vec::new(),
             trusted_socket_producer_overflow: None,
+            deny_list_meta: DenyListParseMeta::default(),
         }
     }
 
@@ -288,6 +305,7 @@ impl<'a> ParserCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_server(&mut self, node: &KdlNode) -> ServerConfig {
         self.expect_no_entries(node, "server");
         let Some(children) = self.expect_children(node, "server") else {
@@ -300,6 +318,8 @@ impl<'a> ParserCtx<'a> {
         let mut seen_timeouts = false;
         let mut seen_limits = false;
         let mut seen_telemetry = false;
+        let mut seen_deny_list_exempt = false;
+        let mut deny_list_occurrences: usize = 0;
 
         for child in children.nodes() {
             match child.name().value() {
@@ -370,12 +390,46 @@ impl<'a> ParserCtx<'a> {
                         }
                     }
                 }
+                "deny-list-exempt" => {
+                    if !self.mark_singleton(
+                        &mut seen_deny_list_exempt,
+                        "server.deny-list-exempt",
+                        child.span(),
+                    ) {
+                        continue;
+                    }
+                    let key = "server.deny_list_exempt";
+                    self.record_span(key, child.span());
+                    if let Some(path) =
+                        self.parse_deny_list_exempt(child, key, "server 'deny-list-exempt'")
+                    {
+                        config.deny_list_exempt = Some(path);
+                    }
+                }
+                "deny-list" => {
+                    let idx = deny_list_occurrences;
+                    deny_list_occurrences = deny_list_occurrences.saturating_add(1);
+                    if idx == MAX_SERVER_DENY_LISTS {
+                        self.record_span(format!("server.deny_lists[{idx}]"), child.span());
+                        self.deny_list_meta.server_overflow = Some(idx);
+                        continue;
+                    }
+                    if idx > MAX_SERVER_DENY_LISTS {
+                        continue;
+                    }
+                    let key = format!("server.deny_lists[{idx}]");
+                    self.record_span(&key, child.span());
+                    if let Some(entry) = self.parse_deny_list(child, &key, "server 'deny-list'") {
+                        config.deny_lists.push(entry);
+                        self.deny_list_meta.server_indices.push(idx);
+                    }
+                }
                 other => {
                     self.push_error(
                         "E002",
                         format!("unknown directive '{other}' inside 'server'"),
                         Some(child.span()),
-                        Some("allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers"),
+                        Some("allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers, deny-list, deny-list-exempt"),
                     );
                 }
             }
@@ -861,6 +915,105 @@ impl<'a> ParserCtx<'a> {
         Some(TrustedSocketProducer {
             dir: dir_val.to_owned(),
             user: user_val.to_owned(),
+        })
+    }
+
+    fn parse_deny_list_exempt(
+        &mut self,
+        node: &KdlNode,
+        key: &str,
+        path_label: &str,
+    ) -> Option<String> {
+        let had_children = node.children().is_some();
+        self.expect_no_children(node, "deny-list-exempt");
+        let (args, props) = self.split_entries(node);
+        for (prop, entry) in props {
+            self.push_error(
+                "E003",
+                format!("unknown property '{prop}' on 'deny-list-exempt'"),
+                Some(entry.span()),
+                Some("'deny-list-exempt' takes a single path argument and no properties"),
+            );
+        }
+        self.expect_exact_arg_count(&args, 1, "deny-list-exempt", node.span())?;
+        let arg = args.first().copied()?;
+        let raw = self.expect_string(arg, "deny-list-exempt")?;
+        if edge_whitespace_reason(raw).is_some() {
+            self.check_path_ws(raw, key, path_label, arg.span());
+            return None;
+        }
+        if had_children {
+            return None;
+        }
+        Some(raw.to_owned())
+    }
+
+    fn parse_deny_list(
+        &mut self,
+        node: &KdlNode,
+        key: &str,
+        path_label: &str,
+    ) -> Option<DenyListConfig> {
+        let had_children = node.children().is_some();
+        self.expect_no_children(node, "deny-list");
+        let (args, props) = self.split_entries(node);
+
+        let path_val = if self
+            .expect_exact_arg_count(&args, 1, "deny-list", node.span())
+            .is_some()
+            && let Some(arg) = args.first().copied()
+        {
+            self.expect_string(arg, "deny-list")
+                .map(|raw| (raw, arg.span()))
+        } else {
+            None
+        };
+
+        let mut label: Option<&str> = None;
+        let mut saw_label = false;
+        for (prop, entry) in props {
+            match prop {
+                "label" => {
+                    saw_label = true;
+                    if let Some(raw) = self.expect_string(entry, "label") {
+                        label = Some(raw);
+                    }
+                }
+                other => {
+                    self.push_error(
+                        "E003",
+                        format!("unknown property '{other}' on 'deny-list'"),
+                        Some(entry.span()),
+                        Some("allowed properties on 'deny-list' are: label"),
+                    );
+                }
+            }
+        }
+
+        let mut path_edge_ws = false;
+        if let Some((raw_path, span)) = path_val
+            && edge_whitespace_reason(raw_path).is_some()
+        {
+            self.check_path_ws(raw_path, key, path_label, span);
+            path_edge_ws = true;
+        }
+        if !saw_label {
+            self.push_error(
+                "E006",
+                "'deny-list' requires property 'label=\"<label>\"'",
+                Some(node.span()),
+                Some("example: deny-list \"/etc/miraserve/lists/bots.txt\" label=\"bots\""),
+            );
+        }
+        if had_children || path_edge_ws {
+            return None;
+        }
+        let (Some((path_str, _)), Some(label_str)) = (path_val, label) else {
+            return None;
+        };
+        Some(DenyListConfig {
+            path: path_str.to_owned(),
+            label: label_str.to_owned(),
         })
     }
 
@@ -1364,12 +1517,16 @@ impl<'a> ParserCtx<'a> {
         let mut owner_dir: Option<String> = None;
         let mut file_cache: Option<Duration> = None;
         let mut log_tag: Option<String> = None;
+        let mut deny_lists: Vec<DenyListConfig> = Vec::new();
+        let mut site_deny_list_occurrences: usize = 0;
+        let mut site_deny_list_indices: Vec<usize> = Vec::new();
+        let mut site_deny_list_overflow: Option<usize> = None;
         let mut routes = Vec::new();
         let mut seen = HashSet::new();
 
         for child in children.nodes() {
             let name = child.name().value();
-            if name != "route" && !seen.insert(name.to_owned()) {
+            if name != "route" && name != "deny-list" && !seen.insert(name.to_owned()) {
                 self.push_error(
                     "E005",
                     format!("duplicate directive '{name}' inside 'site'"),
@@ -1526,6 +1683,27 @@ impl<'a> ParserCtx<'a> {
                         log_tag = Some(raw.to_owned());
                     }
                 }
+                "deny-list" => {
+                    let idx = site_deny_list_occurrences;
+                    site_deny_list_occurrences = site_deny_list_occurrences.saturating_add(1);
+                    if idx == MAX_SITE_DENY_LISTS {
+                        self.record_span(
+                            format!("sites[{site_idx}].deny_lists[{idx}]"),
+                            child.span(),
+                        );
+                        site_deny_list_overflow = Some(idx);
+                        continue;
+                    }
+                    if idx > MAX_SITE_DENY_LISTS {
+                        continue;
+                    }
+                    let key = format!("sites[{site_idx}].deny_lists[{idx}]");
+                    self.record_span(&key, child.span());
+                    if let Some(entry) = self.parse_deny_list(child, &key, "site 'deny-list'") {
+                        deny_lists.push(entry);
+                        site_deny_list_indices.push(idx);
+                    }
+                }
                 "route" => {
                     let route_idx = routes.len();
                     let route_prefix = format!("{prefix}.route[{route_idx}]");
@@ -1539,13 +1717,19 @@ impl<'a> ParserCtx<'a> {
                         "E002",
                         format!("unknown directive '{other}' inside 'site'"),
                         Some(child.span()),
-                        Some("allowed directives in 'site' are: preset, security-headers, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, route"),
+                        Some("allowed directives in 'site' are: preset, security-headers, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"),
                     );
                 }
             }
         }
 
         self.path_scope.clear();
+        self.deny_list_meta
+            .site_indices
+            .push(site_deny_list_indices);
+        self.deny_list_meta
+            .site_overflows
+            .push(site_deny_list_overflow);
         Some(SiteConfig {
             hosts,
             preset,
@@ -1568,6 +1752,7 @@ impl<'a> ParserCtx<'a> {
             owner_dir,
             file_cache,
             log_tag,
+            deny_lists,
             quarantine: None,
             quarantine_field: None,
         })
@@ -4049,6 +4234,7 @@ impl<'a> ParserCtx<'a> {
         let mut method = None;
         let mut query = None;
         let mut header = None;
+        let mut label = None;
         for (prop, entry) in props {
             match prop {
                 "to" => to = self.expect_string(entry, "to").map(str::to_owned),
@@ -4106,12 +4292,13 @@ impl<'a> ParserCtx<'a> {
                         header = Some((name.trim().to_ascii_lowercase(), value.to_owned()));
                     }
                 }
+                "label" => label = self.expect_string(entry, "label").map(str::to_owned),
                 other => {
                     self.push_error(
                         "E003",
                         format!("unexpected property '{other}' on 'rule'"),
                         Some(entry.span()),
-                        Some("allowed properties on 'rule' are: to, redirect, status, deny, pass, keep-query, if-not-file, if-not-regular-file, if-file, if-regular-file, host, method, query, header"),
+                        Some("allowed properties on 'rule' are: to, redirect, status, deny, pass, keep-query, if-not-file, if-not-regular-file, if-file, if-regular-file, host, method, query, header, label"),
                     );
                 }
             }
@@ -4161,6 +4348,7 @@ impl<'a> ParserCtx<'a> {
             if_file,
             if_regular_file,
             conditions,
+            label,
         })
     }
 

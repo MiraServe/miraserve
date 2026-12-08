@@ -130,6 +130,8 @@ async fn live_prometheus_scrape_and_otlp_json_export() -> TestResult {
     reg.record_tls_handshake(true, true);
     reg.record_http_request("h3", 200, Duration::from_millis(4));
     reg.record_security_block(SecurityBlockReason::McpRbac);
+    reg.record_security_block(SecurityBlockReason::DenyList);
+    reg.record_security_block(SecurityBlockReason::DenyList);
     reg.record_wasm_invocation("ok", 12_500);
     reg.record_file_cache_event(FileCacheOutcome::Hit);
     reg.record_file_cache_event(FileCacheOutcome::Hit);
@@ -172,6 +174,7 @@ async fn live_prometheus_scrape_and_otlp_json_export() -> TestResult {
         body.contains("miraserve_tls_handshakes_total{pqc=\"true\",isolation=\"split-daemon\"} 1")
     );
     assert!(body.contains("miraserve_security_blocks_total{reason=\"mcp_rbac\"} 1"));
+    assert!(body.contains("miraserve_security_blocks_total{reason=\"deny_list\"} 2"));
     assert!(body.contains("miraserve_wasm_fuel_consumed_total 12500"));
     assert!(body.contains("miraserve_file_cache_events_total{outcome=\"hit\"} 2"));
     assert!(body.contains("miraserve_file_cache_events_total{outcome=\"miss\"} 1"));

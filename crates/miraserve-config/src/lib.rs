@@ -176,6 +176,7 @@ pub fn parse_kdl_detailed_with_base_dir(
         base_dir,
         &parsed.trusted_socket_producer_indices,
         parsed.trusted_socket_producer_overflow,
+        &parsed.deny_list_meta,
     );
 
     if !outcome.errors.is_empty() {

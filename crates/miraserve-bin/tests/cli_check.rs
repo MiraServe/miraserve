@@ -4321,6 +4321,7 @@ fn check_dump_normalized_examples_byte_identical_to_v012() -> TestResult {
         "  },\n",
         "  \"errors\": [],\n",
         "  \"warnings\": [],\n",
+        "  \"deny_lists\": [],\n",
         "  \"config\": {\n",
         "    \"server\": {\n",
         "      \"listeners\": [\n",
@@ -4781,6 +4782,7 @@ fn check_dump_normalized_examples_byte_identical_to_v012() -> TestResult {
             "  }},\n",
             "  \"errors\": [],\n",
             "  \"warnings\": [],\n",
+            "  \"deny_lists\": [],\n",
             "  \"config\": {{\n",
             "    \"server\": {{\n",
             "      \"listeners\": [\n",
@@ -6845,8 +6847,8 @@ fn version_features_line_appends_writable_set_in_order() -> TestResult {
         .ok_or("missing features line in `miraserve version`")?;
     assert_eq!(
         features_line,
-        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless",
-        "features tokens must keep existing order and append try-files-extensionless"
+        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list",
+        "features tokens must keep existing order and append deny-list"
     );
     Ok(())
 }
@@ -10318,6 +10320,7 @@ fn check_validates_try_files_fallback_unless_extension_and_dump_normalized() -> 
         "  },\n",
         "  \"errors\": [],\n",
         "  \"warnings\": [],\n",
+        "  \"deny_lists\": [],\n",
         "  \"config\": {\n",
         "    \"server\": {\n",
         "      \"listeners\": [\n",

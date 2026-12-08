@@ -10,13 +10,16 @@ use miette::SourceSpan;
 use url::Url;
 
 use crate::error::ConfigIssue;
-use crate::parser::{PATH_EDGE_WHITESPACE_HELP, SpanMap, edge_whitespace_reason};
+use crate::parser::{
+    DenyListParseMeta, PATH_EDGE_WHITESPACE_HELP, SpanMap, edge_whitespace_reason,
+};
 use crate::schema::{
     AcmeChallenge, AiPublishConfig, AuditLogMode, Config, DotfilesPolicy, ErrorPagesConfig,
-    FastCgiTarget, KeyIsolation, MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, PreflightCheck,
-    PublishAuthMode, RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode,
-    SecurityHeadersPolicy, ServerConfig, SiteConfig, SiteHttpMode, TelemetryConfig, TlsVersion,
-    WasmPluginConfig,
+    FastCgiTarget, KeyIsolation, MAX_SERVER_DENY_LISTS, MAX_SITE_DENY_LISTS,
+    MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, PreflightCheck, PublishAuthMode,
+    RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode, SecurityHeadersPolicy,
+    ServerConfig, SiteConfig, SiteHttpMode, TelemetryConfig, TlsVersion, WasmPluginConfig,
+    deny_list_path_key, is_valid_deny_list_label,
 };
 use crate::units::{ByteSize, Protocol};
 
@@ -27,7 +30,7 @@ pub(crate) struct ValidationOutput {
 }
 
 /// Validates a parsed [`Config`] against semantic and security invariants.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn validate_config(
     config: &Config,
     source: &str,
@@ -36,6 +39,7 @@ pub(crate) fn validate_config(
     config_base_dir: Option<&std::path::Path>,
     trusted_socket_producer_indices: &[usize],
     trusted_socket_producer_overflow: Option<usize>,
+    deny_list_meta: &DenyListParseMeta,
 ) -> ValidationOutput {
     let mut ctx = ValidatorCtx {
         source,
@@ -43,6 +47,7 @@ pub(crate) fn validate_config(
         allow_docroots: &config.server.allow_docroots,
         trusted_socket_producer_indices,
         trusted_socket_producer_overflow,
+        deny_list_meta,
         errors: Vec::new(),
         warnings: Vec::new(),
     };
@@ -50,6 +55,7 @@ pub(crate) fn validate_config(
     ctx.validate_server(&config.server);
     ctx.validate_acme_webroot_credentials(config);
     ctx.validate_sites(&config.sites, config.server.tls.client_ca.is_some());
+    ctx.validate_deny_lists(config);
     ctx.validate_split_daemon(config);
 
     // When the configuration directory is known, reject site and route roots that contain it.
@@ -293,6 +299,7 @@ struct ValidatorCtx<'a> {
     allow_docroots: &'a [String],
     trusted_socket_producer_indices: &'a [usize],
     trusted_socket_producer_overflow: Option<usize>,
+    deny_list_meta: &'a DenyListParseMeta,
     errors: Vec<ConfigIssue>,
     warnings: Vec<ConfigIssue>,
 }
@@ -327,6 +334,234 @@ impl ValidatorCtx<'_> {
         self.validate_allow_docroots(&server.allow_docroots);
         if let Some(webroot) = &server.acme_webroot {
             self.validate_acme_webroot(webroot);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_deny_lists(&mut self, config: &Config) {
+        let mut exempt_key: Option<String> = None;
+        if let Some(raw) = &config.server.deny_list_exempt {
+            let key = "server.deny_list_exempt";
+            if let Some(reason) = edge_whitespace_reason(raw) {
+                self.error(
+                    "E202",
+                    format!("server 'deny-list-exempt' path {reason}"),
+                    key,
+                    Some(PATH_EDGE_WHITESPACE_HELP),
+                );
+            } else if let Some(reason) = deny_list_path_rejection(raw) {
+                self.error(
+                    "E313",
+                    format!("server 'deny-list-exempt' path is not valid: {reason}"),
+                    key,
+                    Some("specify an absolute path without control characters, '.', '..', or a trailing '/'"),
+                );
+            } else {
+                exempt_key = Some(deny_list_path_key(raw));
+            }
+        }
+
+        let server_overflow = self.deny_list_meta.server_overflow.or_else(|| {
+            (config.server.deny_lists.len() > MAX_SERVER_DENY_LISTS)
+                .then_some(MAX_SERVER_DENY_LISTS)
+        });
+        if let Some(idx) = server_overflow {
+            self.error(
+                "E312",
+                format!(
+                    "server 'deny-list' occurrence {} exceeds the limit of {MAX_SERVER_DENY_LISTS} server deny lists",
+                    idx + 1
+                ),
+                &format!("server.deny_lists[{idx}]"),
+                Some("declare at most 16 'deny-list' entries inside 'server'"),
+            );
+        }
+
+        let mut server_labels: HashMap<&str, usize> = HashMap::new();
+        let mut server_keys: HashMap<String, usize> = HashMap::new();
+        for (pos, entry) in config.server.deny_lists.iter().enumerate() {
+            let idx = self
+                .deny_list_meta
+                .server_indices
+                .get(pos)
+                .copied()
+                .unwrap_or(pos);
+            let key = format!("server.deny_lists[{idx}]");
+
+            if let Some(reason) = edge_whitespace_reason(&entry.path) {
+                self.error(
+                    "E202",
+                    format!("server 'deny-list' path {reason}"),
+                    &key,
+                    Some(PATH_EDGE_WHITESPACE_HELP),
+                );
+            } else if let Some(reason) = deny_list_path_rejection(&entry.path) {
+                self.error(
+                    "E313",
+                    format!("server 'deny-list' path is not valid: {reason}"),
+                    &key,
+                    Some("specify an absolute path without control characters, '.', '..', or a trailing '/'"),
+                );
+            } else {
+                let path_key = deny_list_path_key(&entry.path);
+                if exempt_key.as_deref() == Some(path_key.as_str()) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "server 'deny-list' path '{}' must not share a path key with 'deny-list-exempt'",
+                            entry.path
+                        ),
+                        &key,
+                        Some("use a separate file for 'deny-list-exempt'"),
+                    );
+                } else if let Some(&first_idx) = server_keys.get(&path_key) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "duplicate server 'deny-list' path key '{}' (already declared at index {first_idx})",
+                            entry.path
+                        ),
+                        &key,
+                        Some("declare each deny-list file at most once inside 'server'"),
+                    );
+                } else {
+                    server_keys.insert(path_key, idx);
+                }
+            }
+
+            if !is_valid_deny_list_label(&entry.label) {
+                self.error(
+                    "E313",
+                    format!("invalid server 'deny-list' label '{}'", entry.label),
+                    &key,
+                    Some("labels must match [a-z0-9][a-z0-9_-]{0,31}"),
+                );
+            } else if let Some(&first_idx) = server_labels.get(entry.label.as_str()) {
+                self.error(
+                    "E313",
+                    format!(
+                        "duplicate server 'deny-list' label '{}' (already declared at index {first_idx})",
+                        entry.label
+                    ),
+                    &key,
+                    Some("give each server deny list a unique label"),
+                );
+            } else {
+                server_labels.insert(entry.label.as_str(), idx);
+            }
+        }
+
+        for (site_idx, site) in config.sites.iter().enumerate() {
+            let primary_host = site.hosts.first().map_or("<unnamed>", String::as_str);
+            let site_overflow = self
+                .deny_list_meta
+                .site_overflows
+                .get(site_idx)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    (site.deny_lists.len() > MAX_SITE_DENY_LISTS).then_some(MAX_SITE_DENY_LISTS)
+                });
+            if let Some(idx) = site_overflow {
+                self.error(
+                    "E312",
+                    format!(
+                        "site '{primary_host}' 'deny-list' occurrence {} exceeds the limit of {MAX_SITE_DENY_LISTS} per-site deny lists",
+                        idx + 1
+                    ),
+                    &format!("sites[{site_idx}].deny_lists[{idx}]"),
+                    Some("declare at most 4 'deny-list' entries inside a 'site'"),
+                );
+            }
+
+            let site_indices = self
+                .deny_list_meta
+                .site_indices
+                .get(site_idx)
+                .map_or(&[][..], Vec::as_slice);
+            let mut site_labels: HashMap<&str, usize> = HashMap::new();
+            let mut site_keys: HashMap<String, usize> = HashMap::new();
+            for (pos, entry) in site.deny_lists.iter().enumerate() {
+                let idx = site_indices.get(pos).copied().unwrap_or(pos);
+                let key = format!("sites[{site_idx}].deny_lists[{idx}]");
+
+                if let Some(reason) = edge_whitespace_reason(&entry.path) {
+                    self.error(
+                        "E202",
+                        format!("site 'deny-list' path on site '{primary_host}' {reason}"),
+                        &key,
+                        Some(PATH_EDGE_WHITESPACE_HELP),
+                    );
+                } else if let Some(reason) = deny_list_path_rejection(&entry.path) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "site 'deny-list' path on site '{primary_host}' is not valid: {reason}"
+                        ),
+                        &key,
+                        Some("specify an absolute path without control characters, '.', '..', or a trailing '/'"),
+                    );
+                } else {
+                    let path_key = deny_list_path_key(&entry.path);
+                    if exempt_key.as_deref() == Some(path_key.as_str()) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "site 'deny-list' path '{}' on site '{primary_host}' must not share a path key with 'deny-list-exempt'",
+                                entry.path
+                            ),
+                            &key,
+                            Some("use a separate file for 'deny-list-exempt'"),
+                        );
+                    } else if let Some(&first_idx) = site_keys.get(&path_key) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "duplicate 'deny-list' path key '{}' on site '{primary_host}' (already declared at index {first_idx})",
+                                entry.path
+                            ),
+                            &key,
+                            Some("declare each deny-list file at most once inside one 'site'"),
+                        );
+                    } else {
+                        site_keys.insert(path_key, idx);
+                    }
+                }
+
+                if !is_valid_deny_list_label(&entry.label) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "invalid 'deny-list' label '{}' on site '{primary_host}'",
+                            entry.label
+                        ),
+                        &key,
+                        Some("labels must match [a-z0-9][a-z0-9_-]{0,31}"),
+                    );
+                } else if server_labels.contains_key(entry.label.as_str()) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "site 'deny-list' label '{}' on site '{primary_host}' duplicates a server deny-list label",
+                            entry.label
+                        ),
+                        &key,
+                        Some("choose a site label that does not equal any server deny-list label"),
+                    );
+                } else if let Some(&first_idx) = site_labels.get(entry.label.as_str()) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "duplicate 'deny-list' label '{}' on site '{primary_host}' (already declared at index {first_idx})",
+                            entry.label
+                        ),
+                        &key,
+                        Some("give each deny list inside a site a unique label"),
+                    );
+                } else {
+                    site_labels.insert(entry.label.as_str(), idx);
+                }
+            }
         }
     }
 
@@ -453,12 +688,19 @@ impl ValidatorCtx<'_> {
         let mut inputs: Vec<&str> = Vec::new();
         inputs.extend(cfg.server.tls.cert.as_deref());
         inputs.extend(cfg.server.tls.client_ca.as_deref());
+        inputs.extend(cfg.server.deny_list_exempt.as_deref());
+        for dl in &cfg.server.deny_lists {
+            inputs.push(dl.path.as_str());
+        }
         for s in &cfg.sites {
             if let Some(t) = &s.tls {
                 inputs.extend(t.cert.as_deref());
                 inputs.extend(t.client_ca.as_deref());
             }
             inputs.extend(s.basic_auth.as_ref().map(|a| a.users_file.as_str()));
+            for dl in &s.deny_lists {
+                inputs.push(dl.path.as_str());
+            }
             for r in &s.routes {
                 inputs.extend(r.basic_auth.as_ref().map(|a| a.users_file.as_str()));
                 if let RouteHandler::ReverseProxy(rp) = &r.handler
@@ -1351,8 +1593,29 @@ impl ValidatorCtx<'_> {
                 None,
             );
         }
+        let mut seen_rewrite_labels: HashMap<&str, usize> = HashMap::new();
         for (r_idx, rule) in site.rewrites.iter().enumerate() {
             let key = format!("{prefix}.rewrite.rule[{r_idx}]");
+            if let Some(label) = &rule.label {
+                if !is_valid_deny_list_label(label) {
+                    self.error(
+                        "E313",
+                        format!("invalid rewrite rule label '{label}'"),
+                        &key,
+                        Some("labels must match [a-z0-9][a-z0-9_-]{0,31}"),
+                    );
+                } else if let Some(first_idx) = seen_rewrite_labels.insert(label.as_str(), r_idx) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "duplicate rewrite rule label '{label}' on site (first declared on rule #{})",
+                            first_idx + 1
+                        ),
+                        &key,
+                        Some("give each labeled rewrite rule in a site a unique label"),
+                    );
+                }
+            }
             if let Some(reason) = crate::schema::rewrite_rule_rejection(rule) {
                 self.error(
                     "E308",
@@ -3208,6 +3471,61 @@ fn is_valid_os_identity(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+#[cfg(windows)]
+fn is_absolute_deny_list_path(raw: &str) -> bool {
+    crate::schema::split_windows_deny_list_prefix(raw).is_some()
+}
+
+#[cfg(not(windows))]
+fn is_absolute_deny_list_path(raw: &str) -> bool {
+    raw.starts_with('/')
+}
+
+fn deny_list_path_rejection(raw: &str) -> Option<&'static str> {
+    if raw.is_empty() {
+        return Some("it must be an absolute path");
+    }
+    if raw.chars().any(char::is_control) {
+        return Some("it must not contain control characters");
+    }
+    #[cfg(windows)]
+    if raw.starts_with(r"\\?\") && raw.contains('/') {
+        return Some("verbatim path must not contain '/'");
+    }
+    if !is_absolute_deny_list_path(raw) {
+        return Some("it must be an absolute path");
+    }
+    #[cfg(windows)]
+    {
+        if raw.ends_with('/') || raw.ends_with('\\') {
+            return Some("it must not have a trailing '/'");
+        }
+        let Some((_, tail)) = crate::schema::split_windows_deny_list_prefix(raw) else {
+            return Some("it must be an absolute path");
+        };
+        if !tail.starts_with(['/', '\\']) {
+            return Some("it must name a file, not a root directory");
+        }
+        let body = tail.trim_start_matches(['/', '\\']);
+        if body.is_empty() {
+            return Some("it must name a file, not a root directory");
+        }
+        if body.split(['/', '\\']).any(|seg| seg == "." || seg == "..") {
+            return Some("it must not contain '.' or '..' components");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if raw.ends_with('/') {
+            return Some("it must not have a trailing '/'");
+        }
+        if raw.split('/').skip(1).any(|seg| seg == "." || seg == "..") {
+            return Some("it must not contain '.' or '..' components");
+        }
+    }
+    None
+}
+
 fn trusted_socket_producer_dir_rejection(raw: &str) -> Option<&'static str> {
     if !raw.starts_with('/') {
         return Some("it must be an absolute Unix path starting with '/'");
@@ -3758,7 +4076,16 @@ mod trusted_socket_producer_unit_tests {
                 });
         }
         let spans = SpanMap::new();
-        let out = validate_config(&cfg, "", &spans, Vec::new(), None, &[], None);
+        let out = validate_config(
+            &cfg,
+            "",
+            &spans,
+            Vec::new(),
+            None,
+            &[],
+            None,
+            &DenyListParseMeta::default(),
+        );
         assert_eq!(
             producer_diags(&out.errors),
             vec![(
@@ -3789,7 +4116,16 @@ mod trusted_socket_producer_unit_tests {
                 dir: " /run/php ".to_owned(),
                 user: "www-data".to_owned(),
             });
-        let ws_out = validate_config(&ws_cfg, "", &spans, Vec::new(), None, &[], None);
+        let ws_out = validate_config(
+            &ws_cfg,
+            "",
+            &spans,
+            Vec::new(),
+            None,
+            &[],
+            None,
+            &DenyListParseMeta::default(),
+        );
         assert_eq!(
             producer_diags(&ws_out.errors),
             vec![(

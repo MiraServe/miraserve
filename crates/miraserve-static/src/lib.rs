@@ -13733,6 +13733,43 @@ pub fn read_no_symlink_file_excluding(
 }
 
 #[cfg(windows)]
+fn validate_windows_relative_component(
+    seg: &std::ffi::OsStr,
+    full_path: &Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    // A component extracted from a verbatim (`\\?\`) path can contain `/` or a drive prefix
+    // (`C:foo`) that `cap_std::fs::Dir::open_with` would re-parse without the verbatim prefix as
+    // multiple components or a different path. Require a single identical `Component::Normal`
+    // containing no path separator.
+    if seg
+        .encode_wide()
+        .any(|u| u == u16::from(b'/') || u == u16::from(b'\\'))
+    {
+        return Err(format!(
+            "path '{}' contains component '{}' with embedded path separator",
+            full_path.display(),
+            seg.to_string_lossy()
+        ));
+    }
+    let mut reparsed = Path::new(seg).components();
+    let is_single_normal = matches!(
+        (reparsed.next(), reparsed.next()),
+        (Some(Component::Normal(parsed)), None) if parsed == seg
+    );
+    if !is_single_normal {
+        return Err(format!(
+            "path '{}' contains component '{}' that does not parse as a single relative component",
+            full_path.display(),
+            seg.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn open_child_dir_no_follow_windows(
     parent: &Dir,
     seg: &std::ffi::OsStr,
@@ -13901,6 +13938,523 @@ pub fn read_no_symlink_file_opened(
         Err(format!(
             "unsupported platform for no-symlink absolute file read '{}'",
             path.display()
+        ))
+    }
+}
+
+/// Typed failure returned by [`open_trusted_regular_file_no_follow`] and
+/// [`OpenedTrustedFile::read_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedFileOpenError {
+    /// Ownership or mode-bit trust violation on an ancestor directory or the leaf file (`E321`).
+    Untrusted(String),
+    /// Path open, symlink, file-type, metadata, read, or changed-while-read failure (`E317`).
+    Io(String),
+    /// File exceeded the per-file size limit (`E319`).
+    FileTooLarge(String),
+    /// File exceeded the remaining aggregate byte budget (`E319`).
+    AggregateBudgetExceeded(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStatSnapshot {
+    size: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    creation_time: Option<u64>,
+    #[cfg(windows)]
+    file_attributes: u64,
+    #[cfg(windows)]
+    volume_serial_number: u64,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(windows)]
+    number_of_links: u64,
+    #[cfg(not(any(unix, windows)))]
+    modified: std::time::SystemTime,
+}
+
+impl FileStatSnapshot {
+    #[cfg(unix)]
+    fn from_unix_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_windows_file(file: &std::fs::File) -> Result<Self, TrustedFileOpenError> {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0400;
+        let file_type = winapi_util::file::typ(file).map_err(|err| {
+            TrustedFileOpenError::Io(format!("failed to inspect opened file type: {err}"))
+        })?;
+        if !file_type.is_disk() {
+            return Err(TrustedFileOpenError::Io("is not a regular file".to_owned()));
+        }
+        let info = winapi_util::file::information(file).map_err(|err| {
+            TrustedFileOpenError::Io(format!("failed to inspect file metadata: {err}"))
+        })?;
+        if (info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(TrustedFileOpenError::Io(
+                "is a reparse point/symlink or not a regular file".to_owned(),
+            ));
+        }
+        let last_write_time = info.last_write_time().ok_or_else(|| {
+            TrustedFileOpenError::Io("failed to read file last-write time".to_owned())
+        })?;
+        Ok(Self {
+            size: info.file_size(),
+            last_write_time,
+            creation_time: info.creation_time(),
+            file_attributes: info.file_attributes(),
+            volume_serial_number: info.volume_serial_number(),
+            file_index: info.file_index(),
+            number_of_links: info.number_of_links(),
+        })
+    }
+
+    fn from_file(file: &std::fs::File) -> Result<Self, TrustedFileOpenError> {
+        #[cfg(unix)]
+        {
+            let meta = file.metadata().map_err(|err| {
+                TrustedFileOpenError::Io(format!("failed to inspect file after read: {err}"))
+            })?;
+            Ok(Self::from_unix_metadata(&meta))
+        }
+        #[cfg(windows)]
+        {
+            Self::from_windows_file(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = file.metadata().map_err(|err| {
+                TrustedFileOpenError::Io(format!("failed to inspect file after read: {err}"))
+            })?;
+            let modified = meta.modified().map_err(|err| {
+                TrustedFileOpenError::Io(format!("failed to read file modification time: {err}"))
+            })?;
+            Ok(Self {
+                size: meta.len(),
+                modified,
+            })
+        }
+    }
+}
+
+/// A regular file opened relative to a symlink-free, trust-validated ancestor chain.
+#[derive(Debug)]
+pub struct OpenedTrustedFile {
+    file: std::fs::File,
+    dev_ino: Option<(u64, u64)>,
+    snapshot: FileStatSnapshot,
+}
+
+impl OpenedTrustedFile {
+    /// Verified `(dev, ino)` identity of the opened handle, when provided by the platform.
+    #[must_use]
+    pub const fn dev_ino(&self) -> Option<(u64, u64)> {
+        self.dev_ino
+    }
+
+    /// Initial file size observed by `fstat` on the opened handle.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.snapshot.size
+    }
+
+    /// Reads at most `min(per_file_cap, remaining_aggregate)` bytes from the opened handle and
+    /// re-checks `fstat` afterwards, failing with [`TrustedFileOpenError::Io`]
+    /// (`"changed while being read"`) if size, mtime, or ctime changed during the read.
+    ///
+    /// # Errors
+    /// Returns [`TrustedFileOpenError::FileTooLarge`],
+    /// [`TrustedFileOpenError::AggregateBudgetExceeded`], or [`TrustedFileOpenError::Io`].
+    pub fn read_bounded(
+        self,
+        per_file_cap: u64,
+        remaining_aggregate: u64,
+    ) -> Result<Vec<u8>, TrustedFileOpenError> {
+        self.read_bounded_with_hook(per_file_cap, remaining_aggregate, || {})
+    }
+
+    /// Same as [`Self::read_bounded`], invoking `before_second_fstat` between reading the bytes
+    /// and re-checking `fstat` (used by tests to verify changed-while-being-read detection
+    /// deterministically).
+    ///
+    /// # Errors
+    /// As [`Self::read_bounded`].
+    pub fn read_bounded_with_hook(
+        self,
+        per_file_cap: u64,
+        remaining_aggregate: u64,
+        before_second_fstat: impl FnOnce(),
+    ) -> Result<Vec<u8>, TrustedFileOpenError> {
+        if self.snapshot.size > per_file_cap {
+            return Err(TrustedFileOpenError::FileTooLarge(format!(
+                "file size {} bytes exceeds per-file limit of {per_file_cap} bytes",
+                self.snapshot.size
+            )));
+        }
+        if self.snapshot.size > remaining_aggregate {
+            return Err(TrustedFileOpenError::AggregateBudgetExceeded(format!(
+                "file size {} bytes exceeds remaining aggregate byte budget of {remaining_aggregate} bytes",
+                self.snapshot.size
+            )));
+        }
+        let read_limit = per_file_cap.min(remaining_aggregate);
+        let initial_cap = usize::try_from(self.snapshot.size.min(read_limit)).unwrap_or(0);
+        let mut buf = Vec::with_capacity(initial_cap);
+        (&self.file)
+            .take(read_limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|err| TrustedFileOpenError::Io(format!("failed to read file: {err}")))?;
+        before_second_fstat();
+        let after_snap = FileStatSnapshot::from_file(&self.file)?;
+        if after_snap != self.snapshot {
+            return Err(TrustedFileOpenError::Io(
+                "changed while being read".to_owned(),
+            ));
+        }
+        let read_len = buf.len() as u64;
+        if read_len > per_file_cap {
+            return Err(TrustedFileOpenError::FileTooLarge(format!(
+                "file exceeded per-file limit of {per_file_cap} bytes during read"
+            )));
+        }
+        if read_len > remaining_aggregate {
+            return Err(TrustedFileOpenError::AggregateBudgetExceeded(format!(
+                "file exceeded remaining aggregate byte budget of {remaining_aggregate} bytes during read"
+            )));
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(unix)]
+fn check_trusted_ancestor_dir_unix(
+    fd: &rustix::fd::OwnedFd,
+    display_path: &str,
+    euid: u32,
+) -> Result<(), TrustedFileOpenError> {
+    let st = rustix::fs::fstat(fd).map_err(|err| {
+        TrustedFileOpenError::Io(format!(
+            "failed to inspect ancestor directory '{display_path}': {err}"
+        ))
+    })?;
+    let uid = st.st_uid;
+    #[allow(clippy::useless_conversion)]
+    let mode = u32::from(st.st_mode);
+    if uid != 0 && uid != euid {
+        return Err(TrustedFileOpenError::Untrusted(format!(
+            "ancestor directory '{display_path}' is owned by uid {uid} (must be owned by root or effective uid {euid})"
+        )));
+    }
+    let writable = (mode & 0o022) != 0;
+    let sticky_root = uid == 0 && (mode & 0o1000) != 0;
+    if writable && !sticky_root {
+        return Err(TrustedFileOpenError::Untrusted(format!(
+            "ancestor directory '{display_path}' is group- or world-writable (mode {:04o})",
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn open_trusted_regular_file_no_follow_unix_at_root(
+    mut dir_fd: rustix::fd::OwnedFd,
+    path: &Path,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] expected_alias_uid: u32,
+) -> Result<OpenedTrustedFile, TrustedFileOpenError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err(TrustedFileOpenError::Io("path must be absolute".to_owned()));
+    }
+    let mut segments: Vec<&OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(TrustedFileOpenError::Io(
+                    "path contains disallowed traversal or prefix component".to_owned(),
+                ));
+            }
+            Component::Normal(seg) => segments.push(seg),
+        }
+    }
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(TrustedFileOpenError::Io("path has no file name".to_owned()));
+    };
+
+    #[cfg(target_os = "linux")]
+    let dir_open_base = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let dir_open_base = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+
+    let euid = rustix::process::geteuid().as_raw();
+    check_trusted_ancestor_dir_unix(&dir_fd, "/", euid)?;
+
+    let mut anc_display = String::new();
+    for (idx, seg) in parents.iter().enumerate() {
+        #[cfg(target_os = "macos")]
+        {
+            if idx == 0 && (*seg == OsStr::new("var") || *seg == OsStr::new("tmp")) {
+                let link_st =
+                    rustix::fs::statat(&dir_fd, *seg, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(|err| {
+                            TrustedFileOpenError::Io(format!(
+                                "inaccessible ancestor directory '{}': {err}",
+                                seg.to_string_lossy()
+                            ))
+                        })?;
+                if rustix::fs::FileType::from_raw_mode(link_st.st_mode)
+                    == rustix::fs::FileType::Symlink
+                {
+                    let expected_target: &[u8] = if *seg == OsStr::new("tmp") {
+                        b"private/tmp"
+                    } else {
+                        b"private/var"
+                    };
+                    let target =
+                        rustix::fs::readlinkat(&dir_fd, *seg, Vec::new()).map_err(|err| {
+                            TrustedFileOpenError::Io(format!(
+                                "failed to read ancestor symbolic link '{}': {err}",
+                                seg.to_string_lossy()
+                            ))
+                        })?;
+                    if link_st.st_uid != expected_alias_uid || target.as_bytes() != expected_target
+                    {
+                        return Err(TrustedFileOpenError::Io(format!(
+                            "traverses unexpected symbolic link ancestor '{}'",
+                            seg.to_string_lossy()
+                        )));
+                    }
+                    // Walk and validate the physical `/private` ancestor and physical `/private/{tmp,var}`
+                    // component without following symlinks (A5).
+                    let priv_fd = openat(
+                        &dir_fd,
+                        "private",
+                        dir_open_base | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )
+                    .map_err(|err| {
+                        TrustedFileOpenError::Io(format!(
+                            "traverses symbolic link or inaccessible ancestor directory 'private': {err}"
+                        ))
+                    })?;
+                    check_trusted_ancestor_dir_unix(&priv_fd, "/private", euid)?;
+                    let next_fd = openat(
+                        &priv_fd,
+                        *seg,
+                        dir_open_base | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )
+                    .map_err(|err| {
+                        TrustedFileOpenError::Io(format!(
+                            "traverses symbolic link or inaccessible ancestor directory 'private/{}': {err}",
+                            seg.to_string_lossy()
+                        ))
+                    })?;
+                    anc_display = format!("/private/{}", seg.to_string_lossy());
+                    check_trusted_ancestor_dir_unix(&next_fd, &anc_display, euid)?;
+                    dir_fd = next_fd;
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = idx;
+
+        anc_display.push('/');
+        anc_display.push_str(&seg.to_string_lossy());
+        dir_fd = openat(
+            &dir_fd,
+            *seg,
+            dir_open_base | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            TrustedFileOpenError::Io(format!(
+                "traverses symbolic link or inaccessible ancestor directory '{}': {err}",
+                seg.to_string_lossy()
+            ))
+        })?;
+        check_trusted_ancestor_dir_unix(&dir_fd, &anc_display, euid)?;
+    }
+
+    let file_fd = openat(
+        &dir_fd,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        TrustedFileOpenError::Io(format!(
+            "failed to open file without following symlinks: {err}"
+        ))
+    })?;
+    let file = std::fs::File::from(file_fd);
+    let meta = file
+        .metadata()
+        .map_err(|err| TrustedFileOpenError::Io(format!("failed to inspect opened file: {err}")))?;
+    // A8: inspect ownership and mode (`E321`) on the opened object before file-type (`E317`).
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if uid != 0 && uid != euid {
+        return Err(TrustedFileOpenError::Untrusted(format!(
+            "file is owned by uid {uid} (must be owned by root or effective uid {euid})"
+        )));
+    }
+    if (mode & 0o022) != 0 {
+        return Err(TrustedFileOpenError::Untrusted(format!(
+            "file is group- or world-writable (mode {:04o})",
+            mode & 0o7777
+        )));
+    }
+    if !meta.is_file() {
+        return Err(TrustedFileOpenError::Io("is not a regular file".to_owned()));
+    }
+    let dev_ino = Some((meta.dev(), meta.ino()));
+    let snapshot = FileStatSnapshot::from_unix_metadata(&meta);
+    Ok(OpenedTrustedFile {
+        file,
+        dev_ino,
+        snapshot,
+    })
+}
+
+/// Opens an absolute regular file without following symlinks and enforces Unix mode-bit and
+/// ownership trust rules on every ancestor directory up to `/` and on the opened leaf file:
+/// - Ancestor directories must be owned by root or the effective UID, and must not be group- or
+///   world-writable unless sticky and root-owned (the `/tmp` rule).
+/// - The opened leaf must be a regular file owned by root or the effective UID, and must not be
+///   group- or world-writable.
+/// - On Windows, no ownership check is performed, while no-reparse-point traversal, regular-file
+///   checks, and handle-metadata stability checks are enforced.
+///
+/// # Errors
+/// Returns [`TrustedFileOpenError::Untrusted`] (`E321`) or [`TrustedFileOpenError::Io`] (`E317`).
+#[allow(clippy::too_many_lines)]
+pub fn open_trusted_regular_file_no_follow(
+    path: &Path,
+) -> Result<OpenedTrustedFile, TrustedFileOpenError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        #[cfg(target_os = "linux")]
+        let dir_open_base = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let dir_open_base = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root_fd = openat(CWD, "/", dir_open_base, Mode::empty()).map_err(|err| {
+            TrustedFileOpenError::Io(format!("failed to open root directory '/': {err}"))
+        })?;
+        open_trusted_regular_file_no_follow_unix_at_root(root_fd, path, 0)
+    }
+
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        use std::ffi::OsStr;
+        use std::os::windows::fs::MetadataExt as _;
+        use std::path::Component;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        if !path.is_absolute() {
+            return Err(TrustedFileOpenError::Io("path must be absolute".to_owned()));
+        }
+        let mut root_anchor = PathBuf::new();
+        let mut segments: Vec<&OsStr> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => root_anchor.push(p.as_os_str()),
+                Component::RootDir => root_anchor.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(TrustedFileOpenError::Io(
+                        "path contains disallowed parent traversal component".to_owned(),
+                    ));
+                }
+                Component::Normal(seg) => {
+                    validate_windows_relative_component(seg, path)
+                        .map_err(TrustedFileOpenError::Io)?;
+                    segments.push(seg);
+                }
+            }
+        }
+        let Some((leaf, parents)) = segments.split_last() else {
+            return Err(TrustedFileOpenError::Io("path has no file name".to_owned()));
+        };
+        if root_anchor.as_os_str().is_empty() {
+            return Err(TrustedFileOpenError::Io(
+                "path has no root anchor".to_owned(),
+            ));
+        }
+
+        let dir = open_dir_chain_no_follow_windows(path, &root_anchor, parents)
+            .map_err(TrustedFileOpenError::Io)?;
+        validate_windows_relative_component(leaf, path).map_err(TrustedFileOpenError::Io)?;
+        let mut leaf_opts = cap_std::fs::OpenOptions::new();
+        leaf_opts.read(true);
+        // Allow concurrent readers and rename/delete replacement, but reject conflicting file
+        // sharing modes for the duration of the open handle (`E317` on sharing violation, P2-4).
+        leaf_opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        leaf_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = dir.open_with(leaf, &leaf_opts).map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                TrustedFileOpenError::Io(format!("conflicting file sharing mode: {err}"))
+            } else {
+                TrustedFileOpenError::Io(format!(
+                    "failed to open file without following symlinks: {err}"
+                ))
+            }
+        })?;
+        let std_file = file.into_std();
+        let meta = std_file.metadata().map_err(|err| {
+            TrustedFileOpenError::Io(format!("failed to inspect opened file: {err}"))
+        })?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+            return Err(TrustedFileOpenError::Io(
+                "is a reparse point/symlink or not a regular file".to_owned(),
+            ));
+        }
+        let snapshot = FileStatSnapshot::from_windows_file(&std_file)?;
+        let dev_ino = Some((snapshot.volume_serial_number, snapshot.file_index));
+        Ok(OpenedTrustedFile {
+            file: std_file,
+            dev_ino,
+            snapshot,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(TrustedFileOpenError::Io(
+            "unsupported platform for trusted no-symlink file open".to_owned(),
         ))
     }
 }
@@ -26781,6 +27335,137 @@ mod root_read_policy_tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_open_checks_ownership_and_mode_before_fifo_file_type()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("ms-static-fifo-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+
+        let fifo_bad = dir.join("bad.fifo");
+        let st_bad = std::process::Command::new("mkfifo")
+            .arg(&fifo_bad)
+            .status()?;
+        assert!(st_bad.success(), "mkfifo failed for bad.fifo");
+        std::fs::set_permissions(&fifo_bad, std::fs::Permissions::from_mode(0o666))?;
+
+        let res_bad = super::open_trusted_regular_file_no_follow(&fifo_bad);
+        assert!(
+            matches!(res_bad, Err(super::TrustedFileOpenError::Untrusted(_))),
+            "mode-0666 FIFO must fail E321 trust before E317 type, got: {res_bad:?}"
+        );
+
+        let fifo_ok_mode = dir.join("trusted.fifo");
+        let st_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo_ok_mode)
+            .status()?;
+        assert!(st_ok.success(), "mkfifo failed for trusted.fifo");
+        std::fs::set_permissions(&fifo_ok_mode, std::fs::Permissions::from_mode(0o640))?;
+
+        let res_ok_mode = super::open_trusted_regular_file_no_follow(&fifo_ok_mode);
+        assert!(
+            matches!(res_ok_mode, Err(super::TrustedFileOpenError::Io(_))),
+            "mode-0640 FIFO must fail E317 non-regular file, got: {res_ok_mode:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tmp_and_var_aliases_validate_physical_private_ancestor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let euid = rustix::process::geteuid().as_raw();
+        let fake_root =
+            std::env::temp_dir().join(format!("ms-static-macos-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_root);
+        std::fs::create_dir_all(fake_root.join("private/tmp/lists"))?;
+        std::fs::create_dir_all(fake_root.join("private/var/lists"))?;
+        std::fs::set_permissions(&fake_root, std::fs::Permissions::from_mode(0o750))?;
+        std::fs::set_permissions(
+            fake_root.join("private"),
+            std::fs::Permissions::from_mode(0o750),
+        )?;
+        std::fs::set_permissions(
+            fake_root.join("private/tmp"),
+            std::fs::Permissions::from_mode(0o750),
+        )?;
+        std::fs::set_permissions(
+            fake_root.join("private/tmp/lists"),
+            std::fs::Permissions::from_mode(0o750),
+        )?;
+        std::fs::set_permissions(
+            fake_root.join("private/var"),
+            std::fs::Permissions::from_mode(0o750),
+        )?;
+        std::fs::set_permissions(
+            fake_root.join("private/var/lists"),
+            std::fs::Permissions::from_mode(0o750),
+        )?;
+        std::os::unix::fs::symlink("private/tmp", fake_root.join("tmp"))?;
+        std::os::unix::fs::symlink("private/var", fake_root.join("var"))?;
+
+        let f_tmp = fake_root.join("private/tmp/lists/a.txt");
+        let f_var = fake_root.join("private/var/lists/b.txt");
+        std::fs::write(&f_tmp, b"192.0.2.1\n")?;
+        std::fs::write(&f_var, b"192.0.2.2\n")?;
+        std::fs::set_permissions(&f_tmp, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::set_permissions(&f_var, std::fs::Permissions::from_mode(0o640))?;
+
+        let open_fake = |virt: &str| {
+            let root_fd = openat(
+                CWD,
+                &fake_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| super::TrustedFileOpenError::Io(e.to_string()))?;
+            super::open_trusted_regular_file_no_follow_unix_at_root(
+                root_fd,
+                std::path::Path::new(virt),
+                euid,
+            )
+        };
+
+        // Trusted `/private` (0750): both `/tmp/...` and `/var/...` aliases open cleanly.
+        assert!(open_fake("/tmp/lists/a.txt").is_ok());
+        assert!(open_fake("/var/lists/b.txt").is_ok());
+
+        // Group-writable non-sticky `/private` (0770): BOTH `/tmp/...` and `/var/...`
+        // must validate physical `/private` and return Untrusted (E321), matching `/private/...`.
+        std::fs::set_permissions(
+            fake_root.join("private"),
+            std::fs::Permissions::from_mode(0o770),
+        )?;
+        for virt in [
+            "/tmp/lists/a.txt",
+            "/private/tmp/lists/a.txt",
+            "/var/lists/b.txt",
+            "/private/var/lists/b.txt",
+        ] {
+            let res = open_fake(virt);
+            assert!(
+                matches!(res, Err(super::TrustedFileOpenError::Untrusted(ref msg)) if msg.contains("/private")),
+                "expected E321 citing /private for '{virt}', got: {res:?}"
+            );
+        }
+
+        let _ = std::fs::set_permissions(
+            fake_root.join("private"),
+            std::fs::Permissions::from_mode(0o750),
+        );
+        let _ = std::fs::remove_dir_all(&fake_root);
         Ok(())
     }
 }

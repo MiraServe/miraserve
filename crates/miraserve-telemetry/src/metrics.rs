@@ -54,6 +54,8 @@ pub enum SecurityBlockReason {
     McpRbac,
     /// WASM plugin sandbox trapped (fuel, memory, or timeout).
     WasmSandbox,
+    /// Server or site IP/CIDR deny list refused the request (matched list or unknown client).
+    DenyList,
 }
 
 /// Outcome label for `miraserve_file_cache_events_total`.
@@ -110,6 +112,7 @@ pub struct TelemetryRegistry {
     sec_bot_auth: AtomicU64,
     sec_mcp_rbac: AtomicU64,
     sec_wasm_sandbox: AtomicU64,
+    sec_deny_list: AtomicU64,
 
     // WASM plugin invocations & fuel
     wasm_ok: AtomicU64,
@@ -195,6 +198,7 @@ impl TelemetryRegistry {
             SecurityBlockReason::BotAuth => &self.sec_bot_auth,
             SecurityBlockReason::McpRbac => &self.sec_mcp_rbac,
             SecurityBlockReason::WasmSandbox => &self.sec_wasm_sandbox,
+            SecurityBlockReason::DenyList => &self.sec_deny_list,
         };
         ctr.fetch_add(1, Ordering::Relaxed);
     }
@@ -374,6 +378,7 @@ impl TelemetryRegistry {
             ("bot_auth", &self.sec_bot_auth),
             ("mcp_rbac", &self.sec_mcp_rbac),
             ("wasm_sandbox", &self.sec_wasm_sandbox),
+            ("deny_list", &self.sec_deny_list),
         ] {
             let _ = writeln!(
                 out,

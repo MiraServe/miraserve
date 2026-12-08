@@ -160,6 +160,8 @@ struct JsonCheckReport<'a> {
     summary: Option<CheckSummary>,
     errors: Vec<ConfigIssue>,
     warnings: Vec<ConfigIssue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deny_lists: Option<Vec<miraserve_core::DenyListRefReport>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,21 +572,55 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
     }
 
     // Optional `--fs` disk readability,
-    // symlink/overlap docroot confinement (`E301`), & PEM/pair/keyd verification.
-    let (fs_errors, classified_for_notes, socket_access_status): (
+    // symlink/overlap docroot confinement (`E301`), deny-list checks, & PEM/pair/keyd verification.
+    let (
+        fs_errors,
+        classified_for_notes,
+        socket_access_status,
+        deny_list_report,
+        deny_list_w036,
+    ): (
         Vec<ConfigIssue>,
         Option<Config>,
         FastCgiSocketAccessNotes,
+        Vec<miraserve_core::DenyListRefReport>,
+        Vec<miraserve_core::DenyListShortPrefixWarning>,
     ) = if args.fs {
-        let (issues, _, classified, sock_notes) = collect_filesystem_issues_classified(
-            loaded,
-            cfg_path_opt,
-            args.acme_dir.as_deref(),
-            args.keyd_auth_secret_file.as_deref(),
-        );
-        (issues, Some(classified), sock_notes)
+        let check_landlock_grants =
+            cfg!(target_os = "linux") && loaded.config.server.sandbox.landlock && !args.no_sandbox;
+        let mut extra_writable_dirs = Vec::new();
+        if args.log_max_bytes > 0 {
+            for log_path in [args.log_file.as_deref(), args.access_log.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    extra_writable_dirs.push(parent.to_path_buf());
+                } else if !log_path.is_absolute()
+                    && let Ok(cwd) = std::env::current_dir()
+                {
+                    extra_writable_dirs.push(cwd);
+                }
+            }
+        }
+        let (issues, _, classified, sock_notes, dl_report, dl_w036) =
+            collect_filesystem_issues_classified(
+                loaded,
+                cfg_path_opt,
+                args.acme_dir.as_deref(),
+                args.keyd_auth_secret_file.as_deref(),
+                check_landlock_grants,
+                &extra_writable_dirs,
+            );
+        (issues, Some(classified), sock_notes, dl_report, dl_w036)
     } else {
-        (Vec::new(), None, FastCgiSocketAccessNotes::default())
+        (
+            Vec::new(),
+            None,
+            FastCgiSocketAccessNotes::default(),
+            miraserve_core::deny_list_refs_without_fs(&loaded.config),
+            Vec::new(),
+        )
     };
 
     // `--fs` diagnostics that the server tolerates at runtime are warnings, not errors.
@@ -592,6 +628,21 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
         .into_iter()
         .partition(|issue| issue.severity == Severity::Error);
     filtered_warnings.extend(fs_warnings);
+    // W036 is emitted only in the `check` command's reporting layer (never in reload preflight).
+    for warn in deny_list_w036 {
+        filtered_warnings.push(ConfigIssue {
+            code: "W036".to_owned(),
+            severity: Severity::Warning,
+            message: warn.format_message(),
+            path: Some(warn.ref_name.clone()),
+            help: Some(
+                "review broad CIDR entries or exempt trusted addresses with 'deny-list-exempt'"
+                    .to_owned(),
+            ),
+            label: None,
+            location: loaded.location_for(&warn.ref_name),
+        });
+    }
 
     #[cfg(target_os = "linux")]
     let landlock_probe = {
@@ -702,6 +753,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                 errors: fs_errors,
                 warnings: filtered_warnings,
                 notes,
+                deny_lists: Some(deny_list_report),
                 io_error: None,
                 config: if args.dump_normalized {
                     Some(&loaded.config)
@@ -752,6 +804,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                             | "W033"
                             | "W034"
                             | "W035"
+                            | "W036"
                     )
                 }) {
                     let san =
@@ -1033,6 +1086,25 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                 }
             } else if !args.quiet {
                 let mut stdout = io::stdout().lock();
+                if args.fs {
+                    for entry in &deny_list_report {
+                        if let Some(count) = entry.entries {
+                            if let Some(label) = entry.label.as_deref() {
+                                let _ = writeln!(
+                                    stdout,
+                                    "deny-list \"{label}\": {count} entries ({})",
+                                    entry.path
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    stdout,
+                                    "deny-list-exempt: {count} entries ({})",
+                                    entry.path
+                                );
+                            }
+                        }
+                    }
+                }
                 let pqc_label = if summary.pqc_hybrid {
                     "X25519MLKEM768 enabled"
                 } else {
@@ -2073,8 +2145,15 @@ pub(crate) fn collect_filesystem_issues_and_quarantined(
     acme_dir: Option<&Path>,
     keyd_auth_secret_file: Option<&Path>,
 ) -> (Vec<ConfigIssue>, Vec<QuarantinedSiteReport>) {
-    let (issues, quarantined, _, _) =
-        collect_filesystem_issues_classified(loaded, config_path, acme_dir, keyd_auth_secret_file);
+    let check_landlock_grants = cfg!(target_os = "linux") && loaded.config.server.sandbox.landlock;
+    let (issues, quarantined, _, _, _, _) = collect_filesystem_issues_classified(
+        loaded,
+        config_path,
+        acme_dir,
+        keyd_auth_secret_file,
+        check_landlock_grants,
+        &[],
+    );
     (issues, quarantined)
 }
 
@@ -2084,11 +2163,15 @@ fn collect_filesystem_issues_classified(
     config_path: Option<&Path>,
     acme_dir: Option<&Path>,
     keyd_auth_secret_file: Option<&Path>,
+    check_landlock_grants: bool,
+    extra_writable_dirs: &[PathBuf],
 ) -> (
     Vec<ConfigIssue>,
     Vec<QuarantinedSiteReport>,
     Config,
     FastCgiSocketAccessNotes,
+    Vec<miraserve_core::DenyListRefReport>,
+    Vec<miraserve_core::DenyListShortPrefixWarning>,
 ) {
     let config = &loaded.config;
     let mut errors = Vec::new();
@@ -2702,8 +2785,54 @@ fn collect_filesystem_issues_classified(
                 .push_str("; that site will return 503 Service Unavailable");
         }
     }
+    // Deny lists (and deny-list-exempt) are activation-wide prerequisites outside tenant
+    // quarantine (A7): evaluate every configured reference on the original config and report
+    // any error as a server-wide error (never downgraded to W026).
+    let extra_secret_files: Vec<PathBuf> = keyd_auth_secret_file
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    let grant_validator = check_landlock_grants.then(|| {
+        miraserve_core::DenyListGrantValidator::from_config(
+            config,
+            acme_dir,
+            &extra_secret_files,
+            extra_writable_dirs,
+        )
+    });
+    let grant_check_closure = |path: &Path| {
+        if let Some(validator) = grant_validator.as_ref() {
+            validator.validate_list_file(path)
+        } else {
+            Ok(())
+        }
+    };
+    let deny_list_outcome = miraserve_core::load_deny_lists_with_grant_check(
+        config,
+        check_landlock_grants
+            .then_some(&grant_check_closure as miraserve_core::ParentGrantCheck<'_>),
+    );
+    if let Err(err) = deny_list_outcome.result {
+        server_wide_errors.push(ConfigIssue {
+            code: err.code.to_owned(),
+            severity: Severity::Error,
+            message: err.format_check_message(),
+            path: Some(err.ref_name.clone()),
+            help: None,
+            label: None,
+            location: loaded.location_for(&err.ref_name),
+        });
+    }
+
     errors.extend(server_wide_errors);
-    (errors, quarantined, classified, socket_access_notes)
+    (
+        errors,
+        quarantined,
+        classified,
+        socket_access_notes,
+        deny_list_outcome.report,
+        deny_list_outcome.short_prefix_warnings,
+    )
 }
 
 fn handle_error(err: &ConfigError, args: &CheckArgs) -> ExitCode {
@@ -2730,6 +2859,7 @@ fn handle_error(err: &ConfigError, args: &CheckArgs) -> ExitCode {
                 errors: err.validation_errors().to_vec(),
                 warnings: err.validation_warnings().to_vec(),
                 notes: err_notes,
+                deny_lists: None,
                 io_error,
                 config: None,
             };

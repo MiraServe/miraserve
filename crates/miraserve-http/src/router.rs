@@ -48,15 +48,16 @@ use miraserve_wasm::WasmPluginRuntime;
 use tokio::sync::Semaphore;
 use tracing::warn;
 
+use crate::deny_list::{CompiledDenyList, CompiledNamedDenyList, load_deny_lists};
+#[cfg(test)]
+use crate::empty_http_body;
 use crate::headers::{alt_svc_header_value, apply_security_headers, redirect_headers};
 use crate::pages::{
     CustomErrorPage, DEFAULT_RETRY_AFTER_SECS, ErrorPageContext, MAX_CUSTOM_ERROR_PAGE_BYTES,
     SiteErrorPages, WelcomePageContext, custom_page_content_type, format_http_protocol,
     format_tls_summary, generate_request_id_inline, render_error_response, render_welcome_response,
 };
-use crate::{
-    HttpBody, HttpError, PipeReqBody, PipeRespBody, RequestContext, empty_http_body, full_http_body,
-};
+use crate::{HttpBody, HttpError, PipeReqBody, PipeRespBody, RequestContext, full_http_body};
 
 /// Prefix for RFC 8555 ACME HTTP-01 validation tokens.
 const ACME_HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
@@ -87,6 +88,7 @@ fn markdown_semaphore() -> &'static Arc<Semaphore> {
 
 /// Compiled immutable routing table swapped atomically via `ArcSwap` during hot reload.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CompiledRouter {
     sites: Vec<CompiledSite>,
     /// First-match-wins exact host index built at compile time (`normalized_host -> site_idx`).
@@ -120,6 +122,14 @@ pub struct CompiledRouter {
     file_cache: Option<Arc<miraserve_static::FileCache>>,
     /// Cached boolean mirror of `file_cache.is_some()` for setting the ACME filesystem-probe flag.
     has_file_cache: bool,
+    /// Optional server-wide exempt set (`server.deny-list-exempt`).
+    deny_list_exempt: Option<Arc<CompiledDenyList>>,
+    /// Server-wide deny lists in configuration order.
+    server_deny_lists: Arc<[CompiledNamedDenyList]>,
+    /// True when at least one server-wide deny list has at least one entry.
+    server_lists_active: bool,
+    /// Configured `server.telemetry.redact_logs` flag used by standalone `serve_https_redirect`.
+    redact_logs: bool,
 }
 
 /// Why a compiled site answers 503 as a whole, with its warning code: isolated before
@@ -438,7 +448,28 @@ struct CompiledSite {
     has_file_cache: bool,
     /// Optional opaque per-site access-log tag (`site.log-tag`).
     log_tag: Option<Arc<str>>,
+    /// Optional server-wide exempt set shared from the router snapshot.
+    deny_list_exempt: Option<Arc<CompiledDenyList>>,
+    /// Server-wide deny lists shared from the router snapshot.
+    server_deny_lists: Arc<[CompiledNamedDenyList]>,
+    /// Site-specific deny lists in configuration order.
+    site_deny_lists: Box<[CompiledNamedDenyList]>,
+    /// True when at least one applicable deny list (server or site) has at least one entry.
+    lists_active: bool,
     routes: Vec<CompiledRoute>,
+}
+
+impl CompiledSite {
+    /// Evaluates the server and site deny lists in configuration order, honoring the server
+    /// exempt file and the unknown-client rule (§3.5). Caller checks `self.lists_active` first.
+    fn evaluate_deny_lists(&self, policy_ip: Option<IpAddr>) -> Option<DenyCause> {
+        evaluate_deny_list_chain(
+            self.deny_list_exempt.as_deref(),
+            &self.server_deny_lists,
+            &self.site_deny_lists,
+            policy_ip,
+        )
+    }
 }
 
 /// Pre-first-filesystem-access snapshot carried across router stages and internal rewrites for
@@ -619,6 +650,10 @@ impl<'a> ErrorMeta<'a> {
         let status = resp.status();
         if !(status.is_client_error() || status.is_server_error()) {
             return resp;
+        }
+        #[cfg(test)]
+        if site_pages.is_some() {
+            UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         }
         let allow = resp.headers().get(ALLOW).cloned();
         let content_range = resp.headers().get(CONTENT_RANGE).cloned();
@@ -891,22 +926,264 @@ fn compile_access(rules: &[miraserve_config::AccessRule]) -> Result<Arc<[AccessL
     Ok(Arc::from(compiled))
 }
 
-/// Whether the visitor may proceed: the first line that matches decides, and a visitor no line
-/// matches is allowed (as in Nginx). Without a known address only `all` lines can match.
-fn access_allows(lines: &[AccessLine], ip: Option<IpAddr>) -> bool {
-    for line in lines {
-        let matches = match (line.source, ip) {
-            (None, _) => true,
-            (Some(cidr), Some(ip)) => cidr.contains(ip),
-            // The visitor's address is not known (a trusted proxy sent no usable
-            // X-Forwarded-For): a list that names addresses cannot be decided, so refuse.
-            (Some(_), None) => return false,
-        };
-        if matches {
-            return line.allow;
+/// Typed access-log `deny` field value (§4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DenyCause {
+    /// Static reason string (`access`, `access-unknown-client`, `deny-list-unknown-client`).
+    Static(&'static str),
+    /// Preformatted shared reason string (`deny-list:<label>`, `rewrite:<id>`,
+    /// `rewrite-unknown-client:<id>`).
+    Shared(Arc<str>),
+}
+
+impl DenyCause {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s,
         }
     }
-    true
+}
+
+/// Typed refusal cause paired with the strict policy IP from the deciding router snapshot
+/// (§4.1, §4.2, A6).
+#[derive(Debug, Clone)]
+pub(crate) struct DenyOutcome {
+    pub(crate) cause: DenyCause,
+    pub(crate) policy_ip: Option<IpAddr>,
+    /// Validated host override carried by Welcome denials so `Host: example.test:8443` logs
+    /// `example.test` and hostless HTTP/1.0 logs `""` (finding #12).
+    pub(crate) validated_host: Option<String>,
+}
+
+/// Pre-looked-up in-memory ACME HTTP-01 challenge result carried from `classify_h2_stream_exec`
+/// into request dispatch so the in-memory store is queried at most once per request (A3, #9).
+#[derive(Debug, Clone)]
+struct PreclassifiedAcmeMemoryLookup {
+    key_auth: Option<String>,
+}
+
+/// Marks a response generated by a deny list (403 denial or list-triggered HTTP/3 migration 421)
+/// so the finalizer writes exact `Cache-Control: no-store, private` and strips CDN cache-override
+/// headers after site header rules (A4).
+#[derive(Debug, Clone, Copy)]
+struct DenyListResponse;
+
+/// Marker placed on a request whose deny-list evaluation was deferred for an eligible site
+/// `/.well-known/acme-challenge/*` route (A3, A14 item 1). Carries the strict policy IP and
+/// pre-rewrite route index so any exit point that leaves the challenge route evaluates the lists
+/// before serving the new target.
+#[derive(Debug, Clone, Copy)]
+struct DeferredAcmeDenyCheck {
+    policy_ip: Option<IpAddr>,
+    route_idx: usize,
+}
+
+/// Metadata returned when the redirect branch denies a request via server deny lists (§4.2).
+#[derive(Debug, Clone)]
+pub(crate) struct RedirectDenyInfo {
+    pub(crate) cause: DenyCause,
+    pub(crate) policy_ip: Option<IpAddr>,
+    pub(crate) validated_host: String,
+}
+
+/// Exact site route pattern eligible for the site-route ACME exemption (A3, A13, A14 item 1).
+const ACME_CHALLENGE_ROUTE_PATTERN: &str = "/.well-known/acme-challenge/*";
+
+/// Evaluates exempt + server lists + site lists in §3.5 order. Caller checks `lists_active`.
+fn evaluate_deny_list_chain(
+    exempt: Option<&CompiledDenyList>,
+    server_lists: &[CompiledNamedDenyList],
+    site_lists: &[CompiledNamedDenyList],
+    policy_ip: Option<IpAddr>,
+) -> Option<DenyCause> {
+    let Some(ip) = policy_ip else {
+        return Some(DenyCause::Static("deny-list-unknown-client"));
+    };
+    if exempt.is_some_and(|ex| ex.contains(ip)) {
+        return None;
+    }
+    for list in server_lists {
+        if list.set.contains(ip) {
+            return Some(DenyCause::Shared(Arc::clone(&list.deny_value)));
+        }
+    }
+    for list in site_lists {
+        if list.set.contains(ip) {
+            return Some(DenyCause::Shared(Arc::clone(&list.deny_value)));
+        }
+    }
+    None
+}
+
+/// Applies A4 denial headers: sets exact `Cache-Control: no-store, private` and strips
+/// `Surrogate-Control`, `X-Accel-Expires`, and every header ending in `cdn-cache-control`.
+fn apply_deny_list_headers(headers: &mut HeaderMap) {
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            s == "surrogate-control" || s == "x-accel-expires" || s.ends_with("cdn-cache-control")
+        })
+        .cloned()
+        .collect();
+    for field in to_remove {
+        headers.remove(field);
+    }
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+}
+
+/// Builds the built-in 403 refusal for a deny-list match or unknown-client decision on a site
+/// path, attaching `DenyListResponse` and `DenyOutcome` and stripping any route header marker.
+fn build_site_deny_list_response(
+    err_meta: &ErrorMeta<'_>,
+    cause: DenyCause,
+    policy_ip: Option<IpAddr>,
+) -> Response<PipeRespBody> {
+    let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
+    resp.extensions_mut().insert(DenyListResponse);
+    resp.extensions_mut().insert(DenyOutcome {
+        cause,
+        policy_ip,
+        validated_host: None,
+    });
+    without_route_headers(resp)
+}
+
+/// Evaluates deferred deny-list enforcement from a previously removed [`DeferredAcmeDenyCheck`]
+/// marker (used when the request was already consumed, such as after reverse-proxy forwarding).
+fn maybe_deny_deferred_acme_marker(
+    site: &CompiledSite,
+    deferred: Option<DeferredAcmeDenyCheck>,
+    err_meta: &ErrorMeta<'_>,
+    telemetry: &TelemetryRegistry,
+) -> Option<Response<PipeRespBody>> {
+    let DeferredAcmeDenyCheck { policy_ip, .. } = deferred?;
+    let cause = site.evaluate_deny_lists(policy_ip)?;
+    telemetry.record_security_block(SecurityBlockReason::DenyList);
+    Some(build_site_deny_list_response(err_meta, cause, policy_ip))
+}
+
+/// Evaluates deferred deny-list enforcement when an initially exempt ACME challenge-route request
+/// leaves the challenge route or produces a non-exempt response (A3, A14 item 1). Removes the
+/// deferred marker once evaluated.
+fn maybe_deny_deferred_acme<B>(
+    site: &CompiledSite,
+    req: &mut Request<B>,
+    err_meta: &ErrorMeta<'_>,
+    telemetry: &TelemetryRegistry,
+) -> Option<Response<PipeRespBody>> {
+    let deferred = req.extensions_mut().remove::<DeferredAcmeDenyCheck>();
+    maybe_deny_deferred_acme_marker(site, deferred, err_meta, telemetry)
+}
+
+/// Returns `true` when a static challenge handler's response is its own successful challenge file
+/// (`2xx` or `304 Not Modified`), as opposed to a redirect, `404`, or other error that must run
+/// the deferred deny-list check before any tenant-controlled error page is selected (A3, #1, #7).
+#[inline]
+const fn is_exempt_static_challenge_status(status: StatusCode) -> bool {
+    let code = status.as_u16();
+    (code >= 200 && code < 300) || code == StatusCode::NOT_MODIFIED.as_u16()
+}
+
+/// Returns `true` when a site handler dispatched *before* `site.routes` (`ai-publish.mcp-endpoint`
+/// or OAuth 2.1 Protected Resource Metadata) will handle `canonical_path` instead of any route
+/// (finding #2).
+fn pre_route_handler_intercepts(
+    site: &CompiledSite,
+    canonical_path: &str,
+    path_flags: PathFlags,
+) -> bool {
+    site.ai_publish
+        .as_ref()
+        .and_then(|p| p.mcp_endpoint.as_ref())
+        .is_some_and(|(ep, _)| canonical_path == ep.as_str())
+        || (!path_flags.has_strict_fs_violation()
+            && canonical_path == OAUTH_PROTECTED_RESOURCE_PATH
+            && site.first_oauth_mcp_gateway().is_some())
+}
+
+/// Returns `true` when an internal rewrite target `new_path` leaves the deferred ACME challenge
+/// route, hits a pre-route handler, or stops being a single-segment RFC 8555 challenge token path
+/// (A3, finding #2).
+fn rewrite_leaves_deferred_acme_route<B>(
+    site: &CompiledSite,
+    req: &Request<B>,
+    new_path: &str,
+    new_flags: PathFlags,
+) -> bool {
+    req.extensions()
+        .get::<DeferredAcmeDenyCheck>()
+        .is_some_and(|deferred| {
+            new_flags.has_strict_fs_violation()
+                || pre_route_handler_intercepts(site, new_path, new_flags)
+                || site.routes.iter().position(|r| r.matches_path(new_path))
+                    != Some(deferred.route_idx)
+                || new_path
+                    .strip_prefix(ACME_HTTP01_PREFIX)
+                    .is_none_or(|token| !miraserve_static::is_acme_token(token))
+        })
+}
+
+/// Returns `true` when the raw wire request matches A3's lexical ACME challenge-route criteria
+/// before decoding or normalization (`GET`/`HEAD`, no query, exact `/.well-known/acme-challenge/<token>`).
+fn is_raw_acme_challenge_request(method: &Method, uri: &http::Uri) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && uri.query().is_none()
+        && uri
+            .path()
+            .strip_prefix(ACME_HTTP01_PREFIX)
+            .is_some_and(miraserve_static::is_acme_token)
+}
+
+/// Returns `true` when `route` is eligible for the site-route ACME exemption (A3, A14 item 1):
+/// exact pattern `/.well-known/acme-challenge/*` with a `Static` or `ReverseProxy` handler.
+fn is_eligible_acme_challenge_route(route: &CompiledRoute) -> bool {
+    route.pattern == ACME_CHALLENGE_ROUTE_PATTERN
+        && matches!(
+            route.handler,
+            CompiledHandler::Static { .. } | CompiledHandler::ReverseProxy(_)
+        )
+}
+
+/// Decision of evaluating a site's `access { allow/deny ... }` rules (§4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessDecision {
+    Allow,
+    /// An explicit `deny` line (including `deny all`) decided the request.
+    Deny,
+    /// Evaluation reached an address-specific line with an unknown visitor address.
+    UnknownClient,
+}
+
+/// Evaluates `access { allow/deny ... }`: the first matching line decides, and a visitor no line
+/// matches is allowed (as in Nginx). Without a known address only `all` lines can match; reaching
+/// an address-specific line with an unknown address returns [`AccessDecision::UnknownClient`].
+fn access_decision(lines: &[AccessLine], ip: Option<IpAddr>) -> AccessDecision {
+    for line in lines {
+        match (line.source, ip) {
+            (None, _) => {
+                return if line.allow {
+                    AccessDecision::Allow
+                } else {
+                    AccessDecision::Deny
+                };
+            }
+            (Some(cidr), Some(ip)) => {
+                if cidr.contains(ip) {
+                    return if line.allow {
+                        AccessDecision::Allow
+                    } else {
+                        AccessDecision::Deny
+                    };
+                }
+            }
+            // The visitor's address is not known (a trusted proxy sent no usable
+            // X-Forwarded-For): a list that names addresses cannot be decided, so refuse.
+            (Some(_), None) => return AccessDecision::UnknownClient,
+        }
+    }
+    AccessDecision::Allow
 }
 
 /// Action of a compiled response header change.
@@ -1765,6 +2042,14 @@ impl CompiledRouter {
                 )));
             }
         }
+        // Deny lists (and deny-list-exempt) are activation-wide prerequisites compiled outside
+        // tenant quarantine and before process-wide secret-file publication (§6.1, A1, A5).
+        let compiled_deny_lists = load_deny_lists(config)
+            .result
+            .map_err(|err| HttpError::DenyList(Box::new(err)))?;
+        let deny_list_exempt = compiled_deny_lists.exempt;
+        let server_deny_lists: Arc<[CompiledNamedDenyList]> = Arc::from(compiled_deny_lists.server);
+        let server_lists_active = server_deny_lists.iter().any(|l| !l.set.is_empty());
         let global_allows_tls12 = config.server.tls.min_version == TlsVersion::V1_2;
         let global_client_ca = config.server.tls.client_ca.as_deref();
         let global_pqc = config.server.tls.pqc_hybrid;
@@ -1802,7 +2087,11 @@ impl CompiledRouter {
             || (uses_h2 && miraserve_static::kernel_supports_h2_intask_static());
         let mut sites = Vec::with_capacity(config.sites.len());
         let mut offline_sites: Vec<OfflineSite> = Vec::new();
-        for site in &config.sites {
+        for (site_idx, site) in config.sites.iter().enumerate() {
+            let site_deny_lists = compiled_deny_lists
+                .sites
+                .get(site_idx)
+                .map_or(&[][..], Vec::as_slice);
             let compile = |site: &SiteConfig| {
                 compile_site(
                     &users_files,
@@ -1821,6 +2110,10 @@ impl CompiledRouter {
                     probe_root_policy,
                     is_split.then_some(&split_keys),
                     file_cache.as_ref(),
+                    deny_list_exempt.as_ref(),
+                    &server_deny_lists,
+                    site_deny_lists,
+                    server_lists_active,
                 )
             };
             let host = site.hosts.first().cloned().unwrap_or_default();
@@ -1906,7 +2199,34 @@ impl CompiledRouter {
             acme_reserved,
             file_cache,
             has_file_cache,
+            deny_list_exempt,
+            server_deny_lists,
+            server_lists_active,
+            redact_logs: config.server.telemetry.redact_logs,
         })
+    }
+
+    /// Returns `true` when at least one server-wide deny list has at least one entry.
+    #[must_use]
+    pub(crate) const fn server_lists_active(&self) -> bool {
+        self.server_lists_active
+    }
+
+    /// Returns the configured `server.telemetry.redact_logs` setting of this router snapshot.
+    #[must_use]
+    pub(crate) const fn redact_logs(&self) -> bool {
+        self.redact_logs
+    }
+
+    /// Evaluates the server exempt file and server-wide deny lists in §3.5 order.
+    /// Caller checks `self.server_lists_active` first.
+    fn evaluate_server_deny_lists(&self, policy_ip: Option<IpAddr>) -> Option<DenyCause> {
+        evaluate_deny_list_chain(
+            self.deny_list_exempt.as_deref(),
+            &self.server_deny_lists,
+            &[],
+            policy_ip,
+        )
     }
 
     /// Returns `true` when at least one site in this compiled router sets `http "serve"`.
@@ -1944,12 +2264,42 @@ impl CompiledRouter {
     ///
     /// The handler match is exhaustive with NO wildcard arm so adding a new [`CompiledHandler`]
     /// fails to compile until classified.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn classify_h2_stream_exec<B>(
         &self,
         req: &Request<B>,
         acme_challenges: &AcmeChallengeStore,
     ) -> crate::h2_intask::StreamExec {
+        self.classify_h2_stream_exec_inner(req, acme_challenges).0
+    }
+
+    /// Same as [`Self::classify_h2_stream_exec`], also attaching any performed in-memory ACME
+    /// HTTP-01 token lookup result onto `req` so request dispatch reuses it without a second lookup
+    /// (A3, finding #9).
+    #[must_use]
+    pub(crate) fn classify_h2_stream_exec_carrying<B>(
+        &self,
+        req: &mut Request<B>,
+        acme_challenges: &AcmeChallengeStore,
+    ) -> crate::h2_intask::StreamExec {
+        let (decision, preclassified_acme) =
+            self.classify_h2_stream_exec_inner(req, acme_challenges);
+        if let Some(lookup) = preclassified_acme {
+            req.extensions_mut().insert(lookup);
+        }
+        decision
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn classify_h2_stream_exec_inner<B>(
+        &self,
+        req: &Request<B>,
+        acme_challenges: &AcmeChallengeStore,
+    ) -> (
+        crate::h2_intask::StreamExec,
+        Option<PreclassifiedAcmeMemoryLookup>,
+    ) {
         use crate::h2_intask::StreamExec;
 
         // Plain CONNECT, RFC 8441 extended CONNECT (`:protocol`), or any Upgrade header always
@@ -1958,7 +2308,7 @@ impl CompiledRouter {
             || req.extensions().get::<hyper::ext::Protocol>().is_some()
             || req.headers().contains_key(http::header::UPGRADE)
         {
-            return StreamExec::Spawn;
+            return (StreamExec::Spawn, None);
         }
 
         // Measure the full request target (`[scheme "://"][authority]path["?" query]`), matching
@@ -1972,7 +2322,7 @@ impl CompiledRouter {
             .saturating_add(uri.path().len())
             .saturating_add(uri.query().map_or(0, |q| q.len().saturating_add(1)));
         if target_len > 8_192 {
-            return StreamExec::Spawn;
+            return (StreamExec::Spawn, None);
         }
         let raw_path = uri.path();
 
@@ -1980,38 +2330,57 @@ impl CompiledRouter {
         // immediately without I/O.
         let Some((canonical_path, path_flags)) = canonicalize_request_path_with_flags(raw_path)
         else {
-            return StreamExec::InTask;
+            return (StreamExec::InTask, None);
         };
         let path = canonical_path.as_ref();
         let req_host = extract_request_host_ref(req);
+        let matched_site = self.match_site_indexed(req_host);
+        let lists_active = match matched_site {
+            Some((_, site)) => site.lists_active,
+            None => self.server_lists_active,
+        };
 
         // For a valid challenge path, classify non-GET/HEAD requests and in-memory token hits
-        // in-task. Otherwise continue site and route classification.
+        // in-task. When deny lists are active for this target, carry the in-memory lookup result
+        // into dispatch so the store is queried once (A3, finding #9). When `lists_active` is
+        // false, keep 0.1.10 behaviour exactly: check `has_http01_token` only to pick in-task vs
+        // spawned execution, carry nothing, and let dispatch perform its own authoritative lookup.
+        let mut carried_acme: Option<PreclassifiedAcmeMemoryLookup> = None;
         if !path_flags.has_strict_fs_violation()
             && let Some(token) = path.strip_prefix(ACME_HTTP01_PREFIX)
             && !token.is_empty()
             && !token.contains('/')
             && !token.contains("..")
-            && (!matches!(*req.method(), Method::GET | Method::HEAD)
-                || req_host.is_some_and(|h| acme_challenges.has_http01_token(h, token)))
         {
-            return StreamExec::InTask;
+            if !matches!(*req.method(), Method::GET | Method::HEAD) {
+                return (StreamExec::InTask, None);
+            }
+            if lists_active {
+                let key_auth = req_host.and_then(|h| acme_challenges.get_http01_token(h, token));
+                let hit = key_auth.is_some();
+                carried_acme = Some(PreclassifiedAcmeMemoryLookup { key_auth });
+                if hit {
+                    return (StreamExec::InTask, carried_acme);
+                }
+            } else if req_host.is_some_and(|h| acme_challenges.has_http01_token(h, token)) {
+                return (StreamExec::InTask, None);
+            }
         }
 
-        let Some((_, site)) = self.match_site_indexed(req_host) else {
+        let Some((_, site)) = matched_site else {
             // Unmatched host -> immediate 421 Misdirected Request or Welcome/405 without I/O.
-            return StreamExec::InTask;
+            return (StreamExec::InTask, carried_acme);
         };
 
         // Unavailable / quarantined site -> immediate 503 without I/O.
         if site.unavailable.is_some() {
-            return StreamExec::InTask;
+            return (StreamExec::InTask, carried_acme);
         }
 
         // Requests carrying `Authorization` on a `basic-auth` site await `spawn_blocking(bcrypt)`;
         // unauthenticated requests return 401 immediately without I/O.
         if site.basic_auth.is_some() && req.headers().contains_key(http::header::AUTHORIZATION) {
-            return StreamExec::Spawn;
+            return (StreamExec::Spawn, carried_acme);
         }
 
         // Built-in authenticated MCP publishing endpoint (`ai-publish.mcp-endpoint`).
@@ -2019,12 +2388,12 @@ impl CompiledRouter {
             && let Some((ep_path, _)) = &ai_pub.mcp_endpoint
             && path == ep_path.as_str()
         {
-            return StreamExec::Spawn;
+            return (StreamExec::Spawn, carried_acme);
         }
 
         // Exhaustive match on `CompiledHandler` (no wildcard arm).
         if let Some(route) = site.routes.iter().find(|r| r.matches_path(path)) {
-            return match &route.handler {
+            let exec = match &route.handler {
                 CompiledHandler::ReverseProxy(_)
                 | CompiledHandler::FastCgi { .. }
                 | CompiledHandler::WasmPlugin(_)
@@ -2054,6 +2423,7 @@ impl CompiledRouter {
                 | CompiledHandler::Redirect { .. }
                 | CompiledHandler::Unavailable => StreamExec::InTask,
             };
+            return (exec, carried_acme);
         }
 
         // Unmatched site path: `ai-publish` active release static files, `site.default_static`,
@@ -2062,9 +2432,9 @@ impl CompiledRouter {
             && site.default_static_has_script_index
             && !path_has_file_extension(path)
         {
-            return StreamExec::Spawn;
+            return (StreamExec::Spawn, carried_acme);
         }
-        StreamExec::InTask
+        (StreamExec::InTask, carried_acme)
     }
 
     /// The HTTP-01 key authorization an external ACME client wrote for `token` into
@@ -2157,7 +2527,7 @@ impl CompiledRouter {
         let request_id = generate_request_id_inline();
         let alt_svc = alt_svc_h3_port.and_then(alt_svc_header_value);
         let mut req_slot = Some(req.map(PipeReqBody::from_http_body));
-        let (resp, _) = self
+        let (resp, _, _) = self
             .dispatch_with_request_id(
                 &mut req_slot,
                 ctx,
@@ -2186,11 +2556,15 @@ impl CompiledRouter {
         telemetry: &TelemetryRegistry,
         request_id: &str,
         sandbox_state: &str,
-    ) -> (Response<PipeRespBody>, Option<Arc<str>>) {
+    ) -> (
+        Response<PipeRespBody>,
+        Option<Arc<str>>,
+        Option<DenyOutcome>,
+    ) {
         let Some(req_ref) = req_slot.as_ref() else {
             let mut r = Response::new(PipeRespBody::empty());
             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            return (r, None);
+            return (r, None, None);
         };
         let req_version = req_ref.version();
         let req_uri = req_ref.uri().clone();
@@ -2212,7 +2586,7 @@ impl CompiledRouter {
                 req_host.map(Cow::Borrowed),
                 request_id,
             );
-            return (meta.framing_error(rejection.status), None);
+            return (meta.framing_error(rejection.status), None, None);
         }
 
         // Canonicalize the request path once and retain its decoding flags for handler-specific
@@ -2232,7 +2606,7 @@ impl CompiledRouter {
                 req_host.map(Cow::Borrowed),
                 request_id,
             );
-            return (meta.framing_error(StatusCode::BAD_REQUEST), None);
+            return (meta.framing_error(StatusCode::BAD_REQUEST), None, None);
         };
 
         let mut err_meta = ErrorMeta::from_request(
@@ -2242,11 +2616,25 @@ impl CompiledRouter {
             request_id,
         );
 
+        let acme_candidate =
+            classify_acme_candidate(req_ref.method(), orig_canonical_path.as_ref(), path_flags);
+        let matched_site = self.match_site_indexed(req_host);
+        let req_lists_active = match matched_site {
+            Some((_, site)) => site.lists_active,
+            None => self.server_lists_active,
+        };
+
         // 3. Domain-scoped, method-restricted RFC 8555 ACME HTTP-01 challenge responder.
-        //    The ACME path prefix guards the async webroot lookup.
+        //    When no non-empty deny list applies (`!req_lists_active`), preserve the exact 0.1.10
+        //    early responder behavior (including early 405). When `req_lists_active`, A3 defers
+        //    the built-in lookup until after unknown-host, TLS/SNI, and HTTP/3 migration checks,
+        //    and defers non-GET/HEAD 405 until after deny-list evaluation.
         let mut acme_probed_fs = false;
-        if !path_flags.has_strict_fs_violation()
-            && orig_canonical_path.starts_with(ACME_HTTP01_PREFIX)
+        let preclassified_acme = req_slot
+            .as_mut()
+            .and_then(|r| r.extensions_mut().remove::<PreclassifiedAcmeMemoryLookup>());
+        if !req_lists_active
+            && !matches!(acme_candidate, AcmeCandidate::None)
             && let Some(req_ref) = req_slot.as_ref()
             && let Some(resp) = Box::pin(maybe_serve_acme_http01_async(
                 req_ref,
@@ -2258,10 +2646,10 @@ impl CompiledRouter {
             ))
             .await
         {
-            return (resp, None);
+            return (resp, None, None);
         }
 
-        let Some((site_idx, site)) = self.match_site_indexed(req_host) else {
+        let Some((site_idx, site)) = matched_site else {
             // For an unmatched HTTPS host, apply the SNI checks below before selecting the
             // response.
             if ctx.is_https
@@ -2292,7 +2680,7 @@ impl CompiledRouter {
                         req_version,
                         true,
                     );
-                    return (resp, None);
+                    return (resp, None, None);
                 }
             }
 
@@ -2309,7 +2697,73 @@ impl CompiledRouter {
                     req_version,
                     true,
                 );
-                return (resp, None);
+                return (resp, None, None);
+            }
+
+            // No site is configured at all (Welcome path). When server deny lists are active,
+            // enforce A3 steps 4..8: HTTP/3 migration 421, built-in ACME hit, server deny lists,
+            // then deferred ACME 405 or Welcome response.
+            if self.server_lists_active {
+                let (policy_ip, peer_migrated) = req_slot.as_ref().map_or((None, false), |r| {
+                    (
+                        policy_client_ip(ctx.client_ip, &self.trusted_proxies, r.headers()),
+                        r.extensions().get::<crate::PeerMigrated>().is_some(),
+                    )
+                });
+                if peer_migrated {
+                    let mut resp =
+                        err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
+                    apply_security_headers(
+                        resp.headers_mut(),
+                        SecurityHeadersPolicy::Strict,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        true,
+                    );
+                    apply_deny_list_headers(resp.headers_mut());
+                    return (resp, None, None);
+                }
+                if let AcmeCandidate::GetOrHead(token) = acme_candidate
+                    && let Some(req_ref) = req_slot.as_ref()
+                    && let Some(resp) = Box::pin(maybe_serve_acme_http01_get_head_async(
+                        req_ref,
+                        token,
+                        acme_challenges,
+                        self,
+                        &err_meta,
+                        &mut acme_probed_fs,
+                        preclassified_acme,
+                    ))
+                    .await
+                {
+                    return (resp, None, None);
+                }
+                if let Some(cause) = self.evaluate_server_deny_lists(policy_ip) {
+                    telemetry.record_security_block(SecurityBlockReason::DenyList);
+                    let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
+                    apply_security_headers(
+                        resp.headers_mut(),
+                        SecurityHeadersPolicy::Strict,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        true,
+                    );
+                    apply_deny_list_headers(resp.headers_mut());
+                    return (
+                        resp,
+                        None,
+                        Some(DenyOutcome {
+                            cause,
+                            policy_ip,
+                            validated_host: Some(req_host.unwrap_or("").to_owned()),
+                        }),
+                    );
+                }
+                if matches!(acme_candidate, AcmeCandidate::MethodNotAllowed) {
+                    return (acme_method_not_allowed_response(&err_meta), None, None);
+                }
             }
 
             // No site is configured at all: serve the built-in Welcome page on GET/HEAD, or
@@ -2342,7 +2796,7 @@ impl CompiledRouter {
                 req_version,
                 true,
             );
-            return (resp, None);
+            return (resp, None, None);
         };
 
         // 4. Enforce TLS SNI/Host binding & per-site TLS 1.3 policy (for HTTP/2 coalescing).
@@ -2374,7 +2828,7 @@ impl CompiledRouter {
                         req_version,
                         true,
                     );
-                    return (resp, None);
+                    return (resp, None, None);
                 }
             }
             if !tls.is_tls13 && !site.allows_tls_1_2 {
@@ -2393,7 +2847,7 @@ impl CompiledRouter {
                     req_version,
                     true,
                 );
-                return (resp, None);
+                return (resp, None, None);
             }
         }
 
@@ -2420,12 +2874,14 @@ impl CompiledRouter {
                     req_ref.headers(),
                     &self.trusted_proxies,
                 );
-                // Allow/deny lists, `client-ip` conditions and login throttling use an address only
-                // when it is established; rate limits and logs keep the resolved one.
-                // Only sites that decide by visitor address need the stricter policy address.
+                // Allow/deny lists, deny-list files, `client-ip` conditions, login throttling,
+                // and any rewrite rule that can refuse a request (A6) resolve the strict policy
+                // address from this router snapshot.
                 let policy = if !site.access.is_empty()
                     || site.basic_auth.is_some()
                     || site.rewrites.uses_client_ip()
+                    || site.rewrites.may_refuse()
+                    || site.lists_active
                 {
                     policy_client_ip(ctx.client_ip, &self.trusted_proxies, req_ref.headers())
                 } else {
@@ -2434,11 +2890,89 @@ impl CompiledRouter {
                 let migrated = req_ref.extensions().get::<crate::PeerMigrated>().is_some();
                 (effective, policy, migrated)
             };
-            // Only sites whose handlers re-check visitor policy need the address carried along.
-            if site.rewrites.uses_client_ip()
+            // Sites whose handlers re-check visitor policy or may refuse via rewrites carry the
+            // strict policy address from this deciding router snapshot (A6).
+            if (site.rewrites.uses_client_ip() || site.rewrites.may_refuse())
                 && let Some(req_mut) = req_slot.as_mut()
             {
                 req_mut.extensions_mut().insert(PolicyClientIp(policy_ip));
+            }
+
+            // When deny lists apply to this site, enforce A3 steps 4..8 before site handlers:
+            // 4. HTTP/3 migration 421 (with A4 denial headers);
+            // 5. Built-in ACME responder hit (exempt, returns directly without site headers);
+            // 6. Eligible site challenge route (b) (defers list evaluation while within route);
+            // 7. Server + site deny lists;
+            // 8. Deferred ACME 405 (returns directly without site headers), then site dispatch.
+            if site.lists_active {
+                if peer_migrated {
+                    let mut resp =
+                        err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
+                    resp.extensions_mut().insert(DenyListResponse);
+                    apply_security_headers(
+                        resp.headers_mut(),
+                        site.security_headers,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        false,
+                    );
+                    break 'site resp;
+                }
+                if let AcmeCandidate::GetOrHead(token) = acme_candidate
+                    && let Some(req_ref) = req_slot.as_ref()
+                    && let Some(resp) = Box::pin(maybe_serve_acme_http01_get_head_async(
+                        req_ref,
+                        token,
+                        acme_challenges,
+                        self,
+                        &err_meta,
+                        &mut acme_probed_fs,
+                        preclassified_acme,
+                    ))
+                    .await
+                {
+                    return (resp, None, None);
+                }
+                let deferred_acme_route = if site.unavailable.is_none()
+                    && !pre_route_handler_intercepts(site, orig_canonical_path.as_ref(), path_flags)
+                    && req_slot
+                        .as_ref()
+                        .is_some_and(|r| is_raw_acme_challenge_request(r.method(), &req_uri))
+                {
+                    site.routes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| r.matches_path(orig_canonical_path.as_ref()))
+                        .and_then(|(idx, r)| is_eligible_acme_challenge_route(r).then_some(idx))
+                } else {
+                    None
+                };
+                if let Some(route_idx) = deferred_acme_route {
+                    if let Some(req_mut) = req_slot.as_mut() {
+                        req_mut.extensions_mut().insert(DeferredAcmeDenyCheck {
+                            policy_ip,
+                            route_idx,
+                        });
+                    }
+                } else {
+                    if let Some(cause) = site.evaluate_deny_lists(policy_ip) {
+                        telemetry.record_security_block(SecurityBlockReason::DenyList);
+                        let mut resp = build_site_deny_list_response(&err_meta, cause, policy_ip);
+                        apply_security_headers(
+                            resp.headers_mut(),
+                            site.security_headers,
+                            ctx.is_https,
+                            alt_svc_h3_port,
+                            req_version,
+                            false,
+                        );
+                        break 'site resp;
+                    }
+                    if matches!(acme_candidate, AcmeCandidate::MethodNotAllowed) {
+                        return (acme_method_not_allowed_response(&err_meta), None, None);
+                    }
+                }
             }
 
             // 4a. A site whose document root is unsafe or outside its owner directory serves
@@ -2463,7 +2997,10 @@ impl CompiledRouter {
             // 4a'. A site that decides by visitor address trusts only the address an HTTP/3
             //      handshake validated: after the connection moved, ask for a new connection
             //      (browsers retry a 421 on a fresh one).
-            if (!site.access.is_empty() || site.rewrites.uses_client_ip()) && peer_migrated {
+            if !site.lists_active
+                && (!site.access.is_empty() || site.rewrites.uses_client_ip())
+                && peer_migrated
+            {
                 let mut resp = err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
                 resp.headers_mut().insert(
                     http::header::CACHE_CONTROL,
@@ -2473,20 +3010,48 @@ impl CompiledRouter {
             }
 
             // 4c. Site visitor allow/deny list, before anything else looks at the request.
-            if !site.access.is_empty() && !access_allows(&site.access, policy_ip) {
-                telemetry.record_security_block(SecurityBlockReason::SitePreset);
-                // Built-in page: the site's own error pages are content this visitor may not see.
-                let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
-                resp.extensions_mut().insert(ProtectedResponse);
-                apply_security_headers(
-                    resp.headers_mut(),
-                    site.security_headers,
-                    ctx.is_https,
-                    alt_svc_h3_port,
-                    req_version,
-                    false,
-                );
-                break 'site resp;
+            if !site.access.is_empty() {
+                let cause = match access_decision(&site.access, policy_ip) {
+                    AccessDecision::Allow => None,
+                    AccessDecision::Deny => Some(DenyCause::Static("access")),
+                    AccessDecision::UnknownClient => {
+                        Some(DenyCause::Static("access-unknown-client"))
+                    }
+                };
+                if let Some(cause) = cause {
+                    if let Some(req_mut) = req_slot.as_mut()
+                        && let Some(mut deny_resp) =
+                            maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                    {
+                        apply_security_headers(
+                            deny_resp.headers_mut(),
+                            site.security_headers,
+                            ctx.is_https,
+                            alt_svc_h3_port,
+                            req_version,
+                            false,
+                        );
+                        break 'site deny_resp;
+                    }
+                    telemetry.record_security_block(SecurityBlockReason::SitePreset);
+                    // Built-in page: the site's own error pages are content this visitor may not see.
+                    let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
+                    resp.extensions_mut().insert(ProtectedResponse);
+                    resp.extensions_mut().insert(DenyOutcome {
+                        cause,
+                        policy_ip,
+                        validated_host: None,
+                    });
+                    apply_security_headers(
+                        resp.headers_mut(),
+                        site.security_headers,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        false,
+                    );
+                    break 'site resp;
+                }
             }
 
             if let Some(auth) = &site.basic_auth
@@ -2501,6 +3066,20 @@ impl CompiledRouter {
                 ))
                 .await
             {
+                if let Some(req_mut) = req_slot.as_mut()
+                    && let Some(mut deny_resp) =
+                        maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                {
+                    apply_security_headers(
+                        deny_resp.headers_mut(),
+                        site.security_headers,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        false,
+                    );
+                    break 'site deny_resp;
+                }
                 apply_security_headers(
                     resp.headers_mut(),
                     site.security_headers,
@@ -2519,12 +3098,11 @@ impl CompiledRouter {
             }
 
             // 5. Site-level deterministic security preset (e.g., wordpress-hardened)
-            if let Some(req_ref) = req_slot.as_ref()
+            if let Some(req_mut) = req_slot.as_mut()
                 && let Some(resp) = preset_guard_response(
                     site,
-                    req_ref.method(),
+                    req_mut,
                     orig_canonical_path.as_ref(),
-                    req_ref.headers(),
                     effective_client_ip,
                     telemetry,
                     request_id,
@@ -2561,6 +3139,20 @@ impl CompiledRouter {
                         agent_serve_markdown = serve_markdown;
                     }
                     BotAuthOutcome::Throttle { retry_after_secs } => {
+                        if let Some(req_mut) = req_slot.as_mut()
+                            && let Some(mut deny_resp) =
+                                maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                        {
+                            apply_security_headers(
+                                deny_resp.headers_mut(),
+                                site.security_headers,
+                                ctx.is_https,
+                                alt_svc_h3_port,
+                                req_version,
+                                false,
+                            );
+                            break 'site deny_resp;
+                        }
                         telemetry.record_security_block(SecurityBlockReason::BotAuth);
                         let mut resp = err_meta.rate_limit_error(
                             retry_after_secs,
@@ -2581,6 +3173,20 @@ impl CompiledRouter {
                     BotAuthOutcome::Reject {
                         status, challenge, ..
                     } => {
+                        if let Some(req_mut) = req_slot.as_mut()
+                            && let Some(mut deny_resp) =
+                                maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                        {
+                            apply_security_headers(
+                                deny_resp.headers_mut(),
+                                site.security_headers,
+                                ctx.is_https,
+                                alt_svc_h3_port,
+                                req_version,
+                                false,
+                            );
+                            break 'site deny_resp;
+                        }
                         telemetry.record_security_block(SecurityBlockReason::BotAuth);
                         let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
                         if challenge {
@@ -2612,6 +3218,20 @@ impl CompiledRouter {
                     verified_agent_id.as_deref(),
                 );
                 if !decision.allowed {
+                    if let Some(req_mut) = req_slot.as_mut()
+                        && let Some(mut deny_resp) =
+                            maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                    {
+                        apply_security_headers(
+                            deny_resp.headers_mut(),
+                            site.security_headers,
+                            ctx.is_https,
+                            alt_svc_h3_port,
+                            req_version,
+                            false,
+                        );
+                        break 'site deny_resp;
+                    }
                     telemetry.record_security_block(SecurityBlockReason::RateLimit);
                     let mut resp = err_meta.rate_limit_error(
                         decision.retry_after_secs,
@@ -2699,21 +3319,43 @@ impl CompiledRouter {
                 }
                 let early = match outcome {
                     crate::rewrite::RewriteOutcome::Unchanged => None,
-                    crate::rewrite::RewriteOutcome::Deny(status) => Some((
-                        err_meta.render_error(status, None, Some(&site.error_pages)),
-                        false,
-                    )),
+                    crate::rewrite::RewriteOutcome::Deny { status, cause } => {
+                        if let Some(req_mut) = req_slot.as_mut()
+                            && let Some(deny_resp) =
+                                maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                        {
+                            Some((deny_resp, false))
+                        } else {
+                            let mut resp =
+                                err_meta.render_error(status, None, Some(&site.error_pages));
+                            if let Some(cause) = cause {
+                                resp.extensions_mut().insert(DenyOutcome {
+                                    cause: DenyCause::Shared(cause),
+                                    policy_ip,
+                                    validated_host: None,
+                                });
+                            }
+                            Some((resp, false))
+                        }
+                    }
                     crate::rewrite::RewriteOutcome::Redirect { status, location } => {
-                        Some(redirect_response_with_security(
-                            Some(location),
-                            status,
-                            site.security_headers,
-                            ctx.is_https,
-                            alt_svc_h3_port,
-                            req_version,
-                            &err_meta,
-                            &site.error_pages,
-                        ))
+                        if let Some(req_mut) = req_slot.as_mut()
+                            && let Some(resp) =
+                                maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                        {
+                            Some((resp, false))
+                        } else {
+                            Some(redirect_response_with_security(
+                                Some(location),
+                                status,
+                                site.security_headers,
+                                ctx.is_https,
+                                alt_svc_h3_port,
+                                req_version,
+                                &err_meta,
+                                &site.error_pages,
+                            ))
+                        }
                     }
                     crate::rewrite::RewriteOutcome::Internal(target) => {
                         let rewritten = req_slot.as_ref().and_then(|req_ref| {
@@ -2721,70 +3363,104 @@ impl CompiledRouter {
                         });
                         match rewritten {
                             Some((uri, new_path, new_flags)) => {
-                                let path_changed = new_path != canonical_path.as_ref();
-                                if let Some(req_mut) = req_slot.as_mut() {
-                                    let original = req_mut.uri().path_and_query().map_or_else(
-                                        || "/".to_owned(),
-                                        |pq| pq.as_str().to_owned(),
-                                    );
-                                    *req_mut.uri_mut() = uri.clone();
-                                    req_mut
-                                        .extensions_mut()
-                                        .insert(OriginalRequestTarget(original));
-                                }
-                                rewritten_uri = Some(uri);
-                                canonical_path = Cow::Owned(new_path);
-                                path_flags = new_flags;
-                                let denied = {
-                                    let Some(req_ref) = req_slot.as_ref() else {
-                                        break 'site err_meta.render_error(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            None,
-                                            Some(&site.error_pages),
-                                        );
-                                    };
-                                    Box::pin(site.rewrites.denied_status(
-                                        &canonical_path,
-                                        req_ref.uri().query(),
-                                        host_for_site,
-                                        req_ref.method(),
-                                        req_ref.headers(),
-                                        policy_ip,
-                                        site.default_static.as_ref(),
-                                    ))
-                                    .await
-                                };
-                                if let Some(status) = denied {
-                                    Some((
-                                        err_meta.render_error(
-                                            status,
-                                            None,
-                                            Some(&site.error_pages),
-                                        ),
-                                        false,
-                                    ))
-                                } else if path_changed
-                                    && let Some(req_ref) = req_slot.as_ref()
-                                    && let Some(resp) = preset_guard_response(
-                                        site,
-                                        req_ref.method(),
-                                        &canonical_path,
-                                        req_ref.headers(),
-                                        effective_client_ip,
-                                        telemetry,
-                                        request_id,
-                                        &err_meta,
-                                        ctx,
-                                        alt_svc_h3_port,
-                                        req_version,
+                                let leaves_acme = req_slot.as_ref().is_some_and(|req_ref| {
+                                    rewrite_leaves_deferred_acme_route(
+                                        site, req_ref, &new_path, new_flags,
+                                    )
+                                });
+                                if leaves_acme
+                                    && let Some(req_mut) = req_slot.as_mut()
+                                    && let Some(resp) = maybe_deny_deferred_acme(
+                                        site, req_mut, &err_meta, telemetry,
                                     )
                                 {
-                                    break 'site resp;
+                                    Some((resp, false))
                                 } else {
-                                    None
+                                    let path_changed = new_path != canonical_path.as_ref();
+                                    if let Some(req_mut) = req_slot.as_mut() {
+                                        let original = req_mut.uri().path_and_query().map_or_else(
+                                            || "/".to_owned(),
+                                            |pq| pq.as_str().to_owned(),
+                                        );
+                                        *req_mut.uri_mut() = uri.clone();
+                                        req_mut
+                                            .extensions_mut()
+                                            .insert(OriginalRequestTarget(original));
+                                    }
+                                    rewritten_uri = Some(uri);
+                                    canonical_path = Cow::Owned(new_path);
+                                    path_flags = new_flags;
+                                    let denied = {
+                                        let Some(req_ref) = req_slot.as_ref() else {
+                                            break 'site err_meta.render_error(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                None,
+                                                Some(&site.error_pages),
+                                            );
+                                        };
+                                        Box::pin(site.rewrites.denied_status(
+                                            &canonical_path,
+                                            req_ref.uri().query(),
+                                            host_for_site,
+                                            req_ref.method(),
+                                            req_ref.headers(),
+                                            policy_ip,
+                                            site.default_static.as_ref(),
+                                        ))
+                                        .await
+                                    };
+                                    if let Some((status, cause)) = denied {
+                                        if let Some(req_mut) = req_slot.as_mut()
+                                            && let Some(deny_resp) = maybe_deny_deferred_acme(
+                                                site, req_mut, &err_meta, telemetry,
+                                            )
+                                        {
+                                            Some((deny_resp, false))
+                                        } else {
+                                            let mut resp = err_meta.render_error(
+                                                status,
+                                                None,
+                                                Some(&site.error_pages),
+                                            );
+                                            resp.extensions_mut().insert(DenyOutcome {
+                                                cause: DenyCause::Shared(cause),
+                                                policy_ip,
+                                                validated_host: None,
+                                            });
+                                            Some((resp, false))
+                                        }
+                                    } else if path_changed
+                                        && let Some(req_mut) = req_slot.as_mut()
+                                        && let Some(resp) = preset_guard_response(
+                                            site,
+                                            req_mut,
+                                            &canonical_path,
+                                            effective_client_ip,
+                                            telemetry,
+                                            request_id,
+                                            &err_meta,
+                                            ctx,
+                                            alt_svc_h3_port,
+                                            req_version,
+                                        )
+                                    {
+                                        break 'site resp;
+                                    } else {
+                                        None
+                                    }
                                 }
                             }
-                            None => Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false)),
+                            None => {
+                                if let Some(req_mut) = req_slot.as_mut()
+                                    && let Some(deny_resp) = maybe_deny_deferred_acme(
+                                        site, req_mut, &err_meta, telemetry,
+                                    )
+                                {
+                                    Some((deny_resp, false))
+                                } else {
+                                    Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false))
+                                }
+                            }
                         }
                     }
                 };
@@ -2845,6 +3521,20 @@ impl CompiledRouter {
                 && let Some((ep_path, auth_mode)) = &ai_pub.mcp_endpoint
                 && canonical_path.as_ref() == ep_path.as_str()
             {
+                if let Some(req_mut) = req_slot.as_mut()
+                    && let Some(mut deny_resp) =
+                        maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                {
+                    apply_security_headers(
+                        deny_resp.headers_mut(),
+                        site.security_headers,
+                        ctx.is_https,
+                        alt_svc_h3_port,
+                        req_version,
+                        false,
+                    );
+                    break 'site deny_resp;
+                }
                 if path_flags.has_strict_fs_violation() {
                     telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
                     break 'site err_meta.framing_error(StatusCode::BAD_REQUEST);
@@ -2909,22 +3599,32 @@ impl CompiledRouter {
                             req_ref.headers(),
                             verified_agent_id.as_deref(),
                         );
-                        (!decision.allowed).then(|| {
+                        (!decision.allowed).then_some(decision)
+                    });
+                    if let Some(decision) = throttled {
+                        if let Some(req_mut) = req_slot.as_mut()
+                            && let Some(deny_resp) =
+                                maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
+                        {
+                            (
+                                deny_resp,
+                                SecurityStep::Override(site.security_headers),
+                                false,
+                            )
+                        } else {
                             telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                            err_meta.rate_limit_error(
+                            let mut r = err_meta.rate_limit_error(
                                 decision.retry_after_secs,
                                 decision.limit,
                                 decision.remaining,
                                 Some(&site.error_pages),
-                            )
-                        })
-                    });
-                    if let Some(mut r) = throttled {
-                        if !route.headers.is_empty() {
-                            r.extensions_mut()
-                                .insert(RouteHeaderRules(Some(Arc::clone(&route.headers))));
+                            );
+                            if !route.headers.is_empty() {
+                                r.extensions_mut()
+                                    .insert(RouteHeaderRules(Some(Arc::clone(&route.headers))));
+                            }
+                            (r, SecurityStep::Override(sec), is_wasm)
                         }
-                        (r, SecurityStep::Override(sec), is_wasm)
                     } else {
                         let is_trusted_peer = ctx.client_ip.is_some_and(|ip| {
                             self.trusted_proxies
@@ -2974,12 +3674,12 @@ impl CompiledRouter {
                         });
                     }
                     if let Some(mut active_srv) = pub_site.store.active_static_server()
-                        && let Some(req_ref) = req_slot.as_ref()
+                        && let Some(req_mut) = req_slot.as_mut()
                     {
                         active_srv.set_secret_files(Arc::clone(&site.secret_files));
                         active_srv.set_precompressed(site.precompressed);
                         active_srv.set_extra_response_headers(site.default_static_extra_headers);
-                        let r = Box::pin(serve_static_with_markdown::<false>(
+                        let (r, _) = Box::pin(serve_static_with_markdown::<false>(
                             &active_srv,
                             &SiblingPolicy {
                                 site,
@@ -2987,12 +3687,13 @@ impl CompiledRouter {
                                 host: host_for_site,
                                 effective_client_ip,
                             },
-                            req_ref,
+                            req_mut,
                             &canonical_path,
                             want_md,
                             agent_serve_markdown,
                             true,
                             &site.fastcgi_extensions,
+                            telemetry,
                             &err_meta,
                             &site.error_pages,
                             StaticLookup::direct(),
@@ -3000,9 +3701,9 @@ impl CompiledRouter {
                         .await;
                         (r, SecurityStep::Override(site.security_headers), false)
                     } else if let Some(static_srv) = &site.default_static
-                        && let Some(req_ref) = req_slot.as_ref()
+                        && let Some(req_mut) = req_slot.as_mut()
                     {
-                        let r = Box::pin(serve_static_with_markdown::<false>(
+                        let (r, _) = Box::pin(serve_static_with_markdown::<false>(
                             static_srv,
                             &SiblingPolicy {
                                 site,
@@ -3010,12 +3711,13 @@ impl CompiledRouter {
                                 host: host_for_site,
                                 effective_client_ip,
                             },
-                            req_ref,
+                            req_mut,
                             &canonical_path,
                             want_md,
                             agent_serve_markdown,
                             true,
                             &site.fastcgi_extensions,
+                            telemetry,
                             &err_meta,
                             &site.error_pages,
                             StaticLookup::direct(),
@@ -3169,8 +3871,10 @@ impl CompiledRouter {
             .extensions_mut()
             .remove::<ProtectedResponse>()
             .is_some();
+        let deny_list_response = resp.extensions_mut().remove::<DenyListResponse>().is_some();
         // Answers of a site whose content depends on who asks (visitor list, password, rules on
-        // the visitor address) stay out of shared caches.
+        // the visitor address) stay out of shared caches. Allowed responses on list-only sites are
+        // NOT forced private (§4.3).
         let site_protected =
             !site.access.is_empty() || site.basic_auth.is_some() || site.rewrites.uses_client_ip();
         if marked || site_protected {
@@ -3198,7 +3902,14 @@ impl CompiledRouter {
                 make_private(resp.headers_mut());
             }
         }
-        (resp, site.log_tag.clone())
+        // A4: deny-list responses (403 and list-triggered migration 421) always end with exact
+        // `Cache-Control: no-store, private` and CDN cache-override headers stripped after site
+        // header rules and protected-response handling.
+        if deny_list_response {
+            apply_deny_list_headers(resp.headers_mut());
+        }
+        let deny_outcome = resp.extensions_mut().remove::<DenyOutcome>();
+        (resp, site.log_tag.clone(), deny_outcome)
     }
 
     /// Boxed post-guards site dispatch for sites with `site.has_file_cache == true` (never
@@ -3269,73 +3980,119 @@ impl CompiledRouter {
             }
             let early = match outcome {
                 crate::rewrite::RewriteOutcome::Unchanged => None,
-                crate::rewrite::RewriteOutcome::Deny(status) => Some((
-                    err_meta.render_error(status, None, Some(&site.error_pages)),
-                    false,
-                )),
+                crate::rewrite::RewriteOutcome::Deny { status, cause } => {
+                    if let Some(deny_resp) =
+                        maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                    {
+                        Some((deny_resp, false))
+                    } else {
+                        let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+                        if let Some(cause) = cause {
+                            resp.extensions_mut().insert(DenyOutcome {
+                                cause: DenyCause::Shared(cause),
+                                policy_ip,
+                                validated_host: None,
+                            });
+                        }
+                        Some((resp, false))
+                    }
+                }
                 crate::rewrite::RewriteOutcome::Redirect { status, location } => {
-                    Some(redirect_response_with_security(
-                        Some(location),
-                        status,
-                        site.security_headers,
-                        ctx.is_https,
-                        alt_svc_h3_port,
-                        req_version,
-                        err_meta,
-                        &site.error_pages,
-                    ))
+                    if let Some(resp) =
+                        maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                    {
+                        Some((resp, false))
+                    } else {
+                        Some(redirect_response_with_security(
+                            Some(location),
+                            status,
+                            site.security_headers,
+                            ctx.is_https,
+                            alt_svc_h3_port,
+                            req_version,
+                            err_meta,
+                            &site.error_pages,
+                        ))
+                    }
                 }
                 crate::rewrite::RewriteOutcome::Internal(target) => {
                     match rewritten_request_target(req.uri(), &target, path_flags) {
                         Some((uri, new_path, new_flags)) => {
-                            let original = req
-                                .uri()
-                                .path_and_query()
-                                .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
-                            let path_changed = new_path != canonical_path.as_ref();
-                            *req.uri_mut() = uri.clone();
-                            rewritten_uri = Some(uri);
-                            req.extensions_mut().insert(OriginalRequestTarget(original));
-                            canonical_path = Cow::Owned(new_path);
-                            path_flags = new_flags;
-                            let denied = site
-                                .rewrites
-                                .denied_status(
-                                    &canonical_path,
-                                    req.uri().query(),
-                                    host_for_site,
-                                    req.method(),
-                                    req.headers(),
-                                    policy_ip,
-                                    site.default_static.as_ref(),
-                                )
-                                .await;
-                            if let Some(status) = denied {
-                                Some((
-                                    err_meta.render_error(status, None, Some(&site.error_pages)),
-                                    false,
-                                ))
-                            } else if path_changed
-                                && let Some(resp) = preset_guard_response(
-                                    site,
-                                    req.method(),
-                                    &canonical_path,
-                                    req.headers(),
-                                    effective_client_ip,
-                                    telemetry,
-                                    request_id,
-                                    err_meta,
-                                    ctx,
-                                    alt_svc_h3_port,
-                                    req_version,
-                                )
+                            if rewrite_leaves_deferred_acme_route(site, &req, &new_path, new_flags)
+                                && let Some(resp) =
+                                    maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
                             {
-                                return resp;
+                                Some((resp, false))
                             } else {
-                                None
+                                let original = req
+                                    .uri()
+                                    .path_and_query()
+                                    .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+                                let path_changed = new_path != canonical_path.as_ref();
+                                *req.uri_mut() = uri.clone();
+                                rewritten_uri = Some(uri);
+                                req.extensions_mut().insert(OriginalRequestTarget(original));
+                                canonical_path = Cow::Owned(new_path);
+                                path_flags = new_flags;
+                                let denied = site
+                                    .rewrites
+                                    .denied_status(
+                                        &canonical_path,
+                                        req.uri().query(),
+                                        host_for_site,
+                                        req.method(),
+                                        req.headers(),
+                                        policy_ip,
+                                        site.default_static.as_ref(),
+                                    )
+                                    .await;
+                                if let Some((status, cause)) = denied {
+                                    if let Some(deny_resp) = maybe_deny_deferred_acme(
+                                        site, &mut req, err_meta, telemetry,
+                                    ) {
+                                        Some((deny_resp, false))
+                                    } else {
+                                        let mut resp = err_meta.render_error(
+                                            status,
+                                            None,
+                                            Some(&site.error_pages),
+                                        );
+                                        resp.extensions_mut().insert(DenyOutcome {
+                                            cause: DenyCause::Shared(cause),
+                                            policy_ip,
+                                            validated_host: None,
+                                        });
+                                        Some((resp, false))
+                                    }
+                                } else if path_changed
+                                    && let Some(resp) = preset_guard_response(
+                                        site,
+                                        &mut req,
+                                        &canonical_path,
+                                        effective_client_ip,
+                                        telemetry,
+                                        request_id,
+                                        err_meta,
+                                        ctx,
+                                        alt_svc_h3_port,
+                                        req_version,
+                                    )
+                                {
+                                    return resp;
+                                } else {
+                                    None
+                                }
                             }
                         }
-                        None => Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false)),
+                        None => {
+                            if let Some(deny_resp) =
+                                maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                            {
+                                Some((deny_resp, false))
+                            } else {
+                                Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false))
+                            }
+                        }
                     }
                 }
             };
@@ -3413,22 +4170,31 @@ impl CompiledRouter {
             let throttled = route.rate_limit.as_ref().and_then(|rl| {
                 let decision =
                     rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
-                (!decision.allowed).then(|| {
+                (!decision.allowed).then_some(decision)
+            });
+            if let Some(decision) = throttled {
+                if let Some(deny_resp) =
+                    maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                {
+                    (
+                        deny_resp,
+                        SecurityStep::Override(site.security_headers),
+                        false,
+                    )
+                } else {
                     telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                    err_meta.rate_limit_error(
+                    let mut r = err_meta.rate_limit_error(
                         decision.retry_after_secs,
                         decision.limit,
                         decision.remaining,
                         Some(&site.error_pages),
-                    )
-                })
-            });
-            if let Some(mut r) = throttled {
-                if !route.headers.is_empty() {
-                    r.extensions_mut()
-                        .insert(RouteHeaderRules(Some(Arc::clone(&route.headers))));
+                    );
+                    if !route.headers.is_empty() {
+                        r.extensions_mut()
+                            .insert(RouteHeaderRules(Some(Arc::clone(&route.headers))));
+                    }
+                    (r, SecurityStep::Override(sec), is_wasm)
                 }
-                (r, SecurityStep::Override(sec), is_wasm)
             } else {
                 let is_trusted_peer = ctx.client_ip.is_some_and(|ip| {
                     self.trusted_proxies
@@ -3629,12 +4395,15 @@ impl CompiledSite {
 
 /// Evaluates the site's security preset for `canonical_path` and returns the finished error
 /// response when the preset blocks or rate-limits the request.
+///
+/// When a deferred ACME deny-list check is active on `req` and the preset refuses the request,
+/// selects the final refusal reason BEFORE emitting any security-block counter, diagnostic, or
+/// tenant error page (P2-2).
 #[allow(clippy::too_many_arguments)]
 fn preset_guard_response(
     site: &CompiledSite,
-    method: &Method,
+    req: &mut Request<PipeReqBody>,
     canonical_path: &str,
-    headers: &HeaderMap,
     effective_client_ip: Option<IpAddr>,
     telemetry: &TelemetryRegistry,
     request_id: &str,
@@ -3644,8 +4413,27 @@ fn preset_guard_response(
     req_version: http::Version,
 ) -> Option<Response<PipeRespBody>> {
     let preset_guard = site.preset_guard.as_ref()?;
-    let mut resp = match preset_guard.evaluate(method, canonical_path, headers, effective_client_ip)
-    {
+    let verdict = preset_guard.evaluate(
+        req.method(),
+        canonical_path,
+        req.headers(),
+        effective_client_ip,
+    );
+    if matches!(verdict, PresetVerdict::Allow) {
+        return None;
+    }
+    if let Some(mut deny_resp) = maybe_deny_deferred_acme(site, req, err_meta, telemetry) {
+        apply_security_headers(
+            deny_resp.headers_mut(),
+            site.security_headers,
+            ctx.is_https,
+            alt_svc_h3_port,
+            req_version,
+            false,
+        );
+        return Some(deny_resp);
+    }
+    let mut resp = match verdict {
         PresetVerdict::Allow => return None,
         PresetVerdict::Block { status, rule, .. } => {
             telemetry.record_security_block(SecurityBlockReason::SitePreset);
@@ -3870,7 +4658,13 @@ const fn hex_digit(b: u8) -> Option<u8> {
 /// - Runs full RFC 9110/9112 anti-smuggling validation first.
 /// - Serves active domain-scoped RFC 8555 ACME HTTP-01 challenges under `/.well-known/acme-challenge/`.
 /// - Rejects unconfigured hosts (`421 Misdirected Request`).
+/// - Enforces server deny lists when active (peerless API treats the visitor address as unknown),
+///   wrapping the `403` refusal in the ordinary tracked access-log response body.
 /// - Redirects configured hosts to `https://` with `308 Permanent Redirect`.
+///
+/// Callers with a [`TelemetryRegistry`] that also want the `deny_list` security-block counter
+/// updated should use [`serve_https_redirect_with_telemetry`].
+/// Use the registry-aware entry point to count refusals.
 #[must_use]
 pub fn serve_https_redirect(
     req: &Request<HttpBody>,
@@ -3879,15 +4673,63 @@ pub fn serve_https_redirect(
     router: &CompiledRouter,
     acme_challenges: &AcmeChallengeStore,
 ) -> Response<HttpBody> {
+    serve_https_redirect_impl(req, https_port, limits, router, acme_challenges, None)
+}
+
+/// Registry-aware counterpart to [`serve_https_redirect`] that also records the
+/// `miraserve_security_blocks_total{reason="deny_list"}` metric on deny-list refusals.
+#[must_use]
+pub fn serve_https_redirect_with_telemetry(
+    req: &Request<HttpBody>,
+    https_port: u16,
+    limits: &LimitsConfig,
+    router: &CompiledRouter,
+    acme_challenges: &AcmeChallengeStore,
+    telemetry: &Arc<TelemetryRegistry>,
+) -> Response<HttpBody> {
+    serve_https_redirect_impl(
+        req,
+        https_port,
+        limits,
+        router,
+        acme_challenges,
+        Some(telemetry),
+    )
+}
+
+fn serve_https_redirect_impl(
+    req: &Request<HttpBody>,
+    https_port: u16,
+    limits: &LimitsConfig,
+    router: &CompiledRouter,
+    acme_challenges: &AcmeChallengeStore,
+    telemetry: Option<&Arc<TelemetryRegistry>>,
+) -> Response<HttpBody> {
+    let started = router.server_lists_active().then(std::time::Instant::now);
     let request_id = generate_request_id_inline();
-    serve_https_redirect_with_request_id(
+    let (resp, deny_info) = serve_https_redirect_with_request_id_with_peer(
         req,
         https_port,
         limits,
         router,
         acme_challenges,
         request_id.as_str(),
-    )
+        None,
+        telemetry.map(Arc::as_ref),
+    );
+    if let Some(deny_info) = deny_info {
+        return crate::wrap_redirect_deny_response(
+            req,
+            resp,
+            deny_info,
+            started.unwrap_or_else(std::time::Instant::now),
+            request_id,
+            None,
+            router.redact_logs(),
+            telemetry.map(Arc::clone),
+        );
+    }
+    resp.map(PipeRespBody::into_http_body)
 }
 
 /// Returns `true` when a request arriving on a `redirect-https=#true` listener should be
@@ -3922,6 +4764,7 @@ pub(crate) fn should_serve_plain_http<B>(req: &Request<B>, router: &CompiledRout
     site.http_mode == SiteHttpMode::Serve
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
     req: &Request<B>,
     https_port: u16,
@@ -3929,7 +4772,9 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
     router: &CompiledRouter,
     acme_challenges: &AcmeChallengeStore,
     request_id: &str,
-) -> Response<HttpBody> {
+    peer_ip: Option<IpAddr>,
+    telemetry: Option<&TelemetryRegistry>,
+) -> (Response<PipeRespBody>, Option<RedirectDenyInfo>) {
     let raw_host = extract_request_host_ref(req);
     if let Err(rejection) = validate_request_framing(req, limits) {
         let meta = ErrorMeta::from_request(
@@ -3938,9 +4783,7 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
             raw_host.map(Cow::Borrowed),
             request_id,
         );
-        return meta
-            .framing_error(rejection.status)
-            .map(PipeRespBody::into_http_body);
+        return (meta.framing_error(rejection.status), None);
     }
 
     let Some((canonical_path, path_flags)) = canonicalize_request_path_with_flags(req.uri().path())
@@ -3951,9 +4794,7 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
             raw_host.map(Cow::Borrowed),
             request_id,
         );
-        return meta
-            .framing_error(StatusCode::BAD_REQUEST)
-            .map(PipeRespBody::into_http_body);
+        return (meta.framing_error(StatusCode::BAD_REQUEST), None);
     };
 
     let err_meta = ErrorMeta::from_request(
@@ -3963,31 +4804,103 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
         request_id,
     );
 
-    if !path_flags.has_strict_fs_violation()
-        && let Some(resp) = maybe_serve_acme_http01_async(
+    if !router.server_lists_active {
+        if !path_flags.has_strict_fs_violation()
+            && let Some(resp) = maybe_serve_acme_http01_async(
+                req,
+                canonical_path.as_ref(),
+                acme_challenges,
+                router,
+                &err_meta,
+                &mut false,
+            )
+            .await
+        {
+            return (resp, None);
+        }
+        return (
+            finish_https_redirect(req, raw_host, https_port, router, &err_meta),
+            None,
+        );
+    }
+
+    // Active server deny lists on the redirect branch follow A3 steps 1..8:
+    // 1. framing & invalid-host (400; original authority was already validated once by
+    //    `validate_request_framing`, so use the extracted host directly for matching, #8);
+    // 2. unknown host (421); 5. built-in ACME hit (exempt);
+    // 7. server deny lists (403 + A4 headers + metric + access log); 8. deferred ACME 405 or 308.
+    let Some(host) = raw_host else {
+        return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
+    };
+    if !router.matches_configured_host(host) {
+        return (
+            err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None),
+            None,
+        );
+    }
+
+    let acme_candidate = classify_acme_candidate(req.method(), canonical_path.as_ref(), path_flags);
+    if let AcmeCandidate::GetOrHead(token) = acme_candidate
+        && let Some(resp) = maybe_serve_acme_http01_get_head_async(
             req,
-            canonical_path.as_ref(),
+            token,
             acme_challenges,
             router,
             &err_meta,
             &mut false,
+            None,
         )
         .await
     {
-        return resp.map(PipeRespBody::into_http_body);
+        return (resp, None);
     }
 
-    finish_https_redirect(req, raw_host, https_port, router, &err_meta)
+    let policy_ip = policy_client_ip(peer_ip, &router.trusted_proxies, req.headers());
+    if let Some(cause) = router.evaluate_server_deny_lists(policy_ip) {
+        if let Some(t) = telemetry {
+            t.record_security_block(SecurityBlockReason::DenyList);
+        }
+        let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
+        apply_security_headers(
+            resp.headers_mut(),
+            SecurityHeadersPolicy::Strict,
+            false,
+            None,
+            req.version(),
+            true,
+        );
+        apply_deny_list_headers(resp.headers_mut());
+        return (
+            resp,
+            Some(RedirectDenyInfo {
+                cause,
+                policy_ip,
+                validated_host: host.to_owned(),
+            }),
+        );
+    }
+
+    if matches!(acme_candidate, AcmeCandidate::MethodNotAllowed) {
+        return (acme_method_not_allowed_response(&err_meta), None);
+    }
+
+    (
+        build_https_redirect_for_host(req, host, https_port, &err_meta),
+        None,
+    )
 }
 
-pub(crate) fn serve_https_redirect_with_request_id<B>(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
     req: &Request<B>,
     https_port: u16,
     limits: &LimitsConfig,
     router: &CompiledRouter,
     acme_challenges: &AcmeChallengeStore,
     request_id: &str,
-) -> Response<HttpBody> {
+    peer_ip: Option<IpAddr>,
+    telemetry: Option<&TelemetryRegistry>,
+) -> (Response<PipeRespBody>, Option<RedirectDenyInfo>) {
     let raw_host = extract_request_host_ref(req);
     if let Err(rejection) = validate_request_framing(req, limits) {
         let meta = ErrorMeta::from_request(
@@ -3996,9 +4909,7 @@ pub(crate) fn serve_https_redirect_with_request_id<B>(
             raw_host.map(Cow::Borrowed),
             request_id,
         );
-        return meta
-            .framing_error(rejection.status)
-            .map(PipeRespBody::into_http_body);
+        return (meta.framing_error(rejection.status), None);
     }
 
     let Some((canonical_path, path_flags)) = canonicalize_request_path_with_flags(req.uri().path())
@@ -4009,9 +4920,7 @@ pub(crate) fn serve_https_redirect_with_request_id<B>(
             raw_host.map(Cow::Borrowed),
             request_id,
         );
-        return meta
-            .framing_error(StatusCode::BAD_REQUEST)
-            .map(PipeRespBody::into_http_body);
+        return (meta.framing_error(StatusCode::BAD_REQUEST), None);
     };
 
     let err_meta = ErrorMeta::from_request(
@@ -4021,20 +4930,84 @@ pub(crate) fn serve_https_redirect_with_request_id<B>(
         request_id,
     );
 
-    if !path_flags.has_strict_fs_violation()
-        && let Some(resp) = maybe_serve_acme_http01(
+    if !router.server_lists_active {
+        if !path_flags.has_strict_fs_violation()
+            && let Some(resp) = maybe_serve_acme_http01(
+                req,
+                canonical_path.as_ref(),
+                acme_challenges,
+                router,
+                &err_meta,
+                &mut false,
+            )
+        {
+            return (resp, None);
+        }
+        return (
+            finish_https_redirect(req, raw_host, https_port, router, &err_meta),
+            None,
+        );
+    }
+
+    // Original authority was already validated once by `validate_request_framing`; use the
+    // extracted host directly for matching so configured IPv6 literals are not rejected (finding #8).
+    let Some(host) = raw_host else {
+        return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
+    };
+    if !router.matches_configured_host(host) {
+        return (
+            err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None),
+            None,
+        );
+    }
+
+    let acme_candidate = classify_acme_candidate(req.method(), canonical_path.as_ref(), path_flags);
+    if let AcmeCandidate::GetOrHead(token) = acme_candidate
+        && let Some(resp) = maybe_serve_acme_http01_get_head(
             req,
-            canonical_path.as_ref(),
+            token,
             acme_challenges,
             router,
             &err_meta,
             &mut false,
         )
     {
-        return resp.map(PipeRespBody::into_http_body);
+        return (resp, None);
     }
 
-    finish_https_redirect(req, raw_host, https_port, router, &err_meta)
+    let policy_ip = policy_client_ip(peer_ip, &router.trusted_proxies, req.headers());
+    if let Some(cause) = router.evaluate_server_deny_lists(policy_ip) {
+        if let Some(t) = telemetry {
+            t.record_security_block(SecurityBlockReason::DenyList);
+        }
+        let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
+        apply_security_headers(
+            resp.headers_mut(),
+            SecurityHeadersPolicy::Strict,
+            false,
+            None,
+            req.version(),
+            true,
+        );
+        apply_deny_list_headers(resp.headers_mut());
+        return (
+            resp,
+            Some(RedirectDenyInfo {
+                cause,
+                policy_ip,
+                validated_host: host.to_owned(),
+            }),
+        );
+    }
+
+    if matches!(acme_candidate, AcmeCandidate::MethodNotAllowed) {
+        return (acme_method_not_allowed_response(&err_meta), None);
+    }
+
+    (
+        build_https_redirect_for_host(req, host, https_port, &err_meta),
+        None,
+    )
 }
 
 fn finish_https_redirect<B>(
@@ -4043,26 +5016,29 @@ fn finish_https_redirect<B>(
     https_port: u16,
     router: &CompiledRouter,
     err_meta: &ErrorMeta<'_>,
-) -> Response<HttpBody> {
+) -> Response<PipeRespBody> {
     let Some(host) = raw_host else {
-        return err_meta
-            .framing_error(StatusCode::BAD_REQUEST)
-            .map(PipeRespBody::into_http_body);
+        return err_meta.framing_error(StatusCode::BAD_REQUEST);
     };
 
     if !is_valid_rfc3986_host_port(host) {
-        return err_meta
-            .framing_error(StatusCode::BAD_REQUEST)
-            .map(PipeRespBody::into_http_body);
+        return err_meta.framing_error(StatusCode::BAD_REQUEST);
     }
 
     // Only redirect hosts configured in MiraServe.
     if !router.matches_configured_host(host) {
-        return err_meta
-            .render_error(StatusCode::MISDIRECTED_REQUEST, None, None)
-            .map(PipeRespBody::into_http_body);
+        return err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
     }
 
+    build_https_redirect_for_host(req, host, https_port, err_meta)
+}
+
+fn build_https_redirect_for_host<B>(
+    req: &Request<B>,
+    host: &str,
+    https_port: u16,
+    err_meta: &ErrorMeta<'_>,
+) -> Response<PipeRespBody> {
     let authority = if https_port == 443 {
         format_host_for_url(host)
     } else {
@@ -4085,9 +5061,7 @@ fn finish_https_redirect<B>(
 
     let location = format!("https://{authority}{safe_pq}");
     let Ok(loc_val) = HeaderValue::from_str(&location) else {
-        return err_meta
-            .render_error(StatusCode::BAD_REQUEST, None, None)
-            .map(PipeRespBody::into_http_body);
+        return err_meta.render_error(StatusCode::BAD_REQUEST, None, None);
     };
 
     Response::builder()
@@ -4095,12 +5069,8 @@ fn finish_https_redirect<B>(
         .header(LOCATION, loc_val)
         .header(http::header::SERVER, "MiraServe")
         .header(HeaderName::from_static("x-content-type-options"), "nosniff")
-        .body(empty_http_body())
-        .unwrap_or_else(|_| {
-            err_meta
-                .render_error(StatusCode::BAD_REQUEST, None, None)
-                .map(PipeRespBody::into_http_body)
-        })
+        .body(PipeRespBody::empty())
+        .unwrap_or_else(|_| err_meta.render_error(StatusCode::BAD_REQUEST, None, None))
 }
 
 /// The policy a Markdown sibling (`page.md` served for `page.html`) has to pass as if it had
@@ -4115,6 +5085,11 @@ struct SiblingPolicy<'a> {
 
 impl SiblingPolicy<'_> {
     async fn allows<B>(&self, md_path: &str, req: &Request<B>) -> bool {
+        if let Some(deferred) = req.extensions().get::<DeferredAcmeDenyCheck>()
+            && self.site.evaluate_deny_lists(deferred.policy_ip).is_some()
+        {
+            return false;
+        }
         let route = self.site.routes.iter().find(|r| r.matches_path(md_path));
         let same_owner = match (route, self.owner) {
             (None, None) => true,
@@ -4200,51 +5175,65 @@ impl StaticLookup {
 async fn serve_static_with_markdown<const CACHE_ATTACHED: bool>(
     static_srv: &StaticServer,
     sibling_policy: &SiblingPolicy<'_>,
-    req: &Request<PipeReqBody>,
+    req: &mut Request<PipeReqBody>,
     canonical_path: &str,
     want_markdown: bool,
     agent_selected: bool,
     markdown_negotiation_enabled: bool,
     forbidden_extensions: &[String],
+    telemetry: &TelemetryRegistry,
     err_meta: &ErrorMeta<'_>,
     site_pages: &SiteErrorPages,
     lookup: StaticLookup,
-) -> Response<PipeRespBody> {
-    let mut resp = if is_forbidden_static_extension(canonical_path, forbidden_extensions) {
-        err_meta.render_error(StatusCode::NOT_FOUND, None, Some(site_pages))
-    } else if !want_markdown || !matches!(*req.method(), Method::GET | Method::HEAD) {
-        // The file the index check opened is used only here, where nothing is awaited between
-        // that check and serving. Below, the sibling's access check can wait; the file is then
-        // opened afresh, so its validators are read after the wait, as in v0.1.1.
-        serve_static_as_is::<CACHE_ATTACHED>(
-            static_srv,
-            req,
-            canonical_path,
-            markdown_negotiation_enabled,
-            err_meta,
-            site_pages,
-            lookup,
-        )
-        .await
-    } else {
-        Box::pin(markdown_or_file(
-            static_srv,
-            sibling_policy,
-            req,
-            canonical_path,
-            agent_selected,
-            markdown_negotiation_enabled,
-            err_meta,
-            site_pages,
-        ))
-        .await
-    };
+) -> (Response<PipeRespBody>, bool) {
+    let (mut resp, denied_by_list) =
+        if is_forbidden_static_extension(canonical_path, forbidden_extensions) {
+            if let Some(deny_resp) =
+                maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+            {
+                (deny_resp, true)
+            } else {
+                (
+                    err_meta.render_error(StatusCode::NOT_FOUND, None, Some(site_pages)),
+                    false,
+                )
+            }
+        } else if !want_markdown || !matches!(*req.method(), Method::GET | Method::HEAD) {
+            // The file the index check opened is used only here, where nothing is awaited between
+            // that check and serving. Below, the sibling's access check can wait; the file is then
+            // opened afresh, so its validators are read after the wait, as in v0.1.1.
+            serve_static_as_is::<CACHE_ATTACHED>(
+                static_srv,
+                sibling_policy.site,
+                req,
+                canonical_path,
+                markdown_negotiation_enabled,
+                telemetry,
+                err_meta,
+                site_pages,
+                lookup,
+            )
+            .await
+        } else {
+            Box::pin(markdown_or_file(
+                static_srv,
+                sibling_policy,
+                req,
+                canonical_path,
+                agent_selected,
+                markdown_negotiation_enabled,
+                telemetry,
+                err_meta,
+                site_pages,
+            ))
+            .await
+        };
     // Mark the Markdown response private when sibling selection depends on request-header rewrite
     // rules.
-    if want_markdown && sibling_policy.site.rewrites.uses_request_headers() {
+    if !denied_by_list && want_markdown && sibling_policy.site.rewrites.uses_request_headers() {
         resp.extensions_mut().insert(ProtectedResponse);
     }
-    resp
+    (resp, denied_by_list)
 }
 
 #[cfg(test)]
@@ -4254,6 +5243,12 @@ thread_local! {
     /// `HeaderMap` regrowth end-to-end.
     static LAST_STATIC_RESPONSE_INITIAL_CAP: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+
+    /// Counts `ErrorMeta::upgrade_generated_error` invocations with `Some(site_pages)` on error
+    /// statuses so tests can verify deferred ACME deny-list refusals never select a tenant error
+    /// page first (P3-1).
+    static UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// [`serve_static_with_markdown`] for `GET`/`HEAD` requests with Markdown negotiation active,
@@ -4262,13 +5257,14 @@ thread_local! {
 async fn markdown_or_file(
     static_srv: &StaticServer,
     sibling_policy: &SiblingPolicy<'_>,
-    req: &Request<PipeReqBody>,
+    req: &mut Request<PipeReqBody>,
     canonical_path: &str,
     agent_selected: bool,
     markdown_negotiation_enabled: bool,
+    telemetry: &TelemetryRegistry,
     err_meta: &ErrorMeta<'_>,
     site_pages: &SiteErrorPages,
-) -> Response<PipeRespBody> {
+) -> (Response<PipeRespBody>, bool) {
     // The order below is fixed: first WHICH representation this request gets (an authored
     // sibling, the page converted, or the file as it is), then that representation's own
     // preconditions. HEAD answers for the whole of it, so a range does not apply.
@@ -4304,14 +5300,20 @@ async fn markdown_or_file(
                 | StatusCode::PARTIAL_CONTENT
                 | StatusCode::RANGE_NOT_SATISFIABLE
         ) {
-            let mut mapped = md_resp.map(map_static_body);
-            if mapped.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if md_resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                if let Some(deny_resp) =
+                    maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+                {
+                    return (deny_resp, true);
+                }
                 // The sibling's refusal, with the site's page for it like any other
                 // refusal (its `Content-Range` is kept, and its own cache rule).
+                let mut mapped = md_resp.map(map_static_body);
                 mapped = err_meta.upgrade_generated_error(mapped, Some(site_pages));
                 mapped.headers_mut().insert(VARY, vary);
-                return mapped;
+                return (mapped, false);
             }
+            let mut mapped = md_resp.map(map_static_body);
             #[cfg(test)]
             LAST_STATIC_RESPONSE_INITIAL_CAP
                 .with(|cell| cell.set(Some(mapped.headers().capacity())));
@@ -4326,7 +5328,7 @@ async fn markdown_or_file(
                     HeaderValue::from_static("private, no-transform"),
                 );
             }
-            return mapped;
+            return (mapped, false);
         }
     }
 
@@ -4381,12 +5383,21 @@ async fn markdown_or_file(
         .is_none()
         || found.status() != StatusCode::OK
     {
-        return finish_static_as_is(
-            found,
-            canonical_path,
-            markdown_negotiation_enabled,
-            err_meta,
-            site_pages,
+        if !is_exempt_static_challenge_status(found.status())
+            && let Some(deny_resp) =
+                maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+        {
+            return (deny_resp, true);
+        }
+        return (
+            finish_static_as_is(
+                found,
+                canonical_path,
+                markdown_negotiation_enabled,
+                err_meta,
+                site_pages,
+            ),
+            false,
         );
     }
     // Held until the conversion is done.
@@ -4409,10 +5420,15 @@ async fn markdown_or_file(
         resp
     };
     if condition(http::header::IF_MATCH) == Some(false) {
-        return bodiless(StatusCode::PRECONDITION_FAILED);
+        if let Some(deny_resp) =
+            maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+        {
+            return (deny_resp, true);
+        }
+        return (bodiless(StatusCode::PRECONDITION_FAILED), false);
     }
     if condition(http::header::IF_NONE_MATCH) == Some(true) {
-        return bodiless(StatusCode::NOT_MODIFIED);
+        return (bodiless(StatusCode::NOT_MODIFIED), false);
     }
     let html_resp = found.map(map_static_body);
     let (mut parts, body) = html_resp.into_parts();
@@ -4433,43 +5449,64 @@ async fn markdown_or_file(
     }
     if *req.method() == Method::HEAD {
         parts.headers.remove(CONTENT_LENGTH);
-        return Response::from_parts(parts, PipeRespBody::empty());
+        return (Response::from_parts(parts, PipeRespBody::empty()), false);
     }
-    match Limited::new(body, MAX_MARKDOWN_HTML_BYTES).collect().await {
-        Ok(collected) => {
-            let html_bytes = collected.to_bytes();
-            let converted = tokio::task::spawn_blocking(move || {
-                html_to_markdown(&String::from_utf8_lossy(&html_bytes))
-            })
-            .await;
-            let Ok(md) = converted else {
-                return err_meta.render_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    None,
-                    Some(site_pages),
-                );
-            };
-            let md_bytes = Bytes::from(md.into_bytes());
-            if let Ok(len_val) = HeaderValue::from_str(&md_bytes.len().to_string()) {
-                parts.headers.insert(CONTENT_LENGTH, len_val);
+    if let Ok(collected) = Limited::new(body, MAX_MARKDOWN_HTML_BYTES).collect().await {
+        let html_bytes = collected.to_bytes();
+        let converted = tokio::task::spawn_blocking(move || {
+            html_to_markdown(&String::from_utf8_lossy(&html_bytes))
+        })
+        .await;
+        let Ok(md) = converted else {
+            if let Some(deny_resp) =
+                maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+            {
+                return (deny_resp, true);
             }
-            Response::from_parts(parts, PipeRespBody::full(md_bytes))
+            return (
+                err_meta.render_error(StatusCode::INTERNAL_SERVER_ERROR, None, Some(site_pages)),
+                false,
+            );
+        };
+        let md_bytes = Bytes::from(md.into_bytes());
+        if let Ok(len_val) = HeaderValue::from_str(&md_bytes.len().to_string()) {
+            parts.headers.insert(CONTENT_LENGTH, len_val);
         }
-        Err(_) => err_meta.render_error(StatusCode::INTERNAL_SERVER_ERROR, None, Some(site_pages)),
+        (
+            Response::from_parts(parts, PipeRespBody::full(md_bytes)),
+            false,
+        )
+    } else {
+        if let Some(deny_resp) =
+            maybe_deny_deferred_acme(sibling_policy.site, req, err_meta, telemetry)
+        {
+            return (deny_resp, true);
+        }
+        (
+            err_meta.render_error(StatusCode::INTERNAL_SERVER_ERROR, None, Some(site_pages)),
+            false,
+        )
     }
 }
 
 /// The file as it is, with the request's own validators and ranges; an HTML page says that its
 /// answer varies with `Accept` while Markdown negotiation is on.
+///
+/// Examines the raw static response status before calling [`finish_static_as_is`] (and its
+/// `upgrade_generated_error`) so a tenant error page is never selected for a request whose
+/// deferred ACME deny-list check will refuse it (P3-1).
+#[allow(clippy::too_many_arguments)]
 async fn serve_static_as_is<const CACHE_ATTACHED: bool>(
     static_srv: &StaticServer,
-    req: &Request<PipeReqBody>,
+    site: &CompiledSite,
+    req: &mut Request<PipeReqBody>,
     canonical_path: &str,
     markdown_negotiation_enabled: bool,
+    telemetry: &TelemetryRegistry,
     err_meta: &ErrorMeta<'_>,
     site_pages: &SiteErrorPages,
     lookup: StaticLookup,
-) -> Response<PipeRespBody> {
+) -> (Response<PipeRespBody>, bool) {
     // A range is for GET: HEAD answers for the whole file (RFC 9110 section 14.2).
     let whole;
     let headers =
@@ -4511,12 +5548,20 @@ async fn serve_static_as_is<const CACHE_ATTACHED: bool>(
             )
             .await
     };
-    finish_static_as_is(
-        raw_resp,
-        canonical_path,
-        markdown_negotiation_enabled,
-        err_meta,
-        site_pages,
+    if !is_exempt_static_challenge_status(raw_resp.status())
+        && let Some(deny_resp) = maybe_deny_deferred_acme(site, req, err_meta, telemetry)
+    {
+        return (deny_resp, true);
+    }
+    (
+        finish_static_as_is(
+            raw_resp,
+            canonical_path,
+            markdown_negotiation_enabled,
+            err_meta,
+            site_pages,
+        ),
+        false,
     )
 }
 
@@ -4829,6 +5874,86 @@ fn finish_acme_http01_response<B>(
         .unwrap_or_else(|_| err_meta.render_error(StatusCode::INTERNAL_SERVER_ERROR, None, None))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AcmeCandidate<'a> {
+    None,
+    MethodNotAllowed,
+    GetOrHead(&'a str),
+}
+
+fn classify_acme_candidate<'a>(
+    method: &Method,
+    canonical_path: &'a str,
+    path_flags: PathFlags,
+) -> AcmeCandidate<'a> {
+    if path_flags.has_strict_fs_violation() {
+        return AcmeCandidate::None;
+    }
+    let Some(token) = canonical_path.strip_prefix(ACME_HTTP01_PREFIX) else {
+        return AcmeCandidate::None;
+    };
+    if token.is_empty() || token.contains('/') || token.contains("..") {
+        return AcmeCandidate::None;
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        AcmeCandidate::GetOrHead(token)
+    } else {
+        AcmeCandidate::MethodNotAllowed
+    }
+}
+
+fn acme_method_not_allowed_response(err_meta: &ErrorMeta<'_>) -> Response<PipeRespBody> {
+    let mut resp = err_meta.render_error(StatusCode::METHOD_NOT_ALLOWED, None, None);
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+    resp
+}
+
+fn maybe_serve_acme_http01_get_head<B>(
+    req: &Request<B>,
+    token: &str,
+    acme_challenges: &AcmeChallengeStore,
+    router: &CompiledRouter,
+    err_meta: &ErrorMeta<'_>,
+    probed_fs: &mut bool,
+) -> Option<Response<PipeRespBody>> {
+    let host = extract_request_host_ref(req)?;
+    // MiraServe's own challenges first, then a token an external ACME client wrote into the
+    // configured webroot (for configured hosts only).
+    let key_auth = acme_challenges
+        .get_http01_token(host, token)
+        .map(String::into_bytes)
+        .or_else(|| router.acme_webroot_token(host, token, probed_fs))?;
+    Some(finish_acme_http01_response(req, key_auth, err_meta))
+}
+
+async fn maybe_serve_acme_http01_get_head_async<B>(
+    req: &Request<B>,
+    token: &str,
+    acme_challenges: &AcmeChallengeStore,
+    router: &CompiledRouter,
+    err_meta: &ErrorMeta<'_>,
+    probed_fs: &mut bool,
+    preclassified: Option<PreclassifiedAcmeMemoryLookup>,
+) -> Option<Response<PipeRespBody>> {
+    let host = extract_request_host_ref(req)?;
+    let mem_hit = match preclassified {
+        Some(PreclassifiedAcmeMemoryLookup { key_auth }) => key_auth.map(String::into_bytes),
+        None => acme_challenges
+            .get_http01_token(host, token)
+            .map(String::into_bytes),
+    };
+    let key_auth = match mem_hit {
+        Some(found) => found,
+        None => {
+            router
+                .acme_webroot_token_async(host, token, probed_fs)
+                .await?
+        }
+    };
+    Some(finish_acme_http01_response(req, key_auth, err_meta))
+}
+
 fn maybe_serve_acme_http01<B>(
     req: &Request<B>,
     canonical_path: &str,
@@ -4842,19 +5967,9 @@ fn maybe_serve_acme_http01<B>(
         return None;
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
-        let mut resp = err_meta.render_error(StatusCode::METHOD_NOT_ALLOWED, None, None);
-        resp.headers_mut()
-            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return Some(resp);
+        return Some(acme_method_not_allowed_response(err_meta));
     }
-    let host = extract_request_host_ref(req)?;
-    // MiraServe's own challenges first, then a token an external ACME client wrote into the
-    // configured webroot (for configured hosts only).
-    let key_auth = acme_challenges
-        .get_http01_token(host, token)
-        .map(String::into_bytes)
-        .or_else(|| router.acme_webroot_token(host, token, probed_fs))?;
-    Some(finish_acme_http01_response(req, key_auth, err_meta))
+    maybe_serve_acme_http01_get_head(req, token, acme_challenges, router, err_meta, probed_fs)
 }
 
 async fn maybe_serve_acme_http01_async<B>(
@@ -4870,24 +5985,18 @@ async fn maybe_serve_acme_http01_async<B>(
         return None;
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
-        let mut resp = err_meta.render_error(StatusCode::METHOD_NOT_ALLOWED, None, None);
-        resp.headers_mut()
-            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-        return Some(resp);
+        return Some(acme_method_not_allowed_response(err_meta));
     }
-    let host = extract_request_host_ref(req)?;
-    let key_auth = match acme_challenges
-        .get_http01_token(host, token)
-        .map(String::into_bytes)
-    {
-        Some(found) => found,
-        None => {
-            router
-                .acme_webroot_token_async(host, token, probed_fs)
-                .await?
-        }
-    };
-    Some(finish_acme_http01_response(req, key_auth, err_meta))
+    maybe_serve_acme_http01_get_head_async(
+        req,
+        token,
+        acme_challenges,
+        router,
+        err_meta,
+        probed_fs,
+        None,
+    )
+    .await
 }
 
 fn push_unique_extension(list: &mut Vec<String>, ext: &str) {
@@ -5014,6 +6123,10 @@ fn compile_site(
     probe_root_policy: bool,
     split_keys: Option<&SplitSigningKeys<'_>>,
     file_cache: Option<&Arc<miraserve_static::FileCache>>,
+    deny_list_exempt: Option<&Arc<CompiledDenyList>>,
+    server_deny_lists: &Arc<[CompiledNamedDenyList]>,
+    site_deny_lists: &[CompiledNamedDenyList],
+    server_lists_active: bool,
 ) -> Result<CompiledSite, HttpError> {
     // A quarantined site answers 503 and nothing else: it is compiled from a copy without
     // anything that would be opened or loaded (routes, publishing, bot keys, client CA,
@@ -5680,6 +6793,10 @@ fn compile_site(
         has_file_cache: site_cache.is_some(),
         file_cache: site_cache.map(|(cache, _)| cache),
         log_tag: site.log_tag.as_deref().map(Arc::<str>::from),
+        deny_list_exempt: deny_list_exempt.map(Arc::clone),
+        server_deny_lists: Arc::clone(server_deny_lists),
+        lists_active: server_lists_active || site_deny_lists.iter().any(|l| !l.set.is_empty()),
+        site_deny_lists: site_deny_lists.to_vec().into_boxed_slice(),
         routes,
     })
 }
@@ -5915,6 +7032,12 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
         };
         match outcome {
             miraserve_static::ScriptOrStaticOutcome::Static(raw_resp) => {
+                if !is_exempt_static_challenge_status(raw_resp.status())
+                    && let Some(deny_resp) =
+                        maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                {
+                    return (deny_resp, Some(site.security_headers));
+                }
                 return (
                     finish_static_as_is(
                         *raw_resp,
@@ -5927,6 +7050,12 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
                 );
             }
             miraserve_static::ScriptOrStaticOutcome::ScriptRedirect(resp) => {
+                if !is_exempt_static_challenge_status(resp.status())
+                    && let Some(deny_resp) =
+                        maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                {
+                    return (deny_resp, Some(site.security_headers));
+                }
                 let mapped = (*resp).map(map_static_body);
                 return (
                     err_meta.upgrade_generated_error(mapped, Some(&site.error_pages)),
@@ -5971,6 +7100,12 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
                 && let Some(cached) =
                     static_srv.try_serve_cached(req.method(), canonical_path, req.headers())
             {
+                if !is_exempt_static_challenge_status(cached.status())
+                    && let Some(deny_resp) =
+                        maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                {
+                    return (deny_resp, Some(site.security_headers));
+                }
                 return (
                     finish_static_as_is(cached, canonical_path, true, err_meta, &site.error_pages),
                     None,
@@ -6008,6 +7143,12 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
             match outcome {
                 TryFilesOutcome::Response(resp)
                 | TryFilesOutcome::FallbackResponse { response: resp, .. } => {
+                    if !is_exempt_static_challenge_status(resp.status())
+                        && let Some(deny_resp) =
+                            maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+                    {
+                        return (deny_resp, Some(site.security_headers));
+                    }
                     let mapped = (*resp).map(map_static_body);
                     return (
                         err_meta.upgrade_generated_error(mapped, Some(&site.error_pages)),
@@ -6057,28 +7198,38 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
     } else {
         StaticLookup::after_script_probe(lookup)
     };
-    (
-        serve_static_with_markdown::<CACHE_ATTACHED>(
-            static_srv,
-            &SiblingPolicy {
-                site,
-                owner: origin,
-                host: server_name,
-                effective_client_ip,
-            },
-            &req,
-            canonical_path,
-            want_markdown,
-            agent_selected_markdown,
-            true,
-            &site.fastcgi_extensions,
-            err_meta,
-            &site.error_pages,
-            static_lookup,
-        )
-        .await,
-        None,
+    let (static_resp, denied_by_list) = serve_static_with_markdown::<CACHE_ATTACHED>(
+        static_srv,
+        &SiblingPolicy {
+            site,
+            owner: origin,
+            host: server_name,
+            effective_client_ip,
+        },
+        &mut req,
+        canonical_path,
+        want_markdown,
+        agent_selected_markdown,
+        true,
+        &site.fastcgi_extensions,
+        telemetry,
+        err_meta,
+        &site.error_pages,
+        static_lookup,
     )
+    .await;
+    if denied_by_list {
+        return (static_resp, Some(site.security_headers));
+    }
+    // Findings #1 & #7: run the deferred ACME list check for anything other than the challenge
+    // route's own successful static file (`2xx`/`304`), replacing any non-exempt response with
+    // the built-in list 403 for listed clients.
+    if !is_exempt_static_challenge_status(static_resp.status())
+        && let Some(deny_resp) = maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
+    {
+        return (deny_resp, Some(site.security_headers));
+    }
+    (static_resp, None)
 }
 
 /// Unified FastCGI target ownership, rate-limit, security-header, and execution helper shared
@@ -6125,7 +7276,7 @@ async fn dispatch_fastcgi_route(
     // evaluated with the same file view as a direct request (the site's root).
     if !path_info.is_empty()
         && site.rewrites.may_refuse()
-        && let Some(status) = site
+        && let Some((status, cause)) = site
             .rewrites
             .denied_status(
                 script_path,
@@ -6138,10 +7289,13 @@ async fn dispatch_fastcgi_route(
             )
             .await
     {
-        return (
-            err_meta.render_error(status, None, Some(&site.error_pages)),
-            route.security_headers,
-        );
+        let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+        resp.extensions_mut().insert(DenyOutcome {
+            cause: DenyCause::Shared(cause),
+            policy_ip: policy_ip_of(&req),
+            validated_host: None,
+        });
+        return (resp, route.security_headers);
     }
 
     // Enforce the matched FastCGI route's rate limit independently
@@ -6432,7 +7586,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
     origin: Option<&CompiledRoute>,
     markdown: (bool, bool),
     static_server: &StaticServer,
-    req: Request<PipeReqBody>,
+    mut req: Request<PipeReqBody>,
     target: &str,
     fallback_query: Option<&str>,
     server_name: &str,
@@ -6444,6 +7598,11 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
     telemetry: &TelemetryRegistry,
     err_meta: &ErrorMeta<'_>,
 ) -> (Response<PipeRespBody>, Option<SecurityHeadersPolicy>) {
+    // A3 / A14 item 1: any index, script rewrite, or internal destination that leaves an
+    // exempt ACME challenge route evaluates the deferred deny lists before serving the target.
+    if let Some(deny_resp) = maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry) {
+        return (deny_resp, Some(site.security_headers));
+    }
     // The first `?` separates path and query (the path part escapes its own `?`, `#`, `%`).
     let (encoded_path, target_query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
@@ -6456,7 +7615,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
     // fallback. A direct request for the selected path would be refused, so this one is too,
     // before any backend is contacted. Only `deny` is applied; the target is not transformed.
     if !site.rewrites.is_empty()
-        && let Some(status) = site
+        && let Some((status, cause)) = site
             .rewrites
             .denied_status(
                 target_path,
@@ -6469,10 +7628,13 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
             )
             .await
     {
-        return (
-            err_meta.render_error(status, None, Some(&site.error_pages)),
-            None,
-        );
+        let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+        resp.extensions_mut().insert(DenyOutcome {
+            cause: DenyCause::Shared(cause),
+            policy_ip: policy_ip_of(&req),
+            validated_host: None,
+        });
+        return (resp, None);
     }
     // Re-evaluate site preset on rewritten target path.
     if let Some(preset_guard) = &site.preset_guard {
@@ -7139,21 +8301,25 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
             };
             strip_consumed_credentials(req_mut);
             if let Some(prefix) = &route.proxy_strip_prefix {
-                match strip_route_prefix(req_mut.uri(), prefix) {
-                    Some(stripped) => *req_mut.uri_mut() = stripped,
-                    None => {
-                        // The route matched a normalised form of the path, but the path as
-                        // sent does not literally start with the prefix: refuse it instead of
-                        // forwarding something the backend would read differently.
-                        return (
-                            err_meta.render_error(
-                                StatusCode::BAD_REQUEST,
-                                None,
-                                Some(&site.error_pages),
-                            ),
-                            SecurityStep::Default,
-                        );
+                if let Some(stripped) = strip_route_prefix(req_mut.uri(), prefix) {
+                    *req_mut.uri_mut() = stripped;
+                } else {
+                    if let Some(deny_resp) =
+                        maybe_deny_deferred_acme(site, req_mut, err_meta, telemetry)
+                    {
+                        return (deny_resp, SecurityStep::Override(site.security_headers));
                     }
+                    // The route matched a normalised form of the path, but the path as
+                    // sent does not literally start with the prefix: refuse it instead of
+                    // forwarding something the backend would read differently.
+                    return (
+                        err_meta.render_error(
+                            StatusCode::BAD_REQUEST,
+                            None,
+                            Some(&site.error_pages),
+                        ),
+                        SecurityStep::Default,
+                    );
                 }
             }
             let req_method = req_mut.method().clone();
@@ -7161,6 +8327,7 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
             let upgrade_lifecycle = req_mut
                 .extensions_mut()
                 .remove::<miraserve_proxy::UpgradeLifecycle>();
+            let deferred_acme = req_mut.extensions_mut().remove::<DeferredAcmeDenyCheck>();
             let Some(req) = req_slot.take() else {
                 return (
                     err_meta.render_error(
@@ -7184,7 +8351,13 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                 .map(PipeRespBody::Proxy);
             // ONLY replace MiraServe-synthesized proxy gateway failures (`ProxyGeneratedError`),
             // never overwriting real upstream HTTP error responses!
+            // Finding #1: run deferred ACME deny-list check BEFORE tenant gateway-error substitution.
             let final_resp = if resp.extensions().get::<ProxyGeneratedError>().is_some() {
+                if let Some(deny_resp) =
+                    maybe_deny_deferred_acme_marker(site, deferred_acme, err_meta, telemetry)
+                {
+                    return (deny_resp, SecurityStep::Override(site.security_headers));
+                }
                 err_meta.upgrade_generated_error(resp, Some(&site.error_pages))
             } else {
                 match try_compress_proxied_response_sync(
@@ -17902,5 +19075,894 @@ site "plain304.test" {{
             let _ = std::fs::remove_dir_all(&dir);
             Ok::<_, Box<dyn std::error::Error>>(())
         })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deny_list_acme_webroot_performs_at_most_one_read_per_request_across_two_hosts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicUsize;
+
+        use http::Request;
+        use http::header::HOST;
+        use miraserve_config::parse_kdl;
+        use miraserve_tls::AcmeChallengeStore;
+
+        use crate::router::ACME_WEBROOT_PROBE_TEST_HOOK;
+        use crate::{CompiledRouter, RequestContext};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            #[cfg(unix)]
+            let base = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir());
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
+            let dir = base.join(format!("ms-dl-acme-read-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let webroot = dir.join("webroot");
+            let site_root = dir.join("www");
+            let lists = dir.join("lists");
+            for d in [&dir, &webroot, &site_root, &lists] {
+                std::fs::create_dir_all(d)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+                }
+            }
+            let acme_dir = webroot.join(".well-known").join("acme-challenge");
+            std::fs::create_dir_all(&acme_dir)?;
+            let thumb = "0123456789abcdefABCDEF_-0123456789abcdefABC";
+            let tok_hit = "single_read_hit_tok";
+            let tok_file = acme_dir.join(tok_hit);
+            std::fs::write(&tok_file, format!("{tok_hit}.{thumb}\n"))?;
+            let list_file = lists.join("block.txt");
+            std::fs::write(&list_file, b"203.0.113.55\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                for d in [webroot.join(".well-known"), acme_dir] {
+                    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+                }
+                for f in [&tok_file, &list_file] {
+                    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640))?;
+                }
+            }
+
+            let kdl_escape = |p: &std::path::Path| {
+                p.display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            };
+            let kdl = format!(
+                r#"
+server {{
+    listen "127.0.0.1:8443"
+    acme-webroot "{}"
+    deny-list "{}" label="srv"
+}}
+site "h1.single-read.test" {{
+    root "{}"
+}}
+site "h2.single-read.test" {{
+    root "{}"
+}}
+"#,
+                kdl_escape(&webroot),
+                kdl_escape(&list_file),
+                kdl_escape(&site_root),
+                kdl_escape(&site_root),
+            );
+            let (cfg, _) = parse_kdl("single-read.kdl", &kdl)?;
+            let acme = Arc::new(AcmeChallengeStore::new());
+            let router =
+                CompiledRouter::compile(&cfg, &Arc::new(miraserve_ai::AgentKeyRegistry::new()))?;
+            let engine = crate::HttpEngine::from_config(&cfg, Arc::clone(&acme), None, 8443)?;
+
+            let probes = Arc::new(AtomicUsize::new(0));
+            let probes_hook = Arc::clone(&probes);
+            *ACME_WEBROOT_PROBE_TEST_HOOK
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move |host| {
+                if host == "h1.single-read.test" || host == "h2.single-read.test" {
+                    probes_hook.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+
+            // HTTP/2 classifier must perform ZERO webroot probes.
+            let h2_req = Request::builder()
+                .uri(format!("/.well-known/acme-challenge/{tok_hit}"))
+                .header(HOST, "h1.single-read.test")
+                .body(crate::empty_http_body())?;
+            let _ = router.classify_h2_stream_exec(&h2_req, &acme);
+            assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+            // Finding #9: classifier carries the in-memory host/token lookup into dispatch so a
+            // token removed between classification and dispatch still serves 200 with 0 webroot
+            // probes, and precedence (e.g. SNI mismatch 421) still runs before consuming it.
+            let mem_tok = "carried_mem_tok";
+            let mem_auth = format!("{mem_tok}.{thumb}");
+            acme.set_http01_token("h1.single-read.test", mem_tok, mem_auth.clone());
+            let mut h2_carried = Request::builder()
+                .version(http::Version::HTTP_2)
+                .uri(format!("/.well-known/acme-challenge/{mem_tok}"))
+                .header(HOST, "h1.single-read.test")
+                .body(crate::empty_http_body())?;
+            let exec_mode = engine.classify_h2_stream_exec_carrying(&mut h2_carried);
+            assert_eq!(exec_mode, crate::h2_intask::StreamExec::InTask);
+            // Also classify a second request whose SNI will mismatch.
+            let mut h2_sni_mismatch = Request::builder()
+                .version(http::Version::HTTP_2)
+                .uri(format!("/.well-known/acme-challenge/{mem_tok}"))
+                .header(HOST, "h1.single-read.test")
+                .body(crate::empty_http_body())?;
+            let _ = engine.classify_h2_stream_exec_carrying(&mut h2_sni_mismatch);
+            // Remove the token from the in-memory store BEFORE dispatch runs.
+            acme.clear_http01_token("h1.single-read.test", mem_tok);
+            let ctx1 = RequestContext {
+                client_ip: Some("203.0.113.55".parse()?),
+                remote_port: Some(40_000),
+                server_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                server_port: 8443,
+                is_https: true,
+                tls: Some(crate::TlsConnectionInfo {
+                    sni: Some(Arc::from("h1.single-read.test")),
+                    is_tls13: true,
+                    ..crate::TlsConnectionInfo::default()
+                }),
+            };
+            let carried_resp = engine.handle_request(h2_carried, &ctx1).await;
+            assert_eq!(carried_resp.status(), StatusCode::OK);
+            let carried_body = carried_resp.into_body().collect().await?.to_bytes();
+            assert_eq!(carried_body.as_ref(), mem_auth.as_bytes());
+            assert_eq!(
+                probes.swap(0, Ordering::Relaxed),
+                0,
+                "carried in-memory hit must not fall back to a webroot probe"
+            );
+            // Precedence: SNI mismatch rejects with 421 before consuming the carried token.
+            let ctx_mismatch = RequestContext {
+                tls: Some(crate::TlsConnectionInfo {
+                    sni: Some(Arc::from("h2.single-read.test")),
+                    is_tls13: true,
+                    ..crate::TlsConnectionInfo::default()
+                }),
+                ..ctx1.clone()
+            };
+            let mismatch_resp = engine.handle_request(h2_sni_mismatch, &ctx_mismatch).await;
+            assert_eq!(mismatch_resp.status(), StatusCode::MISDIRECTED_REQUEST);
+            assert_eq!(probes.swap(0, Ordering::Relaxed), 0);
+
+            // Hit on host 1: exactly 1 webroot probe.
+            let req1 = Request::builder()
+                .uri(format!("/.well-known/acme-challenge/{tok_hit}"))
+                .header(HOST, "h1.single-read.test")
+                .body(crate::empty_http_body())?;
+            let resp1 = engine.handle_request(req1, &ctx1).await;
+            assert_eq!(resp1.status(), StatusCode::OK);
+            assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
+
+            // Miss on host 2 -> falls through to deny list (403) with at most 1 webroot probe.
+            let ctx2 = RequestContext {
+                tls: Some(crate::TlsConnectionInfo {
+                    sni: Some(Arc::from("h2.single-read.test")),
+                    is_tls13: true,
+                    ..crate::TlsConnectionInfo::default()
+                }),
+                ..ctx1
+            };
+            let req2 = Request::builder()
+                .uri("/.well-known/acme-challenge/missing_tok")
+                .header(HOST, "h2.single-read.test")
+                .body(crate::empty_http_body())?;
+            let resp2 = engine.handle_request(req2, &ctx2).await;
+            assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+            assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
+
+            *ACME_WEBROOT_PROBE_TEST_HOOK
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+    }
+
+    #[test]
+    fn no_list_site_h2_acme_classification_keeps_0110_dispatch_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::Request;
+        use http::header::HOST;
+        use http_body_util::BodyExt as _;
+        use miraserve_config::parse_kdl;
+        use miraserve_tls::AcmeChallengeStore;
+        use std::sync::Arc;
+
+        use super::PreclassifiedAcmeMemoryLookup;
+        use crate::RequestContext;
+
+        // P1-2 (Option A): When `lists_active == false`, H2 classification keeps the 0.1.10
+        // `has_http01_token` check solely to pick in-task vs spawned execution, carries nothing
+        // into dispatch, and dispatch performs its own authoritative lookup.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "ms-nolist-acme-h2-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let www = dir.join("www");
+            std::fs::create_dir_all(&www)?;
+            let www_kdl = www.display().to_string().replace('\\', "\\\\");
+            let kdl = format!(
+                r#"
+server {{
+    listen "127.0.0.1:8443"
+}}
+site "nolist-static.test" {{
+    root "{www_kdl}"
+}}
+site "nolist-proxy.test" {{
+    route "/*" {{
+        reverse-proxy {{
+            upstream "http://127.0.0.1:19999"
+        }}
+    }}
+}}
+"#
+            );
+            let (cfg, _) = parse_kdl("nolist-acme-h2.kdl", &kdl)?;
+            let acme = Arc::new(AcmeChallengeStore::new());
+            let engine = crate::HttpEngine::from_config(&cfg, Arc::clone(&acme), Some(8443), 8443)?;
+
+            let make_ctx = |host: &str| -> Result<RequestContext, Box<dyn std::error::Error>> {
+                Ok(RequestContext {
+                    client_ip: Some("203.0.113.55".parse()?),
+                    remote_port: Some(40_100),
+                    server_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                    server_port: 8443,
+                    is_https: true,
+                    tls: Some(crate::TlsConnectionInfo {
+                        sni: Some(Arc::from(host)),
+                        is_tls13: true,
+                        ..crate::TlsConnectionInfo::default()
+                    }),
+                })
+            };
+
+            // Case 1: token present at classification, removed before dispatch -> 404 (0.1.10).
+            let rm_tok = "tok_removed_midflight";
+            let rm_auth = format!("{rm_tok}.thumb123");
+            acme.set_http01_token("nolist-static.test", rm_tok, rm_auth);
+            let mut req_rm = Request::builder()
+                .version(http::Version::HTTP_2)
+                .uri(format!("/.well-known/acme-challenge/{rm_tok}"))
+                .header(HOST, "nolist-static.test")
+                .body(crate::empty_http_body())?;
+            let exec_rm = engine.classify_h2_stream_exec_carrying(&mut req_rm);
+            assert_eq!(exec_rm, crate::h2_intask::StreamExec::InTask);
+            assert!(
+                req_rm
+                    .extensions()
+                    .get::<PreclassifiedAcmeMemoryLookup>()
+                    .is_none(),
+                "no-list site must not carry preclassified ACME lookup into dispatch"
+            );
+            acme.clear_http01_token("nolist-static.test", rm_tok);
+            let resp_rm = engine
+                .handle_request(req_rm, &make_ctx("nolist-static.test")?)
+                .await;
+            assert_eq!(
+                resp_rm.status(),
+                StatusCode::NOT_FOUND,
+                "token removed between H2 classification and dispatch on no-list site must give 404"
+            );
+
+            // Case 2: token absent at classification, inserted before dispatch -> 200 (0.1.10).
+            for (host, expected_exec) in [
+                ("nolist-static.test", crate::h2_intask::StreamExec::InTask),
+                ("nolist-proxy.test", crate::h2_intask::StreamExec::Spawn),
+            ] {
+                let add_tok = "tok_inserted_midflight";
+                let add_auth = format!("{add_tok}.thumb456");
+                acme.clear_http01_token(host, add_tok);
+                let mut req_add = Request::builder()
+                    .version(http::Version::HTTP_2)
+                    .uri(format!("/.well-known/acme-challenge/{add_tok}"))
+                    .header(HOST, host)
+                    .body(crate::empty_http_body())?;
+                let exec_add = engine.classify_h2_stream_exec_carrying(&mut req_add);
+                assert_eq!(exec_add, expected_exec, "host={host}");
+                assert!(
+                    req_add
+                        .extensions()
+                        .get::<PreclassifiedAcmeMemoryLookup>()
+                        .is_none(),
+                    "no-list site must not carry preclassified ACME miss into dispatch"
+                );
+                acme.set_http01_token(host, add_tok, add_auth.clone());
+                let resp_add = engine.handle_request(req_add, &make_ctx(host)?).await;
+                assert_eq!(
+                    resp_add.status(),
+                    StatusCode::OK,
+                    "token inserted between H2 classification and dispatch on no-list site must serve 200: host={host}"
+                );
+                let body = resp_add.into_body().collect().await?.to_bytes();
+                assert_eq!(body.as_ref(), add_auth.as_bytes(), "host={host}");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+    }
+
+    #[test]
+    fn deferred_acme_static_list_refusal_never_selects_tenant_error_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::Request;
+        use http::header::HOST;
+        use http_body_util::BodyExt as _;
+        use miraserve_config::parse_kdl;
+        use miraserve_tls::AcmeChallengeStore;
+        use std::sync::Arc;
+
+        use crate::RequestContext;
+
+        // P3-1: examine the raw static result before `upgrade_generated_error`, so a tenant error
+        // page is never selected for a request the deny list will refuse (both uncached and cached).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            #[cfg(unix)]
+            let base =
+                std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
+            let dir = base.join(format!("ms-p3-static-err-order-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let www = dir.join("www");
+            let lists = dir.join("lists");
+            std::fs::create_dir_all(&www)?;
+            std::fs::create_dir_all(&lists)?;
+            let custom_404 = www.join("custom404.html");
+            std::fs::write(&custom_404, b"TENANT_404")?;
+            let list = lists.join("block.txt");
+            std::fs::write(&list, b"203.0.113.55\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                for d in [&dir, &www, &lists] {
+                    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+                }
+                for f in [&custom_404, &list] {
+                    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640))?;
+                }
+            }
+            let esc = |p: &std::path::Path| p.display().to_string().replace('\\', "\\\\");
+            let kdl = format!(
+                r#"
+server {{
+    listen "127.0.0.1:8443"
+    limits {{
+        file-cache-bytes "1 MiB"
+    }}
+    deny-list "{}" label="blk"
+}}
+site "uncached.test" {{
+    root "{}"
+    error-pages {{
+        page 404 "{}"
+    }}
+    route "/.well-known/acme-challenge/*" {{
+        static {{}}
+    }}
+}}
+site "cached.test" {{
+    root "{}"
+    file-cache "60s"
+    error-pages {{
+        page 404 "{}"
+    }}
+    route "/.well-known/acme-challenge/*" {{
+        static {{}}
+    }}
+}}
+"#,
+                esc(&list),
+                esc(&www),
+                esc(&custom_404),
+                esc(&www),
+                esc(&custom_404),
+            );
+            let (cfg, _) = parse_kdl("p3-static-err.kdl", &kdl)?;
+            let engine = crate::HttpEngine::from_config(
+                &cfg,
+                Arc::new(AcmeChallengeStore::new()),
+                Some(8443),
+                8443,
+            )?;
+
+            let make_ctx = |ip: &str, host: &str| -> Result<RequestContext, Box<dyn std::error::Error>> {
+                Ok(RequestContext {
+                    client_ip: Some(ip.parse()?),
+                    remote_port: Some(40_200),
+                    server_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                    server_port: 8443,
+                    is_https: true,
+                    tls: Some(crate::TlsConnectionInfo {
+                        sni: Some(Arc::from(host)),
+                        is_tls13: true,
+                        ..crate::TlsConnectionInfo::default()
+                    }),
+                })
+            };
+
+            for host in ["uncached.test", "cached.test"] {
+                // Allowed client selects the tenant custom 404 once.
+                super::UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS.with(|c| c.set(0));
+                let req_ok = Request::builder()
+                    .uri("/.well-known/acme-challenge/missing_tok")
+                    .header(HOST, host)
+                    .body(crate::empty_http_body())?;
+                let resp_ok = engine
+                    .handle_request(req_ok, &make_ctx("198.51.100.55", host)?)
+                    .await;
+                assert_eq!(resp_ok.status(), StatusCode::NOT_FOUND, "host={host}");
+                let body_ok = resp_ok.into_body().collect().await?.to_bytes();
+                assert_eq!(body_ok.as_ref(), b"TENANT_404", "host={host}");
+                assert_eq!(
+                    super::UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS.with(std::cell::Cell::get),
+                    1,
+                    "allowed client must upgrade error with tenant page once: host={host}"
+                );
+
+                // Listed client gets list 403 and NEVER calls `upgrade_generated_error` with site pages.
+                for attempt in 0..2 {
+                    super::UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS.with(|c| c.set(0));
+                    let req_blk = Request::builder()
+                        .uri("/.well-known/acme-challenge/missing_tok")
+                        .header(HOST, host)
+                        .body(crate::empty_http_body())?;
+                    let resp_blk = engine
+                        .handle_request(req_blk, &make_ctx("203.0.113.55", host)?)
+                        .await;
+                    assert_eq!(resp_blk.status(), StatusCode::FORBIDDEN, "host={host}");
+                    let body_blk = resp_blk.into_body().collect().await?.to_bytes();
+                    assert!(!String::from_utf8_lossy(&body_blk).contains("TENANT_404"));
+                    assert_eq!(
+                        super::UPGRADE_GENERATED_ERROR_SITE_PAGE_CALLS.with(std::cell::Cell::get),
+                        0,
+                        "listed client must never invoke upgrade_generated_error with site pages: host={host} attempt={attempt}"
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deferred_acme_rate_limit_list_refusal_never_selects_tenant_429_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::Request;
+        use http::header::{CACHE_CONTROL, HOST};
+        use http_body_util::BodyExt as _;
+        use miraserve_config::parse_kdl;
+        use miraserve_tls::AcmeChallengeStore;
+
+        use crate::{
+            RequestContext, test_rate_limit_site_page_selection_calls,
+            test_reset_rate_limit_site_page_selection_calls,
+        };
+
+        // P3-2: On both uncached and cached dispatch paths, an exhausted route rate limiter
+        // decided by a deferred deny list must NEVER invoke 429 site-error-page selection first,
+        // while an allowed control selects the tenant 429 page once.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            #[cfg(unix)]
+            let base = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir());
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
+            let dir = base.join(format!("ms-p3-rl-page-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let www = dir.join("www");
+            let acme_dir = www.join(".well-known").join("acme-challenge");
+            let lists = dir.join("lists");
+            std::fs::create_dir_all(&acme_dir)?;
+            std::fs::create_dir_all(&lists)?;
+            let tok = acme_dir.join("present_tok");
+            let custom_429 = www.join("c429.html");
+            let list = lists.join("block.txt");
+            std::fs::write(&tok, b"challenge-ok")?;
+            std::fs::write(&custom_429, b"TENANT_429")?;
+            std::fs::write(&list, b"203.0.113.99\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                for d in [&dir, &www, &www.join(".well-known"), &acme_dir, &lists] {
+                    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+                }
+                for f in [&tok, &custom_429, &list] {
+                    std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640))?;
+                }
+            }
+            let esc = |p: &std::path::Path| p.display().to_string().replace('\\', "\\\\");
+            let kdl = format!(
+                r#"
+server {{
+    listen "127.0.0.1:8443"
+    limits {{
+        file-cache-bytes "1 MiB"
+    }}
+    deny-list "{}" label="rl-blk"
+}}
+site "rl-uncached.test" {{
+    root "{}"
+    error-pages {{
+        page 429 "{}"
+    }}
+    route "/.well-known/acme-challenge/*" {{
+        rate-limit requests=1 per="60s" burst=1
+        static {{}}
+    }}
+}}
+site "rl-cached.test" {{
+    root "{}"
+    file-cache "60s"
+    error-pages {{
+        page 429 "{}"
+    }}
+    route "/.well-known/acme-challenge/*" {{
+        rate-limit requests=1 per="60s" burst=1
+        static {{}}
+    }}
+}}
+"#,
+                esc(&list),
+                esc(&www),
+                esc(&custom_429),
+                esc(&www),
+                esc(&custom_429),
+            );
+            let (cfg, _) = parse_kdl("p3-rl-page.kdl", &kdl)?;
+            let engine = crate::HttpEngine::from_config(
+                &cfg,
+                Arc::new(AcmeChallengeStore::new()),
+                Some(8443),
+                8443,
+            )?;
+
+            let make_ctx =
+                |ip: &str, host: &str| -> Result<RequestContext, Box<dyn std::error::Error>> {
+                    Ok(RequestContext {
+                        client_ip: Some(ip.parse()?),
+                        remote_port: Some(40_201),
+                        server_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                        server_port: 8443,
+                        is_https: true,
+                        tls: Some(crate::TlsConnectionInfo {
+                            sni: Some(Arc::from(host)),
+                            is_tls13: true,
+                            ..crate::TlsConnectionInfo::default()
+                        }),
+                    })
+                };
+
+            for host in ["rl-uncached.test", "rl-cached.test"] {
+                // Exhaust route limiter for listed client.
+                let r1 = engine
+                    .handle_request(
+                        Request::builder()
+                            .uri("/.well-known/acme-challenge/present_tok")
+                            .header(HOST, host)
+                            .body(crate::empty_http_body())?,
+                        &make_ctx("203.0.113.99", host)?,
+                    )
+                    .await;
+                assert_eq!(r1.status(), StatusCode::OK, "host={host}");
+                let _ = r1.into_body().collect().await?;
+
+                // Listed client hits exhausted limiter -> 403 and ZERO 429 page selections.
+                test_reset_rate_limit_site_page_selection_calls();
+                let r2 = engine
+                    .handle_request(
+                        Request::builder()
+                            .uri("/.well-known/acme-challenge/present_tok")
+                            .header(HOST, host)
+                            .body(crate::empty_http_body())?,
+                        &make_ctx("203.0.113.99", host)?,
+                    )
+                    .await;
+                assert_eq!(r2.status(), StatusCode::FORBIDDEN, "host={host}");
+                assert_eq!(
+                    r2.headers()
+                        .get(CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("no-store, private")
+                );
+                let body2 = r2.into_body().collect().await?.to_bytes();
+                assert!(!String::from_utf8_lossy(&body2).contains("TENANT_429"));
+                assert_eq!(
+                    test_rate_limit_site_page_selection_calls(),
+                    0,
+                    "listed client must never select a 429 page: host={host}"
+                );
+
+                // Allowed client control: 1st request 200, 2nd request 429 selecting page once.
+                let ok1 = engine
+                    .handle_request(
+                        Request::builder()
+                            .uri("/.well-known/acme-challenge/present_tok")
+                            .header(HOST, host)
+                            .body(crate::empty_http_body())?,
+                        &make_ctx("198.51.100.99", host)?,
+                    )
+                    .await;
+                assert_eq!(ok1.status(), StatusCode::OK, "host={host}");
+                let _ = ok1.into_body().collect().await?;
+
+                test_reset_rate_limit_site_page_selection_calls();
+                let ok2 = engine
+                    .handle_request(
+                        Request::builder()
+                            .uri("/.well-known/acme-challenge/present_tok")
+                            .header(HOST, host)
+                            .body(crate::empty_http_body())?,
+                        &make_ctx("198.51.100.99", host)?,
+                    )
+                    .await;
+                assert_eq!(ok2.status(), StatusCode::TOO_MANY_REQUESTS, "host={host}");
+                let body_ok2 = ok2.into_body().collect().await?.to_bytes();
+                assert_eq!(body_ok2.as_ref(), b"TENANT_429", "host={host}");
+                assert_eq!(
+                    test_rate_limit_site_page_selection_calls(),
+                    1,
+                    "allowed client control must select the tenant 429 page once: host={host}"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preset_guard_with_deferred_acme_chooses_final_reason_before_metrics_and_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::borrow::Cow;
+        use std::net::IpAddr;
+
+        use http::Request;
+        use http::header::HOST;
+        use miraserve_config::parse_kdl;
+        use miraserve_telemetry::TelemetryRegistry;
+
+        use super::{
+            CompiledRouter, DeferredAcmeDenyCheck, DenyListResponse, ErrorMeta, PipeReqBody,
+            preset_guard_response,
+        };
+        use crate::RequestContext;
+
+        // P2-2: Both `PresetVerdict::Block` and `PresetVerdict::RateLimited` must select the
+        // final refusal reason (deferred deny list vs preset) BEFORE emitting any metric counter,
+        // warning diagnostic, or tenant custom error page.
+        #[cfg(unix)]
+        let base =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("ms-p2-preset-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let www = dir.join("www");
+        let lists = dir.join("lists");
+        std::fs::create_dir_all(&www)?;
+        std::fs::create_dir_all(&lists)?;
+        let custom_403 = www.join("c403.html");
+        let custom_429 = www.join("c429.html");
+        std::fs::write(&custom_403, b"TENANT_PRESET_403")?;
+        std::fs::write(&custom_429, b"TENANT_PRESET_429")?;
+        let list = lists.join("block.txt");
+        std::fs::write(&list, b"203.0.113.77\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for d in [&dir, &www, &lists] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+            }
+            for f in [&custom_403, &custom_429, &list] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o640))?;
+            }
+        }
+        let esc = |p: &std::path::Path| p.display().to_string().replace('\\', "\\\\");
+        let kdl = format!(
+            r#"
+server {{
+    listen "127.0.0.1:8443"
+    deny-list "{}" label="preset-blk"
+}}
+site "wp-preset.test" {{
+    root "{}"
+    preset "wordpress-hardened"
+    error-pages {{
+        page 403 "{}"
+        page 429 "{}"
+    }}
+}}
+"#,
+            esc(&list),
+            esc(&www),
+            esc(&custom_403),
+            esc(&custom_429),
+        );
+        let (cfg, _) = parse_kdl("p2-preset-order.kdl", &kdl)?;
+        let router = CompiledRouter::compile(
+            &cfg,
+            &std::sync::Arc::new(miraserve_ai::AgentKeyRegistry::new()),
+        )?;
+        let site = router.sites.first().ok_or("missing site")?;
+        let telemetry = TelemetryRegistry::new();
+        let metric = |reason: &str| -> u64 {
+            let prefix = format!("miraserve_security_blocks_total{{reason=\"{reason}\"}} ");
+            telemetry
+                .render_prometheus()
+                .lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let blocked_ip: IpAddr = "203.0.113.77".parse()?;
+        let allowed_ip: IpAddr = "198.51.100.77".parse()?;
+        let ctx = RequestContext {
+            client_ip: Some(blocked_ip),
+            remote_port: Some(41_000),
+            server_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            server_port: 8443,
+            is_https: true,
+            tls: None,
+        };
+
+        // 1. Preset Block (`/xmlrpc.php`) with deferred ACME for listed IP:
+        //    only `deny_list` increments (+1); `site_preset` stays 0.
+        let mut req_blk = Request::builder()
+            .uri("/xmlrpc.php")
+            .header(HOST, "wp-preset.test")
+            .body(PipeReqBody::from_http_body(crate::empty_http_body()))?;
+        req_blk.extensions_mut().insert(DeferredAcmeDenyCheck {
+            policy_ip: Some(blocked_ip),
+            route_idx: 0,
+        });
+        let err_meta = ErrorMeta::from_request(
+            &req_blk,
+            "/xmlrpc.php",
+            Some(Cow::Borrowed("wp-preset.test")),
+            "req-preset-blk",
+        );
+        let resp = preset_guard_response(
+            site,
+            &mut req_blk,
+            "/xmlrpc.php",
+            Some(blocked_ip),
+            &telemetry,
+            "req-preset-blk",
+            &err_meta,
+            &ctx,
+            None,
+            http::Version::HTTP_11,
+        )
+        .ok_or("expected refusal on /xmlrpc.php")?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.extensions().get::<DenyListResponse>().is_some());
+        assert_eq!(metric("deny_list"), 1);
+        assert_eq!(metric("site_preset"), 0);
+
+        // Allowed IP control on `/xmlrpc.php`: `site_preset` increments (+1), `deny_list` stays 1.
+        let mut req_ok = Request::builder()
+            .uri("/xmlrpc.php")
+            .header(HOST, "wp-preset.test")
+            .body(PipeReqBody::from_http_body(crate::empty_http_body()))?;
+        req_ok.extensions_mut().insert(DeferredAcmeDenyCheck {
+            policy_ip: Some(allowed_ip),
+            route_idx: 0,
+        });
+        let resp_ok = preset_guard_response(
+            site,
+            &mut req_ok,
+            "/xmlrpc.php",
+            Some(allowed_ip),
+            &telemetry,
+            "req-preset-ok",
+            &err_meta,
+            &ctx,
+            None,
+            http::Version::HTTP_11,
+        )
+        .ok_or("expected preset block for allowed client")?;
+        assert_eq!(resp_ok.status(), StatusCode::FORBIDDEN);
+        assert!(resp_ok.extensions().get::<DenyListResponse>().is_none());
+        assert_eq!(metric("deny_list"), 1);
+        assert_eq!(metric("site_preset"), 1);
+
+        // 2. Preset RateLimited (`/wp-login.php`, burst 5) with deferred ACME for listed IP:
+        //    exhaust burst, then verify next refusal increments ONLY `deny_list` (+1), NOT `rate_limit`.
+        for _ in 0..5 {
+            let mut warm = Request::builder()
+                .uri("/wp-login.php")
+                .header(HOST, "wp-preset.test")
+                .body(PipeReqBody::from_http_body(crate::empty_http_body()))?;
+            let em = ErrorMeta::from_request(
+                &warm,
+                "/wp-login.php",
+                Some(Cow::Borrowed("wp-preset.test")),
+                "req-warm",
+            );
+            assert!(
+                preset_guard_response(
+                    site,
+                    &mut warm,
+                    "/wp-login.php",
+                    Some(blocked_ip),
+                    &telemetry,
+                    "req-warm",
+                    &em,
+                    &ctx,
+                    None,
+                    http::Version::HTTP_11,
+                )
+                .is_none()
+            );
+        }
+        let mut req_rl = Request::builder()
+            .uri("/wp-login.php")
+            .header(HOST, "wp-preset.test")
+            .body(PipeReqBody::from_http_body(crate::empty_http_body()))?;
+        req_rl.extensions_mut().insert(DeferredAcmeDenyCheck {
+            policy_ip: Some(blocked_ip),
+            route_idx: 0,
+        });
+        let em_rl = ErrorMeta::from_request(
+            &req_rl,
+            "/wp-login.php",
+            Some(Cow::Borrowed("wp-preset.test")),
+            "req-preset-rl",
+        );
+        crate::test_reset_rate_limit_site_page_selection_calls();
+        let resp_rl = preset_guard_response(
+            site,
+            &mut req_rl,
+            "/wp-login.php",
+            Some(blocked_ip),
+            &telemetry,
+            "req-preset-rl",
+            &em_rl,
+            &ctx,
+            None,
+            http::Version::HTTP_11,
+        )
+        .ok_or("expected refusal on exhausted wp-login limiter")?;
+        assert_eq!(resp_rl.status(), StatusCode::FORBIDDEN);
+        assert!(resp_rl.extensions().get::<DenyListResponse>().is_some());
+        assert_eq!(metric("deny_list"), 2);
+        assert_eq!(metric("rate_limit"), 0);
+        assert_eq!(
+            crate::test_rate_limit_site_page_selection_calls(),
+            0,
+            "listed preset rate-limit refusal must not select a 429 page"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

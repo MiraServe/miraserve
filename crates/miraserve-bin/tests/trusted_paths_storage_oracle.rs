@@ -224,6 +224,28 @@ fn write_pubkey(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn add_empty_deny_lists_to_check_json(raw: &str) -> String {
+    if !raw.starts_with('{') {
+        return raw.to_owned();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_owned();
+    };
+    if val.get("summary").is_none() || val.get("deny_lists").is_some() {
+        return raw.to_owned();
+    }
+    if let Some((head, tail)) = raw.split_once("\n  \"notes\":") {
+        format!("{head}\n  \"deny_lists\": [],\n  \"notes\":{tail}")
+    } else if let Some((head, tail)) = raw.split_once("\n  \"config\":") {
+        format!("{head}\n  \"deny_lists\": [],\n  \"config\":{tail}")
+    } else if let Some(prefix) = raw.strip_suffix("\n}\n") {
+        format!("{prefix},\n  \"deny_lists\": []\n}}\n")
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn assert_fixture_byte_parity(
     actual: &CaseFixture,
     fixture_path: &Path,
@@ -247,11 +269,11 @@ fn assert_fixture_byte_parity(
             act_snap.exit_code, exp_snap.exit_code,
             "exit status mismatch for mode '{mode_name}' (profile={profile})"
         );
+        let exp_stdout = add_empty_deny_lists_to_check_json(&exp_snap.stdout);
         assert_eq!(
             act_snap.stdout.as_bytes(),
-            exp_snap.stdout.as_bytes(),
-            "stdout byte mismatch for mode '{mode_name}' (profile={profile})\n--- EXPECTED ---\n{}\n--- ACTUAL ---\n{}",
-            exp_snap.stdout,
+            exp_stdout.as_bytes(),
+            "stdout byte mismatch for mode '{mode_name}' (profile={profile})\n--- EXPECTED ---\n{exp_stdout}\n--- ACTUAL ---\n{}",
             act_snap.stdout,
         );
         assert_eq!(
@@ -325,7 +347,7 @@ fn assert_flag_off_exact_literals(
              \"path\": \"server.tls.min-version\",\n      \
              \"help\": \"keep global min-version \\\"1.3\\\" and opt in per legacy site via 'tls {{ compat-tls-1-2 true }}'\",\n      \
              \"location\": {{\n        \"line\": 3,\n        \"column\": 7,\n        \
-             \"offset\": 29,\n        \"length\": 17\n      }}\n    }}\n  ]\n}}\n"
+             \"offset\": 29,\n        \"length\": 17\n      }}\n    }}\n  ],\n  \"deny_lists\": []\n}}\n"
         ))
     };
 
@@ -363,7 +385,7 @@ fn assert_flag_off_exact_literals(
          \"severity\": \"error\",\n      \"message\": {},\n      \
          \"path\": \"site[0].ai-publish.storage\",\n      \"location\": {{\n        \
          \"line\": {m_line},\n        \"column\": {m_col},\n        \"offset\": {m_off},\n        \
-         \"length\": {m_len}\n      }}\n    }}\n  ],\n  \"warnings\": []\n}}\n",
+         \"length\": {m_len}\n      }}\n    }}\n  ],\n  \"warnings\": [],\n  \"deny_lists\": []\n}}\n",
         serde_json::to_string(inputs.miss_s)?,
         serde_json::to_string(&miss_msg)?,
     );
@@ -859,7 +881,7 @@ fn assert_non_linux_exact_literals(raw: &CaseFixture, cfg_s: &str) -> TestResult
         "{{\n  \"valid\": true,\n  \"strict\": true,\n  \"source\": {},\n  \"summary\": {{\n    \
          \"listeners\": 1,\n    \"sites\": 1,\n    \"routes\": 0,\n    \
          \"tls_min_version\": \"1.3\",\n    \"pqc_hybrid\": true,\n    \"warnings\": 0,\n    \
-         \"errors\": 0\n  }},\n  \"errors\": [],\n  \"warnings\": [],\n  \"notes\": [\n    \
+         \"errors\": 0\n  }},\n  \"errors\": [],\n  \"warnings\": [],\n  \"deny_lists\": [],\n  \"notes\": [\n    \
          \"{NOTE_TEXT}\"\n  ]\n}}\n",
         serde_json::to_string(cfg_s)?,
     );

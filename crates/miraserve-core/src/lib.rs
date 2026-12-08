@@ -25,25 +25,31 @@ pub use miraserve_http::{
     offloaded_access_log_dropped, offloaded_diagnostic_log_dropped, select_h2_exec_mode,
     set_access_log_sink, write_or_offload_diagnostic_line,
 };
+pub use miraserve_http::{
+    CompiledDenyList, CompiledDenyLists, CompiledNamedDenyList, DenyListLoadError,
+    DenyListLoadOutcome, DenyListParseError, DenyListRefReport, DenyListScope,
+    DenyListShortPrefixWarning, MAX_DENY_LIST_AGGREGATE_BYTES, MAX_DENY_LIST_DISTINCT_FILES,
+    MAX_DENY_LIST_EXEMPT_ENTRIES, MAX_DENY_LIST_FILE_BYTES, MAX_DENY_LIST_TOTAL_ENTRIES,
+    NonblockingStaticSupport, ParentGrantCheck, ShortPrefixSummary, configured_credential_paths,
+    credential_file_problem, credential_file_problem_for, deny_list_refs_without_fs,
+    enter_nonblocking_inline_context, enter_worker_loop_thread, handle_identities,
+    in_nonblocking_inline_context, inline_work_must_not_block, kernel_supports_h2_intask_static,
+    kernel_supports_nowait_read, load_deny_lists, load_deny_lists_with_grant_check,
+    load_deny_lists_with_limits, nonblocking_static_support, open_root_probe,
+    probe_nonblocking_static_support, read_no_symlink_file, read_no_symlink_file_opened,
+    reserved_acme_tokens, scan_precompressed_siblings_no_follow, users_file_alias_problem,
+    with_nonblocking_inline_context,
+};
 use miraserve_http::{
     ConnectionControl, ConnectionIdleState, HttpEngine, HttpError, TlsConnectionInfo,
     serve_h3_connection_with_control, warm_nowait_kernel_probe,
 };
-pub use miraserve_http::{
-    NonblockingStaticSupport, configured_credential_paths, credential_file_problem,
-    credential_file_problem_for, enter_nonblocking_inline_context, enter_worker_loop_thread,
-    handle_identities, in_nonblocking_inline_context, inline_work_must_not_block,
-    kernel_supports_h2_intask_static, kernel_supports_nowait_read, nonblocking_static_support,
-    open_root_probe, probe_nonblocking_static_support, read_no_symlink_file,
-    read_no_symlink_file_opened, reserved_acme_tokens, scan_precompressed_siblings_no_follow,
-    users_file_alias_problem, with_nonblocking_inline_context,
-};
 #[cfg(target_os = "linux")]
 pub use miraserve_sandbox::probe_landlock_availability;
-pub use miraserve_sandbox::{LANDLOCK_MIN_REQUIRED_ABI_VERSION, LandlockProbe};
 pub use miraserve_sandbox::{
-    LANDLOCK_TARGET_ABI_VERSION, LandlockEnforcement, LogDirBinding, Openat2AdvisoryLevel,
-    PinnedLogDir, PinnedWritableDir, SandboxPolicy, WritableGrant, apply_landlock_current_thread,
+    DENY_LIST_DIR, DenyListGrantFailure, DenyListGrantValidator, LANDLOCK_TARGET_ABI_VERSION,
+    LandlockEnforcement, LogDirBinding, Openat2AdvisoryLevel, PinnedLogDir, PinnedWritableDir,
+    RequiredDenyListGrant, SandboxPolicy, WritableGrant, apply_landlock_current_thread,
     apply_seccomp_current_thread, bind_log_file_dir, check_docroot_classification_resources,
     classify_landlock_enforcement, config_has_static_work, detect_seccomp_filter_active,
     find_docroot_acme_overlaps, find_docroot_log_overlaps, find_docroot_pinned_log_overlaps,
@@ -52,9 +58,10 @@ pub use miraserve_sandbox::{
     is_resource_io_error, log_path_platform_rejection, openat2_refusal_advisory_level,
     openat2_refused_advisory, openat2_refused_advisory_for_runtime,
     openat2_refused_advisory_for_runtime_with_static_work, probe_landlock_enforcement,
-    probe_openat2_refused, setid_filtered_syscalls_for_mode,
+    probe_openat2_refused, rotating_log_parent_dirs, setid_filtered_syscalls_for_mode,
     validate_writable_candidates_for_inspection, warm_kernel_release,
 };
+pub use miraserve_sandbox::{LANDLOCK_MIN_REQUIRED_ABI_VERSION, LandlockProbe};
 use miraserve_sandbox::{SandboxError, SandboxReport, apply_sandbox};
 use miraserve_telemetry::{
     MetricsServer, OtlpExporter, RunningMetricsServer, TelemetryError, TelemetryRegistry,
@@ -104,7 +111,12 @@ pub enum CoreError {
     Tls(#[from] TlsError),
     /// HTTP router or upstream initialization error.
     #[error("HTTP engine error: {0}")]
-    Http(#[from] HttpError),
+    Http(HttpError),
+    /// Deny-list or exempt file failed grant, trust, open, syntax, or budget checks (`E317`-`E321`).
+    /// Formatted directly as `E3xx <ref> [line <n>:] <path>: <reason>` without an outer wrapper
+    /// prefix so reload status records begin directly with the code (A14 item 10).
+    #[error("{0}")]
+    DenyList(String),
     /// QUIC / HTTP/3 server configuration error.
     #[error("QUIC configuration error: {0}")]
     Quic(String),
@@ -117,6 +129,15 @@ pub enum CoreError {
     /// Document root confinement violation (symlink into forbidden dir or overlap with ACME/keys/config).
     #[error("unsafe document root configuration: {0}")]
     UnsafeDocroot(String),
+}
+
+impl From<HttpError> for CoreError {
+    fn from(err: HttpError) -> Self {
+        match err {
+            HttpError::DenyList(dl) => Self::DenyList(dl.format_reload_status()),
+            other => Self::Http(other),
+        }
+    }
 }
 
 /// Startup options for [`MiraServeServer`].
@@ -745,17 +766,28 @@ impl MiraServeServer {
             store.swap(checked);
             initial_config = store.snapshot();
         }
+        // A1 / finding #15: count distinct deny-list path keys (cap 4,096, E319) BEFORE building
+        // any list grant at startup.
+        if let Some(e319) =
+            miraserve_config::format_deny_list_distinct_file_overflow_e319(&initial_config)
+        {
+            return Err(CoreError::DenyList(e319));
+        }
+
         // Tenant sites whose sandbox grants fail are quarantined NOW, before TLS and the HTTP
         // engine are built from the configuration, so everything serves the same configuration
         // (the policy built here is the one applied below).
+        let startup_extra_writable_dirs = rotating_log_parent_dirs(&options.log_rotation_paths);
         let mut early_policy = if options.apply_sandbox && options.startup_sandbox_policy.is_none()
         {
             let mut tenant_checked = (*initial_config).clone();
             let policy = prepare_startup_policy(&mut tenant_checked, &|cfg: &Config| {
-                SandboxPolicy::from_config_with_file(
+                SandboxPolicy::from_config_with_file_and_extra_paths(
                     cfg,
                     options.config_path.as_deref(),
                     options.acme_state_dir.as_deref(),
+                    &options.secret_file_paths,
+                    &startup_extra_writable_dirs,
                 )
             });
             if tenant_checked != *initial_config {
@@ -766,6 +798,22 @@ impl MiraServeServer {
         } else {
             None
         };
+        // Enforce required Linux Landlock deny-list parent grants (`E320`) before loading any
+        // list files or starting listeners so E320 beats E321/E317/E318/E319 and applies outside
+        // tenant quarantine (§6.1, A5, A8, A14 item 10).
+        if options.apply_sandbox {
+            let active_startup_policy = options
+                .startup_sandbox_policy
+                .as_deref()
+                .or(early_policy.as_ref());
+            if let Some(policy) = active_startup_policy
+                && policy.landlock
+                && let Some(fail) = policy.deny_list_grant_failures().first()
+            {
+                return Err(CoreError::DenyList(fail.format_e320()));
+            }
+        }
+
         // Validate rotating log directories with the exact same rule
         // as reload and keep each configured log associated with its validated directory handle.
         let startup_pinned_log_dirs =
@@ -1068,10 +1116,12 @@ impl MiraServeServer {
                 (**pre_pinned).clone()
             } else {
                 let mut built = early_policy.take().unwrap_or_else(|| {
-                    SandboxPolicy::from_config_with_file(
+                    SandboxPolicy::from_config_with_file_and_extra_paths(
                         &initial_config,
                         options.config_path.as_deref(),
                         options.acme_state_dir.as_deref(),
+                        &options.secret_file_paths,
+                        &startup_extra_writable_dirs,
                     )
                 });
                 for log_path in &options.log_rotation_paths {
@@ -1425,10 +1475,13 @@ fn bind_startup_log_dirs(
     let mut bound: Vec<PinnedLogDir> = options.pinned_log_dirs.clone();
     let is_bound =
         |b: &[PinnedLogDir], p: &Path| b.iter().any(|pl| pl.configured_path.as_path() == p);
-    let mut check_policy = SandboxPolicy::from_config_with_file(
+    let extra_writable_dirs = rotating_log_parent_dirs(&options.log_rotation_paths);
+    let mut check_policy = SandboxPolicy::from_config_with_file_and_extra_paths(
         config,
         options.config_path.as_deref(),
         options.acme_state_dir.as_deref(),
+        &options.secret_file_paths,
+        &extra_writable_dirs,
     );
     for log_path in &options.log_rotation_paths {
         let binding = check_policy
@@ -1719,16 +1772,27 @@ impl RunningServer {
         // Validate rotating log directories against forbidden trees, secrets,
         // trust anchors, and docroots with the EXACT same rule at startup AND on reload (even when
         // running without Landlock / `--no-sandbox`).
+        // A1 / finding #15: count distinct deny-list path keys (cap 4,096, E319) BEFORE building
+        // any list grant at reload.
+        if let Some(e319) =
+            miraserve_config::format_deny_list_distinct_file_overflow_e319(&next_cfg)
+        {
+            return Err(CoreError::DenyList(e319));
+        }
+
         // Build the candidate sandbox policy and compare it with the startup policy. A grant
         // that fails, or a path outside the startup policy, whose ONLY consumers are tenant
         // sites (owner-dir) quarantines those sites (503) and the policy is rebuilt without
         // them: a tenant cannot hold back every other site's reload. A path the server itself
         // or a site without owner-dir needs keeps the previous behaviour (refusal / restart).
+        let reload_extra_writable_dirs = rotating_log_parent_dirs(&self.options.log_rotation_paths);
         let build_policy = |cfg: &Config| {
-            let mut policy = SandboxPolicy::from_config_with_file(
+            let mut policy = SandboxPolicy::from_config_with_file_and_extra_paths(
                 cfg,
                 self.options.config_path.as_deref(),
                 self.options.acme_state_dir.as_deref(),
+                &self.options.secret_file_paths,
+                &reload_extra_writable_dirs,
             );
             let mut rotation_error = None;
             for log_path in &self.options.log_rotation_paths {
@@ -1749,6 +1813,28 @@ impl RunningServer {
             let (next_policy, rotation_error) = build_policy(&next_cfg);
             if let Some(reason) = rotation_error {
                 return Err(CoreError::UnsafeDocroot(reason));
+            }
+
+            // Deny-list grants are activation-wide prerequisites outside tenant quarantine (§6.1)
+            // and are always checked against the installed startup Landlock policy even when the
+            // candidate config changes `server.sandbox.landlock` (A5, A14 item 10).
+            if let Some(active_policy) = self
+                .startup_sandbox_policy
+                .as_ref()
+                .filter(|policy| policy.landlock)
+            {
+                if let Some(fail) = next_policy.deny_list_grant_failures().first() {
+                    return Err(CoreError::DenyList(fail.format_e320()));
+                }
+                if let Some(uncovered_dl) =
+                    active_policy.first_uncovered_deny_list_grant(&next_policy)
+                {
+                    warn!(
+                        detail = %uncovered_dl,
+                        "reload refused: deny-list parent directory is outside the startup Landlock policy; restart MiraServe to grant access"
+                    );
+                    return Err(CoreError::RestartRequired(uncovered_dl));
+                }
             }
 
             // A candidate grant that startup would refuse must be refused

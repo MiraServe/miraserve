@@ -849,12 +849,41 @@ pub fn is_safe_action_href(href: &str) -> bool {
     false
 }
 
+#[cfg(any(test, feature = "test-h2-hooks"))]
+thread_local! {
+    /// Counts `render_error_response` invocations for `429 Too Many Requests` when site error
+    /// pages are supplied (`ctx.site_pages.is_some()`), so rate-limit fixtures can verify
+    /// deferred deny-list refusals never construct and discard a tenant 429 page (P3-2).
+    static RATE_LIMIT_SITE_PAGE_SELECTION_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Resets the current thread's 429 site-error-page selection counter (tests only).
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+pub fn test_reset_rate_limit_site_page_selection_calls() {
+    RATE_LIMIT_SITE_PAGE_SELECTION_CALLS.with(|c| c.set(0));
+}
+
+/// Returns how many times [`render_error_response`] was called for `429 Too Many Requests` with
+/// `site_pages.is_some()` on the current thread since the last reset (tests only).
+#[cfg(any(test, feature = "test-h2-hooks"))]
+#[doc(hidden)]
+#[must_use]
+pub fn test_rate_limit_site_page_selection_calls() -> usize {
+    RATE_LIMIT_SITE_PAGE_SELECTION_CALLS.with(std::cell::Cell::get)
+}
+
 /// Renders a complete, content-negotiated MiraServe error [`Response`] with strict security headers.
 #[must_use]
 pub fn render_error_response(
     req_headers: &HeaderMap,
     ctx: &ErrorPageContext<'_>,
 ) -> Response<HttpBody> {
+    #[cfg(any(test, feature = "test-h2-hooks"))]
+    if ctx.status == StatusCode::TOO_MANY_REQUESTS && ctx.site_pages.is_some() {
+        RATE_LIMIT_SITE_PAGE_SELECTION_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    }
     let format = negotiate_format(req_headers);
     let status_u16 = ctx.status.as_u16();
 

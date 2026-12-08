@@ -88,6 +88,9 @@ impl LandlockProbe {
 #[cfg(target_os = "linux")]
 pub use linux::probe_landlock_availability;
 
+#[cfg(target_os = "linux")]
+type CachedDenyListParent = Result<(PathBuf, (u64, u64)), String>;
+
 /// Effective Landlock enforcement level computed for a [`SandboxPolicy`] on the running host.
 ///
 /// Shared by both `miraserve run` (when installing and reporting confinement) and
@@ -325,6 +328,42 @@ pub enum GrantClass {
     Socket,
 }
 
+/// A required deny-list parent-directory Landlock grant that failed validation on Linux (`E320`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenyListGrantFailure {
+    /// Unique reference (`server.deny_list_exempt`, `server.deny_lists[i]`, or `sites[N].deny_lists[i]`).
+    pub ref_name: String,
+    /// Configured list label (`None` for `deny-list-exempt`).
+    pub label: Option<String>,
+    /// Configured file path.
+    pub path: String,
+    /// Neutral reason string explaining why the parent directory cannot be granted.
+    pub reason: String,
+}
+
+impl DenyListGrantFailure {
+    /// Formats `E320 <ref> <path>: <reason>` matching A14 item 10.
+    #[must_use]
+    pub fn format_e320(&self) -> String {
+        format!("E320 {} {}: {}", self.ref_name, self.path, self.reason)
+    }
+}
+
+/// One required deny-list parent-directory grant recorded in a [`SandboxPolicy`] on Linux
+/// (used for reload coverage checks against the installed startup Landlock policy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredDenyListGrant {
+    /// Unique reference (`server.deny_list_exempt`, `server.deny_lists[i]`, or `sites[N].deny_lists[i]`).
+    pub ref_name: String,
+    /// Configured file path.
+    pub path: String,
+    /// Parent directory path that must be covered by the installed startup Landlock policy.
+    pub parent_dir: PathBuf,
+    /// `(st_dev, st_ino)` identity of the opened parent directory on Linux.
+    #[cfg(target_os = "linux")]
+    pub identity: (u64, u64),
+}
+
 /// Complete confinement plan derived from a validated [`Config`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SandboxPolicy {
@@ -388,6 +427,19 @@ pub struct SandboxPolicy {
     /// descriptor and record overlapping configured grants for diagnostics.
     #[serde(skip)]
     socket_shadows_other_class: BTreeSet<PathBuf>,
+    /// Set to the pre-granted default deny-list directory (`/etc/miraserve/lists`) ONLY when it
+    /// was added exclusively as an optional startup pre-grant and no other grant class
+    /// (certificate, key, secret, log, writable, required deny-list, etc.) needs that directory.
+    #[serde(skip)]
+    optional_deny_list_pregrant_dir: Option<PathBuf>,
+    /// Required deny-list parent-directory grants for this configuration on Linux (including
+    /// references on quarantined sites, §6.1).
+    #[serde(skip)]
+    required_deny_list_grants: Vec<RequiredDenyListGrant>,
+    /// Required deny-list parent-directory grants that failed validation on Linux (`E320`),
+    /// in §6.3 reference order.
+    #[serde(skip)]
+    deny_list_grant_failures: Vec<DenyListGrantFailure>,
 }
 
 /// Audit report returned after applying a [`SandboxPolicy`].
@@ -427,11 +479,47 @@ impl SandboxPolicy {
     ///   `split-daemon` mode.
     /// - Never grants worker threads read-write access to `--pid-file`'s parent directory.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn from_config_with_file(
         config: &Config,
         config_file: Option<&Path>,
         acme_state_dir: Option<&Path>,
+    ) -> Self {
+        Self::from_config_with_file_and_extra_paths(config, config_file, acme_state_dir, &[], &[])
+    }
+
+    /// Same as [`Self::from_config_with_file`], passing the effective CLI secret files (such as
+    /// `--keyd-auth-secret-file`) and extra writable directories (such as rotating log parent
+    /// directories) into deny-list parent-directory validation and optional pre-grant overlap
+    /// checks so startup, reload, and `check --fs` stay in agreement.
+    #[must_use]
+    pub fn from_config_with_file_and_extra_paths(
+        config: &Config,
+        config_file: Option<&Path>,
+        acme_state_dir: Option<&Path>,
+        extra_secret_files: &[PathBuf],
+        extra_writable_dirs: &[PathBuf],
+    ) -> Self {
+        Self::from_config_with_options(
+            config,
+            config_file,
+            acme_state_dir,
+            extra_secret_files,
+            extra_writable_dirs,
+            Path::new(DENY_LIST_DIR),
+        )
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    fn from_config_with_options(
+        config: &Config,
+        config_file: Option<&Path>,
+        acme_state_dir: Option<&Path>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        extra_secret_files: &[PathBuf],
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        extra_writable_dirs: &[PathBuf],
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] default_deny_list_dir: &Path,
     ) -> Self {
         let mut ro: BTreeSet<PathBuf> = BTreeSet::new();
         let mut rw: BTreeSet<PathBuf> = BTreeSet::new();
@@ -592,6 +680,158 @@ impl SandboxPolicy {
         // no site used it at start-up.
         if Path::new(USERS_FILE_DIR).is_dir() {
             ro.insert(PathBuf::from(USERS_FILE_DIR));
+        }
+
+        // Linux deny-list parent-directory Landlock grants (§5, §6.1, A1, A5):
+        // - Count distinct path keys (cap 4,096, E319) BEFORE building any list grant.
+        // - Required identity-bound parent-directory grants for every configured deny-list and
+        //   exempt reference across server and ALL sites (including quarantined sites),
+        //   deduplicating parent pins as they are acquired while keeping per-reference diagnostics.
+        // - Required grants and grant failures are always computed on Linux (even when the
+        //   candidate config sets `landlock #false`) so reload coverage is always judged against
+        //   the installed startup Landlock policy (A5).
+        // - Optional startup pre-grant of `default_deny_list_dir` (`/etc/miraserve/lists`) is
+        //   evaluated AFTER all other grant classes are collected so it is marked optional ONLY
+        //   when no other grant class (certificate, key, secret, log, writable, etc.) needs it.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut required_deny_list_grants: Vec<RequiredDenyListGrant> = Vec::new();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut deny_list_grant_failures: Vec<DenyListGrantFailure> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let dl_distinct_overflow =
+            miraserve_config::first_deny_list_distinct_file_overflow_with_limit(
+                config,
+                miraserve_config::MAX_DENY_LIST_DISTINCT_FILES,
+            )
+            .is_some();
+        #[cfg(target_os = "linux")]
+        let dl_validator = DenyListGrantValidator::from_config(
+            config,
+            effective_acme_dir.as_deref(),
+            extra_secret_files,
+            extra_writable_dirs,
+        );
+        #[cfg(target_os = "linux")]
+        let mut pinned_deny_list_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        #[cfg(all(test, target_os = "linux"))]
+        let mut dl_pins_pushed: usize = 0;
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            LAST_DENY_LIST_PARENT_ACQUISITIONS.with(|c| c.set(0));
+            LAST_PEAK_DENY_LIST_PINS.with(|c| c.set(0));
+        }
+        #[cfg(target_os = "linux")]
+        if !dl_distinct_overflow {
+            let mut dl_refs: Vec<(String, Option<String>, &str)> = Vec::new();
+            if let Some(exempt) = &config.server.deny_list_exempt {
+                dl_refs.push(("server.deny_list_exempt".to_owned(), None, exempt.as_str()));
+            }
+            for (idx, list) in config.server.deny_lists.iter().enumerate() {
+                dl_refs.push((
+                    format!("server.deny_lists[{idx}]"),
+                    Some(list.label.clone()),
+                    list.path.as_str(),
+                ));
+            }
+            for (site_idx, site) in config.sites.iter().enumerate() {
+                for (list_idx, list) in site.deny_lists.iter().enumerate() {
+                    dl_refs.push((
+                        format!("sites[{site_idx}].deny_lists[{list_idx}]"),
+                        Some(list.label.clone()),
+                        list.path.as_str(),
+                    ));
+                }
+            }
+            let mut cached_parents: std::collections::HashMap<PathBuf, CachedDenyListParent> =
+                std::collections::HashMap::new();
+            for (ref_name, label, path_str) in dl_refs {
+                let list_path = Path::new(path_str);
+                if list_path.as_os_str().is_empty()
+                    || !list_path.is_absolute()
+                    || is_forbidden_file_or_socket_path(list_path)
+                {
+                    deny_list_grant_failures.push(DenyListGrantFailure {
+                        ref_name,
+                        label,
+                        path: path_str.to_owned(),
+                        reason: "path is not a valid absolute file path for a Landlock grant"
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let Some(parent) = list_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    deny_list_grant_failures.push(DenyListGrantFailure {
+                        ref_name,
+                        label,
+                        path: path_str.to_owned(),
+                        reason: "path has no parent directory for a Landlock grant".to_owned(),
+                    });
+                    continue;
+                };
+                if let Some(cached) = cached_parents.get(parent) {
+                    match cached {
+                        Ok((parent_dir, identity)) => {
+                            required_deny_list_grants.push(RequiredDenyListGrant {
+                                ref_name,
+                                path: path_str.to_owned(),
+                                parent_dir: parent_dir.clone(),
+                                identity: *identity,
+                            });
+                        }
+                        Err(reason) => {
+                            deny_list_grant_failures.push(DenyListGrantFailure {
+                                ref_name,
+                                label,
+                                path: path_str.to_owned(),
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                LAST_DENY_LIST_PARENT_ACQUISITIONS.with(|c| c.set(c.get().saturating_add(1)));
+                match dl_validator.open_validated_parent(list_path) {
+                    Ok(validated) => {
+                        required_deny_list_grants.push(RequiredDenyListGrant {
+                            ref_name,
+                            path: path_str.to_owned(),
+                            parent_dir: validated.path.clone(),
+                            identity: validated.identity,
+                        });
+                        cached_parents.insert(
+                            parent.to_path_buf(),
+                            Ok((validated.path.clone(), validated.identity)),
+                        );
+                        if config.server.sandbox.landlock {
+                            ro.insert(validated.path.clone());
+                            if pinned_deny_list_dirs.insert(validated.path.clone()) {
+                                pinned_ro.push(PinnedReadOnlyPath {
+                                    path: validated.path,
+                                    is_dir: true,
+                                    file: std::sync::Arc::new(validated.file),
+                                    identity: validated.identity,
+                                });
+                                #[cfg(test)]
+                                {
+                                    dl_pins_pushed = dl_pins_pushed.saturating_add(1);
+                                    LAST_PEAK_DENY_LIST_PINS
+                                        .with(|c| c.set(c.get().max(dl_pins_pushed)));
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        cached_parents.insert(parent.to_path_buf(), Err(reason.clone()));
+                        deny_list_grant_failures.push(DenyListGrantFailure {
+                            ref_name,
+                            label,
+                            path: path_str.to_owned(),
+                            reason,
+                        });
+                    }
+                }
+            }
         }
 
         // The external ACME client's webroot: read-only, whole directory (tokens come and go).
@@ -832,6 +1072,39 @@ impl SandboxPolicy {
             }
         }
 
+        // Optional Linux startup pre-grant of `default_deny_list_dir` (`/etc/miraserve/lists`):
+        // evaluated AFTER every other grant class (certs, keys, secrets, logs, writable, required
+        // deny lists, read-trees, etc.) so it is recorded as optional ONLY when no other grant
+        // class needs that directory.
+        #[cfg(not(target_os = "linux"))]
+        let optional_deny_list_pregrant_dir: Option<PathBuf> = None;
+        #[cfg(target_os = "linux")]
+        let optional_deny_list_pregrant_dir: Option<PathBuf> = {
+            let other_needs_default_dir = ro.contains(default_deny_list_dir)
+                || rw.contains(default_deny_list_dir)
+                || socks.contains(default_deny_list_dir);
+            if !other_needs_default_dir
+                && !dl_distinct_overflow
+                && config.server.sandbox.landlock
+                && let Some(validated) =
+                    dl_validator.try_open_optional_pregrant_dir(default_deny_list_dir)
+            {
+                let path = validated.path.clone();
+                ro.insert(path.clone());
+                if pinned_deny_list_dirs.insert(path.clone()) {
+                    pinned_ro.push(PinnedReadOnlyPath {
+                        path: path.clone(),
+                        is_dir: true,
+                        file: std::sync::Arc::new(validated.file),
+                        identity: validated.identity,
+                    });
+                }
+                Some(path)
+            } else {
+                None
+            }
+        };
+
         // Paths granted RW do not need duplicate RO entries.
         for p in &rw {
             ro.remove(p);
@@ -879,6 +1152,60 @@ impl SandboxPolicy {
             tree_paths,
             socket_tree_paths,
             socket_shadows_other_class,
+            optional_deny_list_pregrant_dir,
+            required_deny_list_grants,
+            deny_list_grant_failures,
+        }
+    }
+
+    /// Returns any required deny-list parent-directory Landlock grant failures (`E320`) detected
+    /// on Linux, in §6.3 reference order. Always empty off Linux.
+    #[must_use]
+    pub fn deny_list_grant_failures(&self) -> &[DenyListGrantFailure] {
+        &self.deny_list_grant_failures
+    }
+
+    /// Returns the `E320` detail for the first required deny-list parent-directory grant in
+    /// `next` that is NOT covered by this installed startup Landlock policy on Linux, formatted
+    /// per A14 item 10 (`E320 <ref> <path>: <reason>`), or `None` when every required grant is
+    /// covered (or off Linux).
+    #[must_use]
+    pub fn first_uncovered_deny_list_grant(&self, next: &Self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let pinned_names: BTreeSet<&Path> = self
+                .pinned_read_only_paths
+                .iter()
+                .map(|pin| pin.path.as_path())
+                .collect();
+            let name_rules: Vec<PathBuf> = self
+                .read_only_paths
+                .iter()
+                .filter(|p| !pinned_names.contains(p.as_path()))
+                .cloned()
+                .collect();
+            for req in &next.required_deny_list_grants {
+                let covered_by_pin = self.pinned_read_only_paths.iter().any(|pin| {
+                    pin.is_dir
+                        && (pin.identity == req.identity || pin.covers_by_identity(&req.parent_dir))
+                });
+                let covered_by_name =
+                    is_path_covered_by(&req.parent_dir, &name_rules, &self.grant_states);
+                if !covered_by_pin && !covered_by_name {
+                    return Some(format!(
+                        "E320 {} {}: parent directory '{}' is outside the startup Landlock policy",
+                        req.ref_name,
+                        req.path,
+                        sanitize_path_for_display(&req.parent_dir),
+                    ));
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = next;
+            None
         }
     }
 
@@ -1337,9 +1664,18 @@ impl SandboxPolicy {
     /// Grants read-only access to the containing directory of a reloadable file (e.g. KDL config)
     /// without ever widening to a broad shared directory.
     pub fn allow_reloadable_file(&mut self, path: &Path) {
-        let mut set: BTreeSet<PathBuf> = self.read_only_paths.iter().cloned().collect();
+        let mut added: BTreeSet<PathBuf> = BTreeSet::new();
         let mut fb: BTreeSet<PathBuf> = self.exact_file_fallbacks.iter().cloned().collect();
-        insert_reloadable_file_dir(&mut set, &mut fb, path, &[]);
+        insert_reloadable_file_dir(&mut added, &mut fb, path, &[]);
+        if self
+            .optional_deny_list_pregrant_dir
+            .as_ref()
+            .is_some_and(|dir| added.contains(dir))
+        {
+            self.optional_deny_list_pregrant_dir = None;
+        }
+        let mut set: BTreeSet<PathBuf> = self.read_only_paths.iter().cloned().collect();
+        set.extend(added);
         self.read_only_paths = set.into_iter().collect();
         self.exact_file_fallbacks = fb.into_iter().collect();
         for p in &self.read_only_paths {
@@ -1648,6 +1984,29 @@ impl SandboxPolicy {
                 secret,
             );
         }
+        if let Some(exempt) = &config.server.deny_list_exempt {
+            push_protected_file_dir(
+                &mut protected_file_dirs,
+                "server deny-list-exempt directory",
+                Path::new(exempt),
+            );
+        }
+        for list in &config.server.deny_lists {
+            push_protected_file_dir(
+                &mut protected_file_dirs,
+                "server deny-list directory",
+                Path::new(&list.path),
+            );
+        }
+        for site in &config.sites {
+            for list in &site.deny_lists {
+                push_protected_file_dir(
+                    &mut protected_file_dirs,
+                    "site deny-list directory",
+                    Path::new(&list.path),
+                );
+            }
+        }
 
         for (label, protected) in &protected_trees {
             if normalized_paths_overlap(&real_parent, protected) {
@@ -1826,6 +2185,9 @@ impl SandboxPolicy {
             // after start-up it is not a reason to refuse a reload (a site needing a users file
             // there is handled as that site's own missing grant).
             if p.as_path() == Path::new(USERS_FILE_DIR) {
+                continue;
+            }
+            if next.optional_deny_list_pregrant_dir.as_deref() == Some(p.as_path()) {
                 continue;
             }
             if !is_path_covered_by(p, &name_rules, &self.grant_states)
@@ -3378,6 +3740,262 @@ pub fn find_docroot_pinned_log_overlaps(
 
 /// Where the deployment guide keeps Basic-auth users files (`/etc/miraserve/auth/<site>.htpasswd`).
 pub const USERS_FILE_DIR: &str = "/etc/miraserve/auth";
+
+/// Where the deployment guide keeps IP/CIDR deny-list files (`/etc/miraserve/lists/<name>.txt`).
+pub const DENY_LIST_DIR: &str = "/etc/miraserve/lists";
+
+/// Precomputed excluded-key and writable-tree sets used to validate required deny-list parent
+/// directory Landlock grants on Linux (`E320`).
+#[derive(Debug, Clone)]
+pub struct DenyListGrantValidator {
+    excluded_key_paths: Vec<PathBuf>,
+    writable_trees: Vec<PathBuf>,
+}
+
+/// Validated, identity-bound deny-list parent directory handle (Linux).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct ValidatedDenyListParent {
+    pub(crate) path: PathBuf,
+    pub(crate) file: std::fs::File,
+    pub(crate) identity: (u64, u64),
+}
+
+impl DenyListGrantValidator {
+    /// Builds a validator from `config`, optional `acme_state_dir`, optional extra secret files,
+    /// and any extra writable directories (such as rotating log directories).
+    #[must_use]
+    pub fn from_config(
+        config: &Config,
+        acme_state_dir: Option<&Path>,
+        extra_secret_files: &[PathBuf],
+        extra_writable_dirs: &[PathBuf],
+    ) -> Self {
+        let is_split_daemon = config.server.tls.key_isolation == KeyIsolation::SplitDaemon;
+        let mut excluded_key_paths: Vec<PathBuf> = Vec::new();
+        let in_process_uses_keys_dir = !is_split_daemon
+            && (config
+                .server
+                .tls
+                .key
+                .as_deref()
+                .is_some_and(|k| Path::new(k).starts_with("/etc/miraserve/keys"))
+                || config.sites.iter().any(|s| {
+                    s.tls
+                        .as_ref()
+                        .and_then(|t| t.key.as_deref())
+                        .is_some_and(|k| Path::new(k).starts_with("/etc/miraserve/keys"))
+                }));
+        if is_split_daemon || !in_process_uses_keys_dir {
+            excluded_key_paths.push(PathBuf::from("/etc/miraserve/keys"));
+        }
+        if is_split_daemon {
+            if let Some(key) = &config.server.tls.key {
+                push_excluded_key(&mut excluded_key_paths, Path::new(key));
+            }
+            for site in &config.sites {
+                if let Some(tls) = &site.tls
+                    && let Some(key) = &tls.key
+                {
+                    push_excluded_key(&mut excluded_key_paths, Path::new(key));
+                }
+            }
+        }
+        for secret in extra_secret_files {
+            push_excluded_key(&mut excluded_key_paths, secret);
+        }
+
+        let mut writable_trees: Vec<PathBuf> = Vec::new();
+        if let Some(acme_dir) = acme_state_dir {
+            writable_trees.push(normalize_overlap_path(acme_dir));
+        } else if config.server.tls.acme.is_some() {
+            writable_trees.push(normalize_overlap_path(Path::new(".miraserve-acme")));
+        }
+        for site in &config.sites {
+            if let Some(publish) = &site.ai_publish {
+                writable_trees.push(normalize_overlap_path(Path::new(&publish.storage)));
+            }
+            for route in &site.routes {
+                if let RouteHandler::FastCgi(fcgi) = &route.handler
+                    && let FastCgiTarget::Unix { path } = &fcgi.target
+                {
+                    writable_trees.push(normalize_overlap_path(Path::new(path)));
+                }
+            }
+        }
+        if let Some(sock) = &config.server.tls.keyd_socket
+            && !sock.starts_with("tcp://")
+        {
+            let path_str = sock.strip_prefix("unix:").unwrap_or(sock);
+            writable_trees.push(normalize_overlap_path(Path::new(path_str)));
+        }
+        for tree in &config.server.sandbox.socket_trees {
+            writable_trees.push(normalize_overlap_path(Path::new(
+                tree.trim_end_matches('/'),
+            )));
+        }
+        for dir in extra_writable_dirs {
+            writable_trees.push(normalize_overlap_path(dir));
+        }
+
+        Self {
+            excluded_key_paths,
+            writable_trees,
+        }
+    }
+
+    /// Checks whether `parent` overlaps any protected key path or writable/socket tree.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn check_parent_overlaps(&self, parent: &Path) -> Result<(), String> {
+        if is_forbidden_widened_parent(parent) {
+            return Err(format!(
+                "parent directory '{}' is too broad or forbidden for a Landlock directory grant",
+                sanitize_path_for_display(parent)
+            ));
+        }
+        let parent_norm = normalize_overlap_path(parent);
+        if is_forbidden_widened_parent(&parent_norm) {
+            return Err(format!(
+                "parent directory '{}' resolves to a broad or forbidden Landlock directory",
+                sanitize_path_for_display(parent)
+            ));
+        }
+        if parent_covers_excluded_key(parent, &self.excluded_key_paths)
+            || parent_covers_excluded_key(&parent_norm, &self.excluded_key_paths)
+        {
+            return Err(format!(
+                "parent directory '{}' covers a protected private key or secret path",
+                sanitize_path_for_display(parent)
+            ));
+        }
+        for w in &self.writable_trees {
+            if normalized_path_starts_with(&parent_norm, w)
+                || normalized_path_starts_with(w, &parent_norm)
+            {
+                return Err(format!(
+                    "parent directory '{}' overlaps writable or socket path '{}'",
+                    sanitize_path_for_display(parent),
+                    sanitize_path_for_display(w)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that `list_path` can receive an identity-bound Landlock parent-directory grant
+    /// on Linux (never falling back to an exact-file grant or skipping an unsafe parent).
+    ///
+    /// On non-Linux platforms, Landlock grants do not exist and this returns `Ok(())`.
+    ///
+    /// # Errors
+    /// Returns a neutral reason string suitable for `E320` on Linux when the parent directory
+    /// cannot be safely granted.
+    pub fn validate_list_file(&self, list_path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.open_validated_parent(list_path).map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = list_path;
+            Ok(())
+        }
+    }
+
+    /// Opens and pins the parent directory of `list_path` on Linux after full safety checks.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_validated_parent(
+        &self,
+        list_path: &Path,
+    ) -> Result<ValidatedDenyListParent, String> {
+        #[cfg(any(test, feature = "test-h2-hooks"))]
+        DENY_LIST_GRANT_OPEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if list_path.as_os_str().is_empty()
+            || !list_path.is_absolute()
+            || is_forbidden_file_or_socket_path(list_path)
+        {
+            return Err("path is not a valid absolute file path for a Landlock grant".to_owned());
+        }
+        let Some(parent) = list_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err("path has no parent directory for a Landlock grant".to_owned());
+        };
+        self.check_parent_overlaps(parent)?;
+        let (file, dev, ino) = pinned::open_dir_no_follow(parent).map_err(|reason| {
+            format!(
+                "parent directory '{}' cannot be opened safely for a Landlock grant: {reason}",
+                sanitize_path_for_display(parent)
+            )
+        })?;
+        Ok(ValidatedDenyListParent {
+            path: parent.to_path_buf(),
+            file,
+            identity: (dev, ino),
+        })
+    }
+
+    /// Attempts the optional Linux startup pre-grant of `dir` (`/etc/miraserve/lists`): returns
+    /// `Some` only when it is a real directory (no symlink in any component), owned by root, not
+    /// group- or world-writable, and passes protected-key and writable-tree overlap checks.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_open_optional_pregrant_dir(
+        &self,
+        dir: &Path,
+    ) -> Option<ValidatedDenyListParent> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        #[cfg(any(test, feature = "test-h2-hooks"))]
+        DENY_LIST_GRANT_OPEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.check_parent_overlaps(dir).is_err() {
+            return None;
+        }
+        let (file, dev, ino) = pinned::open_dir_no_follow(dir).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_dir() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return None;
+        }
+        Some(ValidatedDenyListParent {
+            path: dir.to_path_buf(),
+            file,
+            identity: (dev, ino),
+        })
+    }
+}
+
+#[cfg(all(any(test, feature = "test-h2-hooks"), target_os = "linux"))]
+static DENY_LIST_GRANT_OPEN_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns total Linux deny-list parent/pre-grant open attempts recorded in this process.
+#[cfg(all(any(test, feature = "test-h2-hooks"), target_os = "linux"))]
+#[doc(hidden)]
+#[must_use]
+pub fn test_deny_list_grant_open_calls() -> usize {
+    DENY_LIST_GRANT_OPEN_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static LAST_DENY_LIST_PARENT_ACQUISITIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static LAST_PEAK_DENY_LIST_PINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Derives parent directories of rotating log destinations (`--log-file` / `--access-log` when
+/// `--log-max-bytes > 0`) for deny-list writable-tree overlap validation, matching `check --fs`.
+#[must_use]
+pub fn rotating_log_parent_dirs(log_rotation_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for log_path in log_rotation_paths {
+        if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(parent.to_path_buf());
+        } else if !log_path.is_absolute()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            dirs.push(cwd);
+        }
+    }
+    dirs
+}
 
 /// [`find_unsafe_docroots`] plus secret files that exist only on the command line, such as the
 /// `keyd` HMAC secret passed via `--keyd-auth-secret-file`. Every caller that knows
@@ -10922,6 +11540,478 @@ site "app.example" {
         ] {
             run_ca_manifest_helper_child(test_name, mode, Path::new("/"), cert_file, cert_dir)?;
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deny_list_grants_identity_coverage_swap_and_optional_pregrant_invariance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!("ms-sbx-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("lists_a");
+        let dir_b = base.join("lists_b");
+        let www = base.join("www");
+        for d in [&base, &dir_a, &dir_b, &www] {
+            std::fs::create_dir_all(d)?;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+        }
+        let file_a = dir_a.join("a.txt");
+        let file_b = dir_b.join("b.txt");
+        std::fs::write(&file_a, b"192.0.2.1\n")?;
+        std::fs::write(&file_b, b"198.51.100.1\n")?;
+        std::fs::set_permissions(&file_a, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::set_permissions(&file_b, std::fs::Permissions::from_mode(0o640))?;
+
+        let kdl_a = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"a\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            file_a.display(),
+            www.display(),
+        );
+        let (cfg_a, _) = miraserve_config::parse_kdl("a.kdl", &kdl_a)?;
+        let startup = crate::SandboxPolicy::from_config_with_file(&cfg_a, None, None);
+        assert_eq!(startup.deny_list_grant_failures().len(), 0);
+        assert!(startup.read_only_paths.contains(&dir_a));
+
+        // Same directory identity -> covered.
+        let same_next = crate::SandboxPolicy::from_config_with_file(&cfg_a, None, None);
+        assert!(
+            startup
+                .first_uncovered_deny_list_grant(&same_next)
+                .is_none()
+        );
+
+        // New directory `dir_b` even when candidate sets `landlock #false` -> uncovered E320 (A5).
+        let kdl_b = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  sandbox {{ landlock #false }}\n  deny-list \"{}\" label=\"a\"\n  deny-list \"{}\" label=\"b\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            file_a.display(),
+            file_b.display(),
+            www.display(),
+        );
+        let (cfg_b, _) = miraserve_config::parse_kdl("b.kdl", &kdl_b)?;
+        let next_b = crate::SandboxPolicy::from_config_with_file(&cfg_b, None, None);
+        let uncov = startup.first_uncovered_deny_list_grant(&next_b);
+        assert_eq!(
+            uncov,
+            Some(format!(
+                "E320 server.deny_lists[1] {}: parent directory '{}' is outside the startup Landlock policy",
+                file_b.display(),
+                dir_b.display(),
+            ))
+        );
+
+        // Replacing `dir_a` with a NEW directory at the same path (different inode) breaks
+        // identity-bound coverage!
+        let dir_a_old = base.join("lists_a_old");
+        std::fs::rename(&dir_a, &dir_a_old)?;
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::set_permissions(&dir_a, std::fs::Permissions::from_mode(0o750))?;
+        std::fs::write(&file_a, b"192.0.2.2\n")?;
+        std::fs::set_permissions(&file_a, std::fs::Permissions::from_mode(0o640))?;
+        let swapped_next = crate::SandboxPolicy::from_config_with_file(&cfg_a, None, None);
+        assert!(
+            startup
+                .first_uncovered_deny_list_grant(&swapped_next)
+                .is_some(),
+            "replaced parent directory with new inode must not be covered by startup pin"
+        );
+
+        // Forbidden parent directory -> E320 failure even on quarantined site (§6.1).
+        let kdl_bad = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n}}\nsite \"q.test\" {{\n  root \"{}\"\n  deny-list \"/etc/miraserve/bad.txt\" label=\"bad\"\n}}\n",
+            www.display(),
+        );
+        let (mut cfg_bad, _) = miraserve_config::parse_kdl("bad.kdl", &kdl_bad)?;
+        if let Some(site) = cfg_bad.sites.first_mut() {
+            site.quarantine = Some("simulated quarantine".to_owned());
+        }
+        let bad_policy = crate::SandboxPolicy::from_config_with_file(&cfg_bad, None, None);
+        assert_eq!(bad_policy.deny_list_grant_failures().len(), 1);
+        assert!(
+            bad_policy
+                .deny_list_grant_failures()
+                .first()
+                .is_some_and(|f| f.ref_name == "sites[0].deny_lists[0]")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deny_list_optional_pregrant_cert_and_lifecycle_dedup_overflow_and_extra_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!("ms-sbx-dl-fix1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let www = base.join("www");
+        let default_lists = base.join("default_lists");
+        let shared_dir = base.join("shared_lists");
+        let extra_secret_dir = base.join("secret_dir");
+        let extra_log_dir = base.join("rot_log_dir");
+        let keys_dir = base.join("keys");
+        for d in [
+            &base,
+            &www,
+            &shared_dir,
+            &extra_secret_dir,
+            &extra_log_dir,
+            &keys_dir,
+        ] {
+            std::fs::create_dir_all(d)?;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750))?;
+        }
+        let server_key = keys_dir.join("server.key");
+        std::fs::write(&server_key, b"dummy-key")?;
+        std::fs::set_permissions(&server_key, std::fs::Permissions::from_mode(0o600))?;
+
+        // 1. Finding #4 + #31: Default directory ABSENT at start -> appears later:
+        //    (a) unused on reload: no uncovered grant (unrelated reload allowed);
+        //    (b) used by a TLS certificate on reload: MUST NOT be marked optional, so
+        //        `uncovered_grants_in` reports it (`restart required:`);
+        //    (c) required by a deny-list on reload: `first_uncovered_deny_list_grant` reports E320.
+        let kdl_plain = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            www.display(),
+        );
+        let (cfg_plain, _) = miraserve_config::parse_kdl("plain.kdl", &kdl_plain)?;
+        let startup_absent = crate::SandboxPolicy::from_config_with_options(
+            &cfg_plain,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert!(
+            !startup_absent.read_only_paths.contains(&default_lists),
+            "absent default directory must not be granted at startup"
+        );
+        assert_eq!(startup_absent.optional_deny_list_pregrant_dir, None);
+
+        // Now the default directory appears AFTER startup.
+        std::fs::create_dir_all(&default_lists)?;
+        std::fs::set_permissions(&default_lists, std::fs::Permissions::from_mode(0o750))?;
+        let cert_in_default = default_lists.join("server.crt");
+        let list_in_default = default_lists.join("feed.txt");
+        std::fs::write(&cert_in_default, b"dummy-cert")?;
+        std::fs::write(&list_in_default, b"192.0.2.1\n")?;
+        std::fs::set_permissions(&cert_in_default, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::set_permissions(&list_in_default, std::fs::Permissions::from_mode(0o640))?;
+
+        let is_root = rustix::process::geteuid().as_raw() == 0;
+        let require_caps = std::env::var("MIRASERVE_REQUIRE_LINUX_CAPS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !is_root && require_caps {
+            return Err(
+                "MIRASERVE_REQUIRE_LINUX_CAPS=1 requires uid 0 to verify root-owned optional pre-grant"
+                    .into(),
+            );
+        }
+
+        // (a) Directory appears later, unused by any grant class -> optional pre-grant is skipped
+        //     during coverage check so an unrelated reload still succeeds.
+        let next_unused = crate::SandboxPolicy::from_config_with_options(
+            &cfg_plain,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        if is_root {
+            assert_eq!(
+                next_unused.optional_deny_list_pregrant_dir.as_deref(),
+                Some(default_lists.as_path()),
+                "unused root-owned default dir must be recorded as optional pre-grant"
+            );
+        }
+        assert!(
+            startup_absent.uncovered_grants_in(&next_unused).is_empty(),
+            "appearing default dir unused by candidate must not fail unrelated reload"
+        );
+
+        // (b) Finding #4: Candidate places a public TLS certificate in that appeared directory ->
+        //     another grant class needs the directory, so optional pre-grant MUST NOT hide it.
+        let kdl_cert = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  tls {{ cert \"{}\"; key \"{}\" }}\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            cert_in_default.display(),
+            server_key.display(),
+            www.display(),
+        );
+        let (cfg_cert, _) = miraserve_config::parse_kdl("cert.kdl", &kdl_cert)?;
+        let next_cert = crate::SandboxPolicy::from_config_with_options(
+            &cfg_cert,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert_eq!(
+            next_cert.optional_deny_list_pregrant_dir, None,
+            "directory required by TLS cert must not be classified as optional pre-grant"
+        );
+        let uncovered_cert = startup_absent.uncovered_grants_in(&next_cert);
+        assert!(
+            uncovered_cert
+                .iter()
+                .any(|(cls, p)| *cls == crate::GrantClass::Read && p == &default_lists),
+            "TLS cert in post-start default dir must require restart, got: {uncovered_cert:?}"
+        );
+
+        // (c) Finding #31: Candidate adds a deny-list in that appeared directory -> required
+        //     grant is NOT covered by startup_absent (`restart required: E320 ...`).
+        let kdl_dl_default = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"feed\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            list_in_default.display(),
+            www.display(),
+        );
+        let (cfg_dl_default, _) = miraserve_config::parse_kdl("dl-default.kdl", &kdl_dl_default)?;
+        let next_dl_default = crate::SandboxPolicy::from_config_with_options(
+            &cfg_dl_default,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert_eq!(next_dl_default.optional_deny_list_pregrant_dir, None);
+        assert!(
+            startup_absent
+                .first_uncovered_deny_list_grant(&next_dl_default)
+                .is_some(),
+            "deny-list in post-start default dir must report uncovered E320"
+        );
+        assert!(
+            startup_absent
+                .uncovered_grants_in(&next_dl_default)
+                .iter()
+                .any(|(cls, p)| *cls == crate::GrantClass::Read && p == &default_lists),
+            "deny-list in post-start default dir must also appear in uncovered_grants_in"
+        );
+
+        // When default directory existed at startup (root-owned), a later reload adding a list
+        // inside it IS covered by the startup optional pre-grant without a restart.
+        if is_root {
+            assert!(
+                next_unused
+                    .first_uncovered_deny_list_grant(&next_dl_default)
+                    .is_none(),
+                "startup optional pre-grant must cover later deny-list in the same directory inode"
+            );
+        }
+
+        // 2. Finding #16: Many sites referencing one list (or one parent) acquire ONLY ONE
+        //    parent directory pin while preserving per-reference required grants and failures.
+        let shared_list = shared_dir.join("shared.txt");
+        std::fs::write(&shared_list, b"198.51.100.1\n")?;
+        std::fs::set_permissions(&shared_list, std::fs::Permissions::from_mode(0o640))?;
+        let mut kdl_many = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"srv\"\n}}\n",
+            shared_list.display()
+        );
+        for i in 0..32 {
+            let _ = writeln!(
+                kdl_many,
+                "site \"s{i}.test\" {{\n  root \"{}\"\n  deny-list \"{}\" label=\"site-l\"\n}}",
+                www.display(),
+                shared_list.display()
+            );
+        }
+        let (cfg_many, _) = miraserve_config::parse_kdl("many.kdl", &kdl_many)?;
+        let policy_many = crate::SandboxPolicy::from_config_with_options(
+            &cfg_many,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert_eq!(policy_many.required_deny_list_grants.len(), 33);
+        assert_eq!(
+            crate::LAST_DENY_LIST_PARENT_ACQUISITIONS.with(std::cell::Cell::get),
+            1,
+            "33 references sharing one parent directory must perform only 1 parent acquisition (P3-3)"
+        );
+        assert_eq!(
+            crate::LAST_PEAK_DENY_LIST_PINS.with(std::cell::Cell::get),
+            1,
+            "peak deny-list pins held during construction before deduplication must be 1 (P3-3)"
+        );
+        let shared_pins = policy_many
+            .pinned_read_only_paths
+            .iter()
+            .filter(|p| p.path == shared_dir)
+            .count();
+        assert_eq!(
+            shared_pins, 1,
+            "33 references sharing one parent directory must acquire only 1 pin"
+        );
+
+        // Per-reference diagnostics preserved when multiple references share one missing parent.
+        let missing_a = base.join("missing_parent/a.txt");
+        let missing_b = base.join("missing_parent/b.txt");
+        let kdl_missing = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"m1\"\n  deny-list \"{}\" label=\"m2\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            missing_a.display(),
+            missing_b.display(),
+            www.display(),
+        );
+        let (cfg_missing, _) = miraserve_config::parse_kdl("missing.kdl", &kdl_missing)?;
+        let policy_missing = crate::SandboxPolicy::from_config_with_options(
+            &cfg_missing,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert_eq!(
+            crate::LAST_DENY_LIST_PARENT_ACQUISITIONS.with(std::cell::Cell::get),
+            1,
+            "2 references sharing one missing parent must attempt only 1 open"
+        );
+        assert_eq!(
+            crate::LAST_PEAK_DENY_LIST_PINS.with(std::cell::Cell::get),
+            0
+        );
+        assert_eq!(policy_missing.deny_list_grant_failures().len(), 2);
+        assert_eq!(
+            policy_missing
+                .deny_list_grant_failures()
+                .first()
+                .map(|f| f.ref_name.as_str()),
+            Some("server.deny_lists[0]")
+        );
+        assert_eq!(
+            policy_missing
+                .deny_list_grant_failures()
+                .get(1)
+                .map(|f| f.ref_name.as_str()),
+            Some("server.deny_lists[1]")
+        );
+
+        // 3. Finding #17: Extra CLI secret file and extra writable dir (rotating log dir) block
+        //    deny-list parent grants with E320 and suppress optional pre-grant overlap.
+        let keyd_secret = extra_secret_dir.join("keyd.secret");
+        let list_with_secret = extra_secret_dir.join("list.txt");
+        std::fs::write(&keyd_secret, b"secret")?;
+        std::fs::write(&list_with_secret, b"192.0.2.1\n")?;
+        let kdl_secret_overlap = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"sec\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            list_with_secret.display(),
+            www.display(),
+        );
+        let (cfg_sec, _) = miraserve_config::parse_kdl("sec.kdl", &kdl_secret_overlap)?;
+        let pol_sec = crate::SandboxPolicy::from_config_with_options(
+            &cfg_sec,
+            None,
+            None,
+            std::slice::from_ref(&keyd_secret),
+            &[],
+            &default_lists,
+        );
+        assert_eq!(
+            pol_sec.deny_list_grant_failures().len(),
+            1,
+            "list sharing parent with CLI keyd secret must fail E320"
+        );
+        let list_with_log = extra_log_dir.join("list.txt");
+        std::fs::write(&list_with_log, b"192.0.2.1\n")?;
+        let kdl_log_overlap = format!(
+            "server {{\n  listen \"127.0.0.1:8443\"\n  deny-list \"{}\" label=\"log\"\n}}\nsite \"s.test\" {{\n  root \"{}\"\n}}\n",
+            list_with_log.display(),
+            www.display(),
+        );
+        let (cfg_log, _) = miraserve_config::parse_kdl("log.kdl", &kdl_log_overlap)?;
+        let pol_log = crate::SandboxPolicy::from_config_with_options(
+            &cfg_log,
+            None,
+            None,
+            &[],
+            std::slice::from_ref(&extra_log_dir),
+            &default_lists,
+        );
+        assert_eq!(
+            pol_log.deny_list_grant_failures().len(),
+            1,
+            "list sharing parent with rotating log dir must fail E320"
+        );
+        // Optional pre-grant must also be suppressed when default_lists overlaps extra secret/writable.
+        let secret_in_default = default_lists.join("keyd.secret");
+        let pol_pregrant_blocked = crate::SandboxPolicy::from_config_with_options(
+            &cfg_plain,
+            None,
+            None,
+            std::slice::from_ref(&secret_in_default),
+            &[],
+            &default_lists,
+        );
+        assert_eq!(pol_pregrant_blocked.optional_deny_list_pregrant_dir, None);
+        assert!(
+            !pol_pregrant_blocked
+                .read_only_paths
+                .contains(&default_lists)
+        );
+
+        // 4. Finding #15: >4,096 distinct keys reports E319 before any parent grant is built
+        //    (even when the first referenced parent does not exist).
+        let mut cfg_overflow = cfg_plain;
+        let first_site = cfg_overflow.sites.first().cloned().ok_or("missing site")?;
+        cfg_overflow.sites.clear();
+        for site_idx in 0..1_025 {
+            let mut s = first_site.clone();
+            s.hosts = vec![format!("ov{site_idx}.test")];
+            s.deny_lists = (0..4)
+                .map(|j| miraserve_config::DenyListConfig {
+                    path: format!("/nonexistent-dir-4097/s{site_idx}_l{j}.txt"),
+                    label: format!("l{j}"),
+                })
+                .collect();
+            cfg_overflow.sites.push(s);
+        }
+        let e319 = miraserve_config::format_deny_list_distinct_file_overflow_e319(&cfg_overflow);
+        assert!(
+            e319.as_deref()
+                .is_some_and(|m| m.starts_with("E319 sites[1024].deny_lists[0] ")),
+            "expected E319 on 4097th distinct path key, got: {e319:?}"
+        );
+        let pol_ov = crate::SandboxPolicy::from_config_with_options(
+            &cfg_overflow,
+            None,
+            None,
+            &[],
+            &[],
+            &default_lists,
+        );
+        assert!(
+            pol_ov.deny_list_grant_failures().is_empty()
+                && pol_ov.required_deny_list_grants.is_empty(),
+            "4097-key config must not open list parents before E319"
+        );
+        assert_eq!(
+            crate::LAST_DENY_LIST_PARENT_ACQUISITIONS.with(std::cell::Cell::get),
+            0,
+            "4097-key config must record 0 deny-list parent acquisitions"
+        );
+        assert_eq!(
+            crate::LAST_PEAK_DENY_LIST_PINS.with(std::cell::Cell::get),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

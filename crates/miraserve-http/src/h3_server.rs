@@ -79,6 +79,21 @@ impl Body for H3ChannelBody {
     }
 }
 
+/// Marks `req` with [`crate::PeerMigrated`] when the connection's current remote endpoint differs
+/// from the handshake-validated `handshake_peer` by canonical IP address or UDP port.
+pub fn mark_peer_migrated_if_changed<B>(
+    req: &mut Request<B>,
+    handshake_peer: SocketAddr,
+    current_peer: SocketAddr,
+) {
+    // Compared by address and port only (an IPv6 scope id may be dropped on one side).
+    if current_peer.ip().to_canonical() != handshake_peer.ip().to_canonical()
+        || current_peer.port() != handshake_peer.port()
+    {
+        req.extensions_mut().insert(crate::PeerMigrated);
+    }
+}
+
 /// Serves all HTTP/3 streams on an accepted `quinn::Connection` until closed or gracefully drained.
 pub async fn serve_h3_connection(
     quinn_conn: quinn::Connection,
@@ -379,6 +394,41 @@ async fn send_goaway(conn: &mut h3::server::Connection<crate::h3_quic::Connectio
     let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, conn.shutdown(0)).await;
 }
 
+/// Executes the HTTP/3 request-handling path used by [`serve_h3_connection_with_control`] on a
+/// decoded HTTP/3 request: stamps `Version::HTTP_3`, records any QUIC peer migration, dispatches
+/// through [`HttpEngine::handle_request`], and applies HTTP/3 response-head sanitization.
+pub async fn handle_h3_request(
+    engine: &HttpEngine,
+    mut req: Request<HttpBody>,
+    peer_addr: SocketAddr,
+    current_peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    tls_info: TlsConnectionInfo,
+) -> http::Response<HttpBody> {
+    *req.version_mut() = http::Version::HTTP_3;
+    // Every request is attributed to the address the handshake validated (as before this
+    // release). If the connection has moved since (checked after the headers arrived), the
+    // request is marked: a site that decides by visitor address answers 421 so the client sends
+    // it again on a fresh connection; other sites serve it as before.
+    mark_peer_migrated_if_changed(&mut req, peer_addr, current_peer_addr);
+    let ctx = RequestContext {
+        client_ip: Some(peer_addr.ip().to_canonical()),
+        remote_port: Some(peer_addr.port()),
+        server_addr: Some(local_addr.ip().to_canonical()),
+        server_port: local_addr.port(),
+        is_https: true,
+        tls: Some(tls_info),
+    };
+    let resp = engine.handle_request(req, &ctx).await;
+    let (mut resp_parts, resp_body) = resp.into_parts();
+    // RFC 9114 §4.2: Strip HTTP/1.1 connection-specific headers from HTTP/3 responses.
+    strip_h3_forbidden_response_headers(&mut resp_parts.headers);
+    if resp_parts.status.is_informational() {
+        resp_parts.status = StatusCode::BAD_GATEWAY;
+    }
+    http::Response::from_parts(resp_parts, resp_body)
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_h3_stream(
     resolver: h3::server::RequestResolver<crate::h3_quic::Connection, Bytes>,
@@ -515,27 +565,16 @@ async fn handle_h3_stream(
     .map_err(crate::map_body_guard_error)
     .boxed();
 
-    let mut full_req = Request::from_parts(parts, streaming_body);
-    // Every request is attributed to the address the handshake validated (as before this
-    // release). If the connection has moved since (checked after the headers arrived), the
-    // request is marked: a site that decides by visitor address answers 421 so the client sends
-    // it again on a fresh connection; other sites serve it as before.
-    let current = connection.remote_address();
-    // Compared by address and port only (an IPv6 scope id may be dropped on one side).
-    if current.ip().to_canonical() != peer_addr.ip().to_canonical()
-        || current.port() != peer_addr.port()
-    {
-        full_req.extensions_mut().insert(crate::PeerMigrated);
-    }
-    let ctx = RequestContext {
-        client_ip: Some(peer_addr.ip().to_canonical()),
-        remote_port: Some(peer_addr.port()),
-        server_addr: Some(local_addr.ip().to_canonical()),
-        server_port: local_addr.port(),
-        is_https: true,
-        tls: Some(tls_info),
-    };
-    let resp = engine.handle_request(full_req, &ctx).await;
+    let full_req = Request::from_parts(parts, streaming_body);
+    let resp = handle_h3_request(
+        &engine,
+        full_req,
+        peer_addr,
+        connection.remote_address(),
+        local_addr,
+        tls_info,
+    )
+    .await;
     // Framing rejections count against the connection, as on TCP.
     if resp
         .extensions()
@@ -550,12 +589,7 @@ async fn handle_h3_stream(
         let _ = flood_close_tx.send(true);
     }
 
-    let (mut resp_parts, mut resp_body) = resp.into_parts();
-    // RFC 9114 §4.2: Strip HTTP/1.1 connection-specific headers from HTTP/3 responses.
-    strip_h3_forbidden_response_headers(&mut resp_parts.headers);
-    if resp_parts.status.is_informational() {
-        resp_parts.status = StatusCode::BAD_GATEWAY;
-    }
+    let (resp_parts, mut resp_body) = resp.into_parts();
 
     let (_, h3_timeouts) = engine.limits_and_timeouts();
     let write_idle = h3_timeouts.response_write_idle;

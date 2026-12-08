@@ -349,6 +349,28 @@ site "ten-link.inproc.test" {{
 // Guarded to macOS and Linux because the recorded `dd19b94` parity fixtures are captured on those
 // OS profiles (POSIX permissions, symlinks, and EUID).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn add_empty_deny_lists_to_check_json(raw: &str) -> String {
+    if !raw.starts_with('{') {
+        return raw.to_owned();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    if val.get("summary").is_none() || val.get("deny_lists").is_some() {
+        return raw.to_owned();
+    }
+    if let Some((head, tail)) = raw.split_once("\n  \"notes\":") {
+        format!("{head}\n  \"deny_lists\": [],\n  \"notes\":{tail}")
+    } else if let Some((head, tail)) = raw.split_once("\n  \"config\":") {
+        format!("{head}\n  \"deny_lists\": [],\n  \"config\":{tail}")
+    } else if let Some(prefix) = raw.strip_suffix("\n}\n") {
+        format!("{prefix},\n  \"deny_lists\": []\n}}\n")
+    } else {
+        raw.to_owned()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn in_process_cli_parity_matches_dd19b94_recorded_baseline() -> TestResult {
     let tmp = TempDir::new_fixed_parity()?;
@@ -545,10 +567,11 @@ site "sym.inproc.test" {{
         let (code, stdout, stderr) = run_cli(&args)?;
         let norm_stdout = normalize_text(&stdout, &canon_base, case_raw_base, euid);
         let norm_stderr = normalize_text(&stderr, &canon_base, case_raw_base, euid);
+        let exp_stdout_adjusted = add_empty_deny_lists_to_check_json(exp_stdout);
 
         assert_eq!(code, exp_code, "exit_code mismatch on {profile}/{name}");
         assert_eq!(
-            norm_stdout, exp_stdout,
+            norm_stdout, exp_stdout_adjusted,
             "stdout mismatch on {profile}/{name}"
         );
         assert_eq!(

@@ -9,7 +9,7 @@ if [ "${1:-}" = "purge" ]; then
     rm -f /etc/miraserve/certs/starter.crt /etc/miraserve/certs/starter.key
     rm -f /etc/miraserve/conf/miraserve.kdl
     if [ ! -L /etc/miraserve ]; then
-        for d in /etc/miraserve/conf /etc/miraserve/certs /etc/miraserve/auth /etc/miraserve/keys /etc/miraserve; do
+        for d in /etc/miraserve/conf /etc/miraserve/certs /etc/miraserve/auth /etc/miraserve/lists /etc/miraserve/keys /etc/miraserve; do
             if [ ! -L "$d" ] && [ -d "$d" ]; then
                 rmdir "$d" 2>/dev/null || true
             fi

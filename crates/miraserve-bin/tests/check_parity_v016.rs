@@ -124,6 +124,26 @@ fn append_note_to_pretty_json(
     Ok(updated)
 }
 
+fn expected_with_empty_deny_lists(
+    mode_name: &str,
+    exp_snap: &CommandSnapshot,
+) -> Result<CommandSnapshot, Box<dyn std::error::Error>> {
+    if mode_name != "check_fs_strict_json" {
+        return Ok(exp_snap.clone());
+    }
+    let val: serde_json::Value = serde_json::from_str(&exp_snap.stdout)?;
+    if val.get("summary").is_none() || val.get("deny_lists").is_some() {
+        return Ok(exp_snap.clone());
+    }
+    let mut adjusted = exp_snap.clone();
+    if let Some((head, tail)) = exp_snap.stdout.split_once("\n  \"notes\":") {
+        adjusted.stdout = format!("{head}\n  \"deny_lists\": [],\n  \"notes\":{tail}");
+    } else if let Some(prefix) = exp_snap.stdout.strip_suffix("\n}\n") {
+        adjusted.stdout = format!("{prefix},\n  \"deny_lists\": []\n}}\n");
+    }
+    Ok(adjusted)
+}
+
 fn expected_with_systemd_resolved_note(
     mode_name: &str,
     exp_snap: &CommandSnapshot,
@@ -649,6 +669,7 @@ fn check_output_matches_current_fixtures() -> TestResult {
             } else {
                 exp_snap.clone()
             };
+            let exp_snap = expected_with_empty_deny_lists(mode_name, &exp_snap)?;
             let act_snap = actual
                 .commands
                 .get(mode_name)

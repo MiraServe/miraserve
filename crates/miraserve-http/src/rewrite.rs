@@ -8,6 +8,7 @@
 use http::header::HeaderName;
 use http::{HeaderMap, Method, StatusCode};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use miraserve_config::{
     IpCidr, RewriteAction, RewriteConditionKind, RewriteRule, compile_rewrite_regex,
@@ -60,6 +61,11 @@ struct CompiledRule {
     if_file: bool,
     if_regular_file: bool,
     conditions: Vec<CompiledCondition>,
+    /// Preformatted access-log `deny` value when this rule's explicit `deny=` fires (`rewrite:<id>`).
+    deny_value: Arc<str>,
+    /// Preformatted access-log `deny` value when a `client-ip` condition fires on an unknown address
+    /// (`rewrite-unknown-client:<id>`).
+    unknown_client_deny_value: Arc<str>,
 }
 
 /// A site's compiled rewrite rules.
@@ -87,8 +93,12 @@ pub(crate) enum RewriteOutcome {
         status: StatusCode,
         location: String,
     },
-    /// Refuse with this status.
-    Deny(StatusCode),
+    /// Refuse with this status and optional typed access-log `deny` cause (`None` for 400/414
+    /// target-expansion rejections).
+    Deny {
+        status: StatusCode,
+        cause: Option<Arc<str>>,
+    },
 }
 
 impl CompiledRewrites {
@@ -135,7 +145,14 @@ impl CompiledRewrites {
                 .map_err(|_| HttpError::Router(format!("invalid rewrite status {code}")))
         };
         let mut compiled = Vec::with_capacity(rules.len());
-        for rule in rules {
+        for (idx, rule) in rules.iter().enumerate() {
+            let rule_id = rule
+                .label
+                .as_deref()
+                .map_or_else(|| format!("#{}", idx + 1), str::to_owned);
+            let deny_value: Arc<str> = Arc::from(format!("rewrite:{rule_id}"));
+            let unknown_client_deny_value: Arc<str> =
+                Arc::from(format!("rewrite-unknown-client:{rule_id}"));
             let action = match &rule.action {
                 RewriteAction::Internal { to, keep_query } => CompiledAction::Internal {
                     to: to.clone(),
@@ -206,6 +223,8 @@ impl CompiledRewrites {
                 if_file: rule.if_file,
                 if_regular_file: rule.if_regular_file,
                 conditions,
+                deny_value,
+                unknown_client_deny_value,
             });
         }
         let uses_client_ip = rules.iter().any(|rule| {
@@ -353,15 +372,28 @@ impl CompiledRewrites {
             return RewriteOutcome::Unchanged;
         };
         if ip_unknown && !matches!(rule.action, CompiledAction::Deny(_)) {
-            return RewriteOutcome::Deny(StatusCode::FORBIDDEN);
+            return RewriteOutcome::Deny {
+                status: StatusCode::FORBIDDEN,
+                cause: Some(Arc::clone(&rule.unknown_client_deny_value)),
+            };
         }
         match &rule.action {
-            CompiledAction::Deny(status) => RewriteOutcome::Deny(*status),
+            CompiledAction::Deny(status) => RewriteOutcome::Deny {
+                status: *status,
+                cause: Some(if ip_unknown {
+                    Arc::clone(&rule.unknown_client_deny_value)
+                } else {
+                    Arc::clone(&rule.deny_value)
+                }),
+            },
             CompiledAction::Pass => RewriteOutcome::Unchanged,
             CompiledAction::Internal { to, keep_query } => {
                 match expand_target(to, &caps, query, *keep_query) {
                     Some(target) => RewriteOutcome::Internal(target),
-                    None => RewriteOutcome::Deny(StatusCode::URI_TOO_LONG),
+                    None => RewriteOutcome::Deny {
+                        status: StatusCode::URI_TOO_LONG,
+                        cause: None,
+                    },
                 }
             }
             CompiledAction::Redirect {
@@ -369,20 +401,24 @@ impl CompiledRewrites {
                 status,
                 keep_query,
             } => match expand_target(to, &caps, query, *keep_query) {
-                Some(location) if redirect_has_dot_segment(&location) => {
-                    RewriteOutcome::Deny(StatusCode::BAD_REQUEST)
-                }
+                Some(location) if redirect_has_dot_segment(&location) => RewriteOutcome::Deny {
+                    status: StatusCode::BAD_REQUEST,
+                    cause: None,
+                },
                 Some(location) => RewriteOutcome::Redirect {
                     status: *status,
                     location,
                 },
-                None => RewriteOutcome::Deny(StatusCode::URI_TOO_LONG),
+                None => RewriteOutcome::Deny {
+                    status: StatusCode::URI_TOO_LONG,
+                    cause: None,
+                },
             },
         }
     }
 
-    /// Returns the status of the `deny` rule a **direct** request for `canonical_path` would
-    /// hit, if any.
+    /// Returns the status and typed access-log `deny` cause of the `deny` rule a **direct**
+    /// request for `canonical_path` would hit, if any.
     ///
     /// Used on the result of an internal rewrite: a `deny` rule protects a path, not one of its
     /// names, so a public alias must not serve what a direct request is refused. Only `deny`
@@ -398,7 +434,7 @@ impl CompiledRewrites {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         site_root: Option<&StaticServer>,
-    ) -> Option<StatusCode> {
+    ) -> Option<(StatusCode, Arc<str>)> {
         let query = query.unwrap_or("");
         match self
             .first_match(
@@ -413,8 +449,18 @@ impl CompiledRewrites {
             .await
         {
             Some((rule, _, ip_unknown)) => match &rule.action {
-                CompiledAction::Deny(status) => Some(*status),
-                _ if ip_unknown => Some(StatusCode::FORBIDDEN),
+                CompiledAction::Deny(status) => Some((
+                    *status,
+                    if ip_unknown {
+                        Arc::clone(&rule.unknown_client_deny_value)
+                    } else {
+                        Arc::clone(&rule.deny_value)
+                    },
+                )),
+                _ if ip_unknown => Some((
+                    StatusCode::FORBIDDEN,
+                    Arc::clone(&rule.unknown_client_deny_value),
+                )),
                 _ => None,
             },
             None => None,
