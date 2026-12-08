@@ -31,7 +31,7 @@
 
 ## Project status
 
-Version 0.1.12. Binaries for Linux, macOS and Windows, a Debian package and a container image are listed at
+Version 0.1.13. Binaries for Linux, macOS and Windows, a Debian package and a container image are listed at
 <https://miraserve.org/download/>; what changed in each version is at <https://miraserve.org/releases/>.
 Configuration and command-line interfaces may still change before 1.0.
 
