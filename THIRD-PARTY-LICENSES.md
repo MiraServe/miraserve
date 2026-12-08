@@ -3,7 +3,7 @@
 MiraServe is licensed under Apache-2.0 OR MIT (see `LICENSE-APACHE` and `LICENSE-MIT`). A MiraServe binary also
 includes third-party components from the inventory below, each under its own license. This file lists every
 third-party package in the workspace's locked dependency graph reachable from the `miraserve` binary package at
-version 0.1.10 (normal and build dependencies across all targets, which conservatively includes some crates that
+version 0.1.11 (normal and build dependencies across all targets, which conservatively includes some crates that
 a given build does not link), followed by the license, copyright, and notice texts those crates ship. Texts are
 reproduced verbatim and deduplicated on raw file bytes, so files that differ only in whitespace, line endings, or
 a trailing newline are printed separately; in this LF-encoded Markdown file, CRLF line endings are represented as
@@ -275,7 +275,7 @@ source.
 | serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | sharded-slab | 0.1.7 | MIT | https://github.com/hawkw/sharded-slab |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | https://github.com/comex/rust-shlex |
@@ -908,7 +908,7 @@ limitations under the License.
 
 ### Text 5
 
-Shipped by: adler2 2.0.1 (LICENSE-MIT); ambient-authority 0.0.2 (LICENSE-MIT); anyhow 1.0.104 (LICENSE-MIT); async-trait 0.1.92 (LICENSE-MIT); atomic-waker 1.1.2 (LICENSE-MIT); cap-primitives 4.0.3 (LICENSE-MIT); cap-std 4.0.3 (LICENSE-MIT); displaydoc 0.2.7 (LICENSE-MIT); fastrand 2.5.0 (LICENSE-MIT); fs-set-times 0.20.3 (LICENSE-MIT); io-extras 0.19.0 (LICENSE-MIT); io-lifetimes 2.0.4 (LICENSE-MIT); io-lifetimes 3.0.1 (LICENSE-MIT); itoa 1.0.19 (LICENSE-MIT); lazy_static 1.5.1 (LICENSE-MIT); leb128fmt 0.1.0 (LICENSE-MIT); linux-raw-sys 0.12.1 (LICENSE-MIT); minimal-lexical 0.2.1 (LICENSE-MIT); once_cell 1.21.4 (LICENSE-MIT); pin-project-lite 0.2.17 (LICENSE-MIT); portable-atomic 1.15.0 (LICENSE-MIT); proc-macro2 1.0.107 (LICENSE-MIT); quote 1.0.47 (LICENSE-MIT); rustix 1.1.6 (LICENSE-MIT); rustix-linux-procfs 0.1.1 (LICENSE-MIT); rustversion 1.0.23 (LICENSE-MIT); semver 1.0.28 (LICENSE-MIT); serde 1.0.229 (LICENSE-MIT); serde_core 1.0.229 (LICENSE-MIT); serde_derive 1.0.229 (LICENSE-MIT); serde_json 1.0.154 (LICENSE-MIT); simd_cesu8 1.2.0 (LICENSE-MIT); syn 2.0.119 (LICENSE-MIT); syn 3.0.10 (LICENSE-MIT); thiserror 1.0.69 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); thiserror-impl 1.0.69 (LICENSE-MIT); thiserror-impl 2.0.21 (LICENSE-MIT); unicode-ident 1.0.27 (LICENSE-MIT); wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-MIT); wasm-encoder 0.254.2 (LICENSE-MIT); wasm-encoder 0.263.0 (LICENSE-MIT); wasm-metadata 0.254.2 (LICENSE-MIT); wasmparser 0.254.2 (LICENSE-MIT); wasmparser 0.263.0 (LICENSE-MIT); wasmprinter 0.254.2 (LICENSE-MIT); wast 263.0.0 (LICENSE-MIT); wat 1.263.0 (LICENSE-MIT); wit-component 0.254.2 (LICENSE-MIT); wit-parser 0.254.2 (LICENSE-MIT); zmij 1.0.23 (LICENSE-MIT)
+Shipped by: adler2 2.0.1 (LICENSE-MIT); ambient-authority 0.0.2 (LICENSE-MIT); anyhow 1.0.104 (LICENSE-MIT); async-trait 0.1.92 (LICENSE-MIT); atomic-waker 1.1.2 (LICENSE-MIT); cap-primitives 4.0.3 (LICENSE-MIT); cap-std 4.0.3 (LICENSE-MIT); displaydoc 0.2.7 (LICENSE-MIT); fastrand 2.5.0 (LICENSE-MIT); fs-set-times 0.20.3 (LICENSE-MIT); io-extras 0.19.0 (LICENSE-MIT); io-lifetimes 2.0.4 (LICENSE-MIT); io-lifetimes 3.0.1 (LICENSE-MIT); itoa 1.0.19 (LICENSE-MIT); lazy_static 1.5.1 (LICENSE-MIT); leb128fmt 0.1.0 (LICENSE-MIT); linux-raw-sys 0.12.1 (LICENSE-MIT); minimal-lexical 0.2.1 (LICENSE-MIT); once_cell 1.21.4 (LICENSE-MIT); pin-project-lite 0.2.17 (LICENSE-MIT); portable-atomic 1.15.0 (LICENSE-MIT); proc-macro2 1.0.107 (LICENSE-MIT); quote 1.0.47 (LICENSE-MIT); rustix 1.1.6 (LICENSE-MIT); rustix-linux-procfs 0.1.1 (LICENSE-MIT); rustversion 1.0.23 (LICENSE-MIT); semver 1.0.28 (LICENSE-MIT); serde 1.0.229 (LICENSE-MIT); serde_core 1.0.229 (LICENSE-MIT); serde_derive 1.0.229 (LICENSE-MIT); serde_json 1.0.157 (LICENSE-MIT); simd_cesu8 1.2.0 (LICENSE-MIT); syn 2.0.119 (LICENSE-MIT); syn 3.0.10 (LICENSE-MIT); thiserror 1.0.69 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); thiserror-impl 1.0.69 (LICENSE-MIT); thiserror-impl 2.0.21 (LICENSE-MIT); unicode-ident 1.0.27 (LICENSE-MIT); wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-MIT); wasm-encoder 0.254.2 (LICENSE-MIT); wasm-encoder 0.263.0 (LICENSE-MIT); wasm-metadata 0.254.2 (LICENSE-MIT); wasmparser 0.254.2 (LICENSE-MIT); wasmparser 0.263.0 (LICENSE-MIT); wasmprinter 0.254.2 (LICENSE-MIT); wast 263.0.0 (LICENSE-MIT); wat 1.263.0 (LICENSE-MIT); wit-component 0.254.2 (LICENSE-MIT); wit-parser 0.254.2 (LICENSE-MIT); zmij 1.0.23 (LICENSE-MIT)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1737,7 +1737,7 @@ SOFTWARE.
 
 ### Text 16
 
-Shipped by: anyhow 1.0.104 (LICENSE-APACHE); async-trait 0.1.92 (LICENSE-APACHE); itoa 1.0.19 (LICENSE-APACHE); libc 0.2.191 (LICENSE-APACHE); mach2 0.6.0 (LICENSE-APACHE); proc-macro2 1.0.107 (LICENSE-APACHE); quote 1.0.47 (LICENSE-APACHE); rustversion 1.0.23 (LICENSE-APACHE); semver 1.0.28 (LICENSE-APACHE); serde 1.0.229 (LICENSE-APACHE); serde_core 1.0.229 (LICENSE-APACHE); serde_derive 1.0.229 (LICENSE-APACHE); serde_json 1.0.154 (LICENSE-APACHE); syn 2.0.119 (LICENSE-APACHE); syn 3.0.10 (LICENSE-APACHE); thiserror 1.0.69 (LICENSE-APACHE); thiserror 2.0.21 (LICENSE-APACHE); thiserror-impl 1.0.69 (LICENSE-APACHE); thiserror-impl 2.0.21 (LICENSE-APACHE); unicode-ident 1.0.27 (LICENSE-APACHE); utf8parse 0.2.2 (LICENSE-APACHE)
+Shipped by: anyhow 1.0.104 (LICENSE-APACHE); async-trait 0.1.92 (LICENSE-APACHE); itoa 1.0.19 (LICENSE-APACHE); libc 0.2.191 (LICENSE-APACHE); mach2 0.6.0 (LICENSE-APACHE); proc-macro2 1.0.107 (LICENSE-APACHE); quote 1.0.47 (LICENSE-APACHE); rustversion 1.0.23 (LICENSE-APACHE); semver 1.0.28 (LICENSE-APACHE); serde 1.0.229 (LICENSE-APACHE); serde_core 1.0.229 (LICENSE-APACHE); serde_derive 1.0.229 (LICENSE-APACHE); serde_json 1.0.157 (LICENSE-APACHE); syn 2.0.119 (LICENSE-APACHE); syn 3.0.10 (LICENSE-APACHE); thiserror 1.0.69 (LICENSE-APACHE); thiserror 2.0.21 (LICENSE-APACHE); thiserror-impl 1.0.69 (LICENSE-APACHE); thiserror-impl 2.0.21 (LICENSE-APACHE); unicode-ident 1.0.27 (LICENSE-APACHE); utf8parse 0.2.2 (LICENSE-APACHE)
 
 ```text
                               Apache License
