@@ -233,11 +233,6 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[allow(clippy::too_many_lines)]
 fn build_corpus(
     bin: &Path,
@@ -276,8 +271,10 @@ fn build_corpus(
         &cwd_nfpm,
     ] {
         fs::create_dir_all(dir)?;
+        #[cfg(unix)]
         set_mode(dir, 0o750)?;
     }
+    #[cfg(unix)]
     set_mode(&acme_state, 0o700)?;
 
     fs::write(static_root.join("index.html"), b"<h1>static</h1>\n")?;
@@ -307,11 +304,15 @@ fn build_corpus(
         )
         .into());
     }
-    set_mode(&cert_path, 0o640)?;
-    set_mode(&key_path, 0o600)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert_path, 0o640)?;
+        set_mode(&key_path, 0o600)?;
+    }
 
     let pub_key_path = certs_dir.join("publish-jwt.pub");
     fs::write(&pub_key_path, b"0123456789abcdef0123456789abcdef\n")?;
+    #[cfg(unix)]
     set_mode(&pub_key_path, 0o640)?;
 
     let cert_esc = kdl_escape_path(&cert_path);
@@ -567,6 +568,7 @@ fn check_output_matches_current_fixtures() -> TestResult {
     let base = PathBuf::from(format!("/tmp/ms-p-{}-{nanos}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base)?;
+    #[cfg(unix)]
     set_mode(&base, 0o750)?;
     let canon_base = fs::canonicalize(&base)?;
 

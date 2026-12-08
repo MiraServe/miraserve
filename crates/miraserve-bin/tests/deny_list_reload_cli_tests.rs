@@ -6,7 +6,9 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -50,6 +52,7 @@ impl TempDir {
         let path = base.join(format!("ms-dl-rld-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)?;
+        #[cfg(unix)]
         set_mode(&path, 0o750)?;
         Ok(Self { path })
     }
@@ -58,9 +61,11 @@ impl TempDir {
         let p = self.path.join(rel);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
             set_mode(parent, 0o750)?;
         }
         fs::write(&p, bytes)?;
+        #[cfg(unix)]
         set_mode(&p, 0o640)?;
         Ok(p)
     }
@@ -68,6 +73,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = set_mode(&self.path, 0o750);
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -79,13 +85,10 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
+#[cfg(unix)]
 struct ChildGuard(Child);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -99,6 +102,7 @@ fn generate_dev_cert(
 ) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let certs = dir.join("certs");
     fs::create_dir_all(&certs)?;
+    #[cfg(unix)]
     set_mode(&certs, 0o750)?;
     let cert = certs.join("server.crt");
     let key = certs.join("server.key");
@@ -115,8 +119,11 @@ fn generate_dev_cert(
         )
         .into());
     }
-    set_mode(&cert, 0o640)?;
-    set_mode(&key, 0o600)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert, 0o640)?;
+        set_mode(&key, 0o600)?;
+    }
     Ok((cert, key))
 }
 
@@ -230,6 +237,7 @@ fn start_refused_on_missing_list_features_line_and_packaging_pins() -> TestResul
     let (cert, key) = generate_dev_cert(&tmp.path, "start.test")?;
     let www = tmp.path.join("www");
     fs::create_dir_all(&www)?;
+    #[cfg(unix)]
     set_mode(&www, 0o750)?;
     let missing_path = tmp.path.join("lists/does-not-exist.txt");
     let cfg_path = tmp.write_file(

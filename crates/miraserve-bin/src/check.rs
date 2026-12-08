@@ -722,7 +722,13 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
         notes.extend(collect_precompressed_fs_notes(classified));
     }
     notes.extend(collect_file_cache_notes(&loaded.config));
+    #[cfg(unix)]
     let socket_access_notes = socket_access_status.into_note_lines();
+    #[cfg(not(unix))]
+    let socket_access_notes: Vec<String> = {
+        let _ = socket_access_status;
+        Vec::new()
+    };
     notes.extend(socket_access_notes.iter().cloned());
     let config_for_advisory = classified_for_notes.as_ref().unwrap_or(&loaded.config);
     if let Some(note) = miraserve_core::openat2_refused_advisory(config_for_advisory) {
@@ -1949,8 +1955,8 @@ struct FastCgiSocketAccessNotes {
     indeterminate_errors: BTreeSet<String>,
 }
 
+#[cfg(unix)]
 impl FastCgiSocketAccessNotes {
-    #[cfg(unix)]
     fn into_note_lines(self) -> Vec<String> {
         let mut lines = Vec::new();
         if self.skipped_as_root {
@@ -1972,11 +1978,6 @@ impl FastCgiSocketAccessNotes {
             ));
         }
         lines
-    }
-
-    #[cfg(not(unix))]
-    const fn into_note_lines(self) -> Vec<String> {
-        Vec::new()
     }
 }
 

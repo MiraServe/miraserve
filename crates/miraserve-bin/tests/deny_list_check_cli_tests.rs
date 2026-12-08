@@ -48,6 +48,7 @@ impl TestWorkspace {
         let dir = base.join(format!("ms-dl-cli-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
         set_mode(&dir, 0o750)?;
 
         let certs = dir.join("certs");
@@ -55,9 +56,11 @@ impl TestWorkspace {
         let lists = dir.join("lists");
         for d in [&certs, &site_root, &lists] {
             fs::create_dir_all(d)?;
+            #[cfg(unix)]
             set_mode(d, 0o750)?;
         }
         fs::write(site_root.join("index.html"), b"ok\n")?;
+        #[cfg(unix)]
         set_mode(&site_root.join("index.html"), 0o640)?;
 
         let cert = certs.join("server.crt");
@@ -75,8 +78,11 @@ impl TestWorkspace {
             )
             .into());
         }
-        set_mode(&cert, 0o640)?;
-        set_mode(&key, 0o600)?;
+        #[cfg(unix)]
+        {
+            set_mode(&cert, 0o640)?;
+            set_mode(&key, 0o600)?;
+        }
 
         Ok(Self {
             dir,
@@ -93,6 +99,7 @@ impl TestWorkspace {
     fn write_list(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
         let p = self.lists_dir().join(name);
         fs::write(&p, bytes)?;
+        #[cfg(unix)]
         set_mode(&p, 0o640)?;
         Ok(p)
     }
@@ -100,6 +107,7 @@ impl TestWorkspace {
     fn write_kdl(&self, name: &str, kdl: &str) -> Result<PathBuf, std::io::Error> {
         let p = self.dir.join(name);
         fs::write(&p, kdl)?;
+        #[cfg(unix)]
         set_mode(&p, 0o640)?;
         Ok(p)
     }
@@ -107,6 +115,7 @@ impl TestWorkspace {
 
 impl Drop for TestWorkspace {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = set_mode(&self.dir, 0o750);
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -120,11 +129,6 @@ fn bin() -> PathBuf {
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn run_miraserve(
@@ -535,8 +539,11 @@ site "a.test" {{
     let tenant_owner = ws.dir.join("tenant_a");
     let tenant_root = tenant_owner.join("public_html");
     fs::create_dir_all(&tenant_root)?;
-    set_mode(&tenant_owner, 0o750)?;
-    set_mode(&tenant_root, 0o750)?;
+    #[cfg(unix)]
+    {
+        set_mode(&tenant_owner, 0o750)?;
+        set_mode(&tenant_root, 0o750)?;
+    }
     let kdl_tenant_bad = format!(
         r#"
 server {{

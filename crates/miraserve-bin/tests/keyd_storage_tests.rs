@@ -609,11 +609,6 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_unwritable_dir_error(err: &std::io::Error) -> bool {
     matches!(
@@ -2572,8 +2567,10 @@ fn keyd_compat_corpus() -> TestResult {
         &web_dir,
     ] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o755)?;
     }
+    #[cfg(unix)]
     set_mode(&keys_dir, 0o700)?;
     fs::write(web_dir.join("index.html"), "ok")?;
 

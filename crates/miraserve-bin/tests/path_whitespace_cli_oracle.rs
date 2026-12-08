@@ -961,11 +961,6 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
 fn run_bin(
     bin: &Path,
     cwd: &Path,
@@ -1069,6 +1064,7 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
         &acme_dir,
     ] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
     #[cfg(unix)]
@@ -1081,6 +1077,7 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
         // symlink under sticky `/tmp` from flagging `socket-tree` as root when storage is clean).
         fs::canonicalize(&raw_sock_dir)?
     };
+    #[cfg(unix)]
     set_mode(&acme_dir, 0o700)?;
     fs::write(root_spaces.join(" index.html"), b"padded-index-ok")?;
     fs::write(rel_pub.join("index.html"), b"rel-pub-ok")?;
@@ -1108,11 +1105,15 @@ fn parity_clean_cli_modes_including_trusted_paths_and_service_generate() -> Test
         "cert generate-dev failed: {}",
         String::from_utf8_lossy(&cert_err)
     );
-    set_mode(&cert_path, 0o640)?;
-    set_mode(&key_path, 0o600)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert_path, 0o640)?;
+        set_mode(&key_path, 0o600)?;
+    }
 
     let pub_key = certs_dir.join("deploy.pub");
     fs::write(&pub_key, b"0123456789abcdef0123456789abcdef\n")?;
+    #[cfg(unix)]
     set_mode(&pub_key, 0o640)?;
 
     let cert_esc = kdl_escape_path(&cert_path);
@@ -1997,6 +1998,7 @@ fn security_rejected_padded_publish_and_root_siblings_neither_provisioned_grante
         &conf_dir,
     ] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
     #[cfg(unix)]

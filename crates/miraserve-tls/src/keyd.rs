@@ -2592,7 +2592,7 @@ mod p384_keyd_tests {
 
         let endpoint = KeydEndpoint::LoopbackTcp("127.0.0.1:0".parse()?);
         let mut keyd_store = KeydKeyStore::new();
-        if enforced {
+        let load_res: TestResult = if enforced {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let ctx = crate::check_keyd_process_identity(
@@ -2615,23 +2615,25 @@ mod p384_keyd_tests {
                         &ctx,
                     )
                     .map_err(|err| format!("enforced P-384 keyd load failed: {err:?}"))?;
+                Ok(())
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
-                return Err(
-                    "enforced keyd storage loader is not supported on this platform".into(),
-                );
+                Err("enforced keyd storage loader is not supported on this platform".into())
             }
         } else {
-            keyd_store.load_pem_pair_with_policy(
-                "split-p384",
-                vec![domain.to_owned()],
-                true,
-                &cert_path,
-                &key_path,
-                false,
-            )?;
-        }
+            keyd_store
+                .load_pem_pair_with_policy(
+                    "split-p384",
+                    vec![domain.to_owned()],
+                    true,
+                    &cert_path,
+                    &key_path,
+                    false,
+                )
+                .map_err(Into::into)
+        };
+        load_res?;
 
         let keyd = with_timeout(
             IO_WAIT_DEADLINE,

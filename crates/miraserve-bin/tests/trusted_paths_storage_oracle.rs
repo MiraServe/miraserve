@@ -134,10 +134,11 @@ impl TempDir {
             std::process::id(),
         ));
         #[cfg(not(unix))]
-        let path = std::env::temp_dir()
-            .join(format!("ms-tps-{tag}-{:08x}-{seq:04x}", std::process::id(),));
+        let path =
+            std::env::temp_dir().join(format!("ms-tps-{tag}-{:08x}-{seq:04x}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)?;
+        #[cfg(unix)]
         set_mode(&path, 0o750)?;
         Ok(Self { path })
     }
@@ -153,11 +154,6 @@ impl Drop for TempDir {
 fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(p, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_p: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn run_bin(
@@ -211,14 +207,18 @@ fn gen_dev_cert(
         )
         .into());
     }
-    set_mode(&cert, 0o640)?;
-    set_mode(&key, 0o600)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert, 0o640)?;
+        set_mode(&key, 0o600)?;
+    }
     Ok((cert, key))
 }
 
 fn write_pubkey(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let pub_key = dir.join("deploy.pub");
     fs::write(&pub_key, b"0123456789abcdef0123456789abcdef\n")?;
+    #[cfg(unix)]
     set_mode(&pub_key, 0o640)?;
     Ok(pub_key)
 }
@@ -577,10 +577,14 @@ fn flag_off_bef6865_parity() -> TestResult {
     let acme = base.join("acme");
     for d in [&certs, &docroot, &bad_store, &acme] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
-    set_mode(&bad_store, 0o777)?;
-    set_mode(&acme, 0o700)?;
+    #[cfg(unix)]
+    {
+        set_mode(&bad_store, 0o777)?;
+        set_mode(&acme, 0o700)?;
+    }
 
     let (cert, key) = gen_dev_cert(&bin, &certs, "pub.example,miss.example")?;
     let pub_key = write_pubkey(&certs)?;
@@ -926,8 +930,10 @@ fn non_linux_trusted_paths_with_storage_unchanged() -> TestResult {
     let bad_store = base.join("store_bad");
     for d in [&certs, &docroot, &bad_store] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
+    #[cfg(unix)]
     set_mode(&bad_store, 0o777)?;
     let (cert, key) = gen_dev_cert(&bin, &certs, "pub.example")?;
     let pub_key = write_pubkey(&certs)?;

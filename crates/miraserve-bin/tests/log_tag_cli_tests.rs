@@ -429,21 +429,16 @@ fn check_invalid_log_tag_json_diagnostic_omits_raw_tag_and_host() -> TestResult 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn keyd_storage_skip_reason() -> Option<&'static str> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        if rustix::process::geteuid().is_root() {
-            Some("running as root (euid 0)")
-        } else {
-            None
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Some("keyd storage enforcement is unsupported on this platform")
+    if rustix::process::geteuid().is_root() {
+        Some("running as root (euid 0)")
+    } else {
+        None
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_keyd_config_slot(label: &str, out: &Output) -> TestResult {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     assert!(
@@ -515,6 +510,7 @@ fn keyd_and_service_generate_accept_tagged_config_unchanged() -> TestResult {
         .args(["service", "generate", "--target", "systemd", "--config"])
         .arg(&cfg_path)
         .output()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keyd_u = if keyd_storage_skip_reason().is_none() {
         Some(
             Command::new(&bin)
@@ -531,6 +527,7 @@ fn keyd_and_service_generate_accept_tagged_config_unchanged() -> TestResult {
         .args(["service", "generate", "--target", "systemd", "--config"])
         .arg(&cfg_path)
         .output()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keyd_t = if let Some(reason) = keyd_storage_skip_reason() {
         eprintln!("not run on this host: {reason}");
         None
@@ -542,6 +539,8 @@ fn keyd_and_service_generate_accept_tagged_config_unchanged() -> TestResult {
                 .output()?,
         )
     };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    eprintln!("not run on this host: keyd storage enforcement is unsupported on this platform");
 
     assert!(svc_u.status.success());
     assert!(svc_t.status.success());
@@ -558,6 +557,7 @@ fn keyd_and_service_generate_accept_tagged_config_unchanged() -> TestResult {
     assert_eq!(svc_u.stdout, svc_t.stdout);
     assert_eq!(svc_u.stderr, svc_t.stderr);
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let (Some(ku), Some(kt)) = (keyd_u, keyd_t) {
         assert_keyd_config_slot("untagged keyd", &ku)?;
         assert_keyd_config_slot("tagged keyd", &kt)?;

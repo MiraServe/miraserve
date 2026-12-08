@@ -153,11 +153,6 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
 fn generate_dev_cert(
     dir: &Path,
     host: &str,
@@ -166,8 +161,11 @@ fn generate_dev_cert(
     let key_dir = dir.join("keys");
     fs::create_dir_all(&cert_dir)?;
     fs::create_dir_all(&key_dir)?;
-    set_mode(&cert_dir, 0o750)?;
-    set_mode(&key_dir, 0o700)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert_dir, 0o750)?;
+        set_mode(&key_dir, 0o700)?;
+    }
     let cert = cert_dir.join("server.crt");
     let key = key_dir.join("server.key");
     let out = Command::new(miraserve_bin())
@@ -181,8 +179,11 @@ fn generate_dev_cert(
         "cert generate-dev failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    set_mode(&cert, 0o640)?;
-    set_mode(&key, 0o600)?;
+    #[cfg(unix)]
+    {
+        set_mode(&cert, 0o640)?;
+        set_mode(&key, 0o600)?;
+    }
     Ok((cert, key))
 }
 
@@ -1834,6 +1835,7 @@ fn shared_config_keyd_publish_deploy_and_service_generate() -> TestResult {
     let pub_keys = tmp.path.join("pub_keys");
     for d in [&www, &pub_store, &bundle_src, &pub_keys] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
     fs::write(www.join("index.html"), b"ok")?;

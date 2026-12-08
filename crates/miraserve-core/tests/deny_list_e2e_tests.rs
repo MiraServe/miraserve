@@ -166,6 +166,7 @@ impl TempDir {
             SEQ.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir_all(&path)?;
+        #[cfg(unix)]
         set_mode(&path, 0o750)?;
         Ok(Self { path })
     }
@@ -174,9 +175,11 @@ impl TempDir {
         let p = self.path.join(rel);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
             set_mode(parent, 0o750)?;
         }
         fs::write(&p, bytes)?;
+        #[cfg(unix)]
         set_mode(&p, 0o640)?;
         Ok(p)
     }
@@ -192,11 +195,6 @@ impl Drop for TempDir {
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn kdl_escape_path(path: &Path) -> String {
@@ -362,6 +360,7 @@ fn live_h2_h3_and_plain_http_serve_block_listed_clients_before_backend() -> Test
         let dir = TempDir::new("proto25")?;
         let www = dir.path.join("www");
         fs::create_dir_all(&www)?;
+        #[cfg(unix)]
         set_mode(&www, 0o750)?;
         let list = dir.write_file("lists/block.txt", b"203.0.113.55\n")?;
         let (backend_port, backend_hits, backend_task) = spawn_counting_backend().await?;
@@ -740,6 +739,7 @@ fn all_deny_causes_and_scheme_tag_matrix_match_across_direct_file_and_tracing_si
         let dir = TempDir::new("sink29")?;
         let www = dir.path.join("www");
         fs::create_dir_all(&www)?;
+        #[cfg(unix)]
         set_mode(&www, 0o750)?;
         dir.write_file("www/ok.txt", b"ok\n")?;
         dir.write_file("www/dir/index.php", b"<?php echo 1;")?;
@@ -1233,6 +1233,7 @@ fn startup_and_reload_reject_4097_distinct_path_keys_with_e319_before_grants() -
         let dir = TempDir::new("cap4097")?;
         let www = dir.path.join("www");
         fs::create_dir_all(&www)?;
+        #[cfg(unix)]
         set_mode(&www, 0o750)?;
         let root_escaped = kdl_escape_path(&www);
 

@@ -6,7 +6,9 @@ mod common;
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +55,7 @@ impl TestDir {
         let path = base.join(format!("ms-dl-rt-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)?;
+        #[cfg(unix)]
         set_mode(&path, 0o750)?;
         Ok(Self { path })
     }
@@ -61,9 +64,11 @@ impl TestDir {
         let p = self.path.join(rel);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
             set_mode(parent, 0o750)?;
         }
         fs::write(&p, bytes)?;
+        #[cfg(unix)]
         set_mode(&p, 0o640)?;
         Ok(p)
     }
@@ -79,11 +84,6 @@ impl Drop for TestDir {
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -215,6 +215,7 @@ async fn enforcement_order_exempt_empty_lists_headers_and_metric() -> TestResult
     let dir = TestDir::new("order")?;
     let root = dir.path.join("www");
     fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     set_mode(&root, 0o750)?;
     dir.write_file("www/index.html", b"hello-site\n")?;
     let custom_403 = dir.write_file("www/custom403.html", b"CUSTOM_403_SHOULD_NOT_SHOW\n")?;
@@ -433,6 +434,7 @@ async fn unknown_client_k1_and_http3_migration_421() -> TestResult {
     let dir = TestDir::new("k1")?;
     let root = dir.path.join("www");
     fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     set_mode(&root, 0o750)?;
     dir.write_file("www/index.html", b"ok\n")?;
     let list = dir.write_file("lists/block.txt", b"203.0.113.99\n")?;
@@ -624,6 +626,7 @@ async fn redirect_branch_welcome_hostless_http10_and_peerless_api() -> TestResul
     let dir = TestDir::new("redir-welcome")?;
     let root = dir.path.join("www");
     fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     set_mode(&root, 0o750)?;
     dir.write_file("www/index.html", b"ok\n")?;
     let list = dir.write_file("lists/block.txt", b"203.0.113.5\n")?;
@@ -1050,6 +1053,7 @@ async fn acme_exemption_built_in_two_hosts_and_site_routes_a3_a14() -> TestResul
     let try_root = dir.path.join("site_try");
     for d in [&webroot, &first_root, &proxy_root, &try_root] {
         fs::create_dir_all(d)?;
+        #[cfg(unix)]
         set_mode(d, 0o750)?;
     }
 
@@ -1066,6 +1070,7 @@ async fn acme_exemption_built_in_two_hosts_and_site_routes_a3_a14() -> TestResul
     )?;
     // A directory inside the challenge route so Static emits a 301 redirect (leaving single-segment token).
     fs::create_dir_all(first_root.join(".well-known/acme-challenge/dir_tok"))?;
+    #[cfg(unix)]
     set_mode(
         &first_root.join(".well-known/acme-challenge/dir_tok"),
         0o750,
@@ -1370,6 +1375,7 @@ async fn all_six_deny_values_a6_client_ip_rewrites_cached_and_snapshot_reload() 
     let dir = TestDir::new("six-values")?;
     let root = dir.path.join("www");
     fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     set_mode(&root, 0o750)?;
     dir.write_file("www/ok.txt", b"ok\n")?;
     dir.write_file("www/target.txt", b"target\n")?;
@@ -1841,8 +1847,11 @@ async fn acme_deferred_check_error_pages_304_and_ai_publish_pre_route() -> TestR
     let pub_dir = dir.path.join("pub");
     fs::create_dir_all(&www)?;
     fs::create_dir_all(&pub_dir)?;
-    set_mode(&www, 0o750)?;
-    set_mode(&pub_dir, 0o750)?;
+    #[cfg(unix)]
+    {
+        set_mode(&www, 0o750)?;
+        set_mode(&pub_dir, 0o750)?;
+    }
 
     dir.write_file(
         "www/.well-known/acme-challenge/present_tok",
@@ -2183,6 +2192,7 @@ async fn held_request_across_reload_commit_uses_deciding_generation_cause_and_st
     let dir = TestDir::new("hold-reload")?;
     let root = dir.path.join("www");
     fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     set_mode(&root, 0o750)?;
     dir.write_file("www/index.html", b"hello\n")?;
     let list_gen1 = dir.write_file("lists/gen1.txt", b"203.0.113.10\n")?;
@@ -2516,6 +2526,7 @@ async fn acme_deferred_check_consumed_before_access_basic_auth_and_rewrite_expan
     let dir = TestDir::new("acme-term")?;
     let www = dir.path.join("www");
     fs::create_dir_all(&www)?;
+    #[cfg(unix)]
     set_mode(&www, 0o750)?;
     let list = dir.write_file("lists/block.txt", b"203.0.113.88\n")?;
     let users_file = dir.write_file(
@@ -2732,6 +2743,7 @@ async fn acme_deferred_rate_limit_chooses_final_reason_before_metrics_on_both_di
     let dir = TestDir::new("acme-rl-metric")?;
     let www = dir.path.join("www");
     fs::create_dir_all(&www)?;
+    #[cfg(unix)]
     set_mode(&www, 0o750)?;
     dir.write_file(
         "www/.well-known/acme-challenge/present_tok",
