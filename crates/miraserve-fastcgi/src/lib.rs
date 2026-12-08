@@ -827,7 +827,7 @@ fn build_cgi_params(
         params.push(("REQUEST_SCHEME".to_owned(), "http".to_owned()));
     }
 
-    // Skip `Proxy`, `Content-Type`, `Content-Length`, and names containing an underscore when
+    // Skip `Proxy`, `Content-Type`, `Content-Length`, and names containing `_` or `.` when
     // constructing CGI `HTTP_*` parameters.
     // Join duplicate header values (`; ` for Cookie per RFC 6265/9114, `, ` for others).
     let mut saw_http_host = false;
@@ -837,6 +837,7 @@ fn build_cgi_params(
             || lower == "content-type"
             || lower == "content-length"
             || lower.contains('_')
+            || lower.contains('.')
         {
             continue;
         }
@@ -1252,6 +1253,89 @@ mod exchange_tests {
                 None => assert!(matches!(ended, Err(FastCgiError::Protocol(_)))),
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod params_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::path::Path;
+
+    use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+    use http::{HeaderMap, Method, Version};
+
+    use super::{FastCgiRequest, build_cgi_params};
+
+    #[test]
+    fn cgi_params_skip_dotted_and_underscored_header_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.test"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("999"));
+        headers.insert(
+            HeaderName::from_bytes(b"Proxy")?,
+            HeaderValue::from_static("http://proxy.invalid:8080"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"Example.Name")?,
+            HeaderValue::from_static("dot-value"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"CF.Connecting.IP")?,
+            HeaderValue::from_static("203.0.113.30"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"X.Forwarded.For")?,
+            HeaderValue::from_static("203.0.113.31"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"Example_Name")?,
+            HeaderValue::from_static("underscore-value"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"X-App-Trace")?,
+            HeaderValue::from_static("keep-me"),
+        );
+
+        let req = FastCgiRequest {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            script_name: "/index.php",
+            path_info: "",
+            request_uri: "/index.php",
+            query_string: "",
+            server_name: "app.example.test",
+            server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            server_port: 8443,
+            client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+            remote_port: Some(54321),
+            is_https: true,
+            headers: &headers,
+            body: b"abc",
+        };
+
+        let params = build_cgi_params(&req, Path::new("/var/www/site"), "/var/www/site/index.php");
+        let mut http_params: Vec<(&str, &str)> = params
+            .iter()
+            .filter(|(k, _)| k.starts_with("HTTP_"))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        http_params.sort_unstable();
+
+        assert_eq!(
+            http_params,
+            vec![
+                ("HTTP_HOST", "app.example.test"),
+                ("HTTP_X_APP_TRACE", "keep-me"),
+            ]
+        );
+        assert!(
+            params
+                .iter()
+                .all(|(k, _)| !k.contains('.') && k != "HTTP_PROXY")
+        );
         Ok(())
     }
 }

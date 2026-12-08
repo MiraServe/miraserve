@@ -8945,6 +8945,21 @@ fn headless(resp: Response<Bytes>) -> Response<PipeRespBody> {
     Response::from_parts(head, PipeRespBody::Empty)
 }
 
+/// Additional client-address headers removed on FastCGI routes for untrusted peers.
+const FASTCGI_UNTRUSTED_CLIENT_ADDRESS_HEADERS: &[&str] = &[
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "true-client-ip",
+    "client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "fastly-client-ip",
+    "x-sucuri-clientip",
+    "x-forwarded",
+    "forwarded-for",
+];
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn execute_fastcgi(
     client: &FastCgiClient,
@@ -8962,9 +8977,10 @@ async fn execute_fastcgi(
 ) -> Response<PipeRespBody> {
     strip_consumed_credentials(&mut req);
     let (mut parts, mut body) = req.into_parts();
-    // Remove `Forwarded`. For untrusted peers also remove `X-Real-IP` and the `X-Forwarded-For`,
-    // `-Proto`, `-Host`, and `-Port` headers. For trusted peers with an effective client IP, set
-    // `X-Real-IP` to that address.
+    // Remove `Forwarded`. For untrusted peers also remove `X-Real-IP`, the `X-Forwarded-For`,
+    // `-Proto`, `-Host`, and `-Port` headers, and the additional client-address headers in
+    // `FASTCGI_UNTRUSTED_CLIENT_ADDRESS_HEADERS`. For trusted peers with an effective client IP,
+    // set `X-Real-IP` to that address while leaving those additional headers unchanged.
     parts.headers.remove("forwarded");
     if !is_trusted_peer {
         parts.headers.remove("x-forwarded-for");
@@ -8972,6 +8988,9 @@ async fn execute_fastcgi(
         parts.headers.remove("x-forwarded-proto");
         parts.headers.remove("x-forwarded-host");
         parts.headers.remove("x-forwarded-port");
+        for &name in FASTCGI_UNTRUSTED_CLIENT_ADDRESS_HEADERS {
+            parts.headers.remove(name);
+        }
     } else if let Some(ip) = effective_client_ip
         && let Ok(val) = HeaderValue::from_str(&ip.to_string())
     {

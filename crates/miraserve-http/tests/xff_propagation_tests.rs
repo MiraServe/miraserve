@@ -4,8 +4,9 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,10 +22,12 @@ use miraserve_config::parse_kdl;
 use miraserve_fastcgi::protocol::{
     EndRequestBody, RecordType, decode_params, read_record, write_record, write_stream_records,
 };
-use miraserve_http::{HttpEngine, RequestContext, empty_http_body, full_http_body};
+use miraserve_http::{HttpBody, HttpEngine, RequestContext, empty_http_body, full_http_body};
 use miraserve_tls::AcmeChallengeStore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -251,6 +254,488 @@ site "app.example.test" {{
     fcgi_task.abort();
     mcp_task.abort();
     let _ = std::fs::remove_dir_all(&root_dir);
+    Ok(())
+}
+
+/// `(lowercase, mixed_case_1, mixed_case_2, fastcgi_param, value)` for each additional
+/// client-address header removed on FastCGI routes for untrusted peers.
+const EXTRA_CLIENT_ADDRESS_HEADERS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "cf-connecting-ip",
+        "CF-Connecting-IP",
+        "Cf-CoNnEcTiNg-Ip",
+        "HTTP_CF_CONNECTING_IP",
+        "203.0.113.10",
+    ),
+    (
+        "cf-connecting-ipv6",
+        "CF-Connecting-IPv6",
+        "cf-CONNECTING-ipv6",
+        "HTTP_CF_CONNECTING_IPV6",
+        "2001:db8::10",
+    ),
+    (
+        "true-client-ip",
+        "True-Client-IP",
+        "TRUE-client-ip",
+        "HTTP_TRUE_CLIENT_IP",
+        "203.0.113.12",
+    ),
+    (
+        "client-ip",
+        "Client-IP",
+        "cLiEnT-iP",
+        "HTTP_CLIENT_IP",
+        "203.0.113.13",
+    ),
+    (
+        "x-client-ip",
+        "X-Client-IP",
+        "x-CLIENT-ip",
+        "HTTP_X_CLIENT_IP",
+        "203.0.113.14",
+    ),
+    (
+        "x-cluster-client-ip",
+        "X-Cluster-Client-IP",
+        "X-cluster-CLIENT-ip",
+        "HTTP_X_CLUSTER_CLIENT_IP",
+        "203.0.113.15",
+    ),
+    (
+        "x-original-forwarded-for",
+        "X-Original-Forwarded-For",
+        "x-ORIGINAL-forwarded-FOR",
+        "HTTP_X_ORIGINAL_FORWARDED_FOR",
+        "203.0.113.16",
+    ),
+    (
+        "fastly-client-ip",
+        "Fastly-Client-IP",
+        "FASTLY-client-IP",
+        "HTTP_FASTLY_CLIENT_IP",
+        "203.0.113.17",
+    ),
+    (
+        "x-sucuri-clientip",
+        "X-Sucuri-ClientIP",
+        "x-SUCURI-clientip",
+        "HTTP_X_SUCURI_CLIENTIP",
+        "203.0.113.23",
+    ),
+    (
+        "x-forwarded",
+        "X-Forwarded",
+        "x-FoRwArDeD",
+        "HTTP_X_FORWARDED",
+        "for=203.0.113.18",
+    ),
+    (
+        "forwarded-for",
+        "Forwarded-For",
+        "FORWARDED-for",
+        "HTTP_FORWARDED_FOR",
+        "203.0.113.19",
+    ),
+];
+
+async fn serve_recording_fastcgi<S>(
+    mut stream: S,
+    recorded: mpsc::UnboundedSender<Vec<(String, String)>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut raw_params = Vec::new();
+    let req_id;
+    loop {
+        let rec = read_record(&mut stream).await?;
+        match rec.record_type {
+            RecordType::Params if !rec.content.is_empty() => {
+                raw_params.extend_from_slice(&rec.content);
+            }
+            RecordType::Stdin if rec.content.is_empty() => {
+                req_id = rec.request_id;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let params = decode_params(&raw_params)?;
+    let _ = recorded.send(params);
+    write_stream_records(
+        &mut stream,
+        RecordType::Stdout,
+        req_id,
+        b"Content-Type: text/plain\r\n\r\nok",
+        true,
+    )
+    .await?;
+    let end = EndRequestBody {
+        app_status: 0,
+        protocol_status: 0,
+    }
+    .encode();
+    write_record(&mut stream, RecordType::EndRequest, req_id, &end).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+struct RecordingFastCgiHarness {
+    engine: HttpEngine,
+    params_rx: mpsc::UnboundedReceiver<Vec<(String, String)>>,
+    fcgi_task: JoinHandle<()>,
+    root_dir: PathBuf,
+}
+
+impl RecordingFastCgiHarness {
+    async fn start(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let fcgi_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let fcgi_addr = fcgi_listener.local_addr()?;
+        let (params_tx, params_rx) = mpsc::unbounded_channel();
+        let fcgi_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = fcgi_listener.accept().await {
+                let tx = params_tx.clone();
+                tokio::spawn(async move {
+                    let _ = serve_recording_fastcgi(stream, tx).await;
+                });
+            }
+        });
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let pid = std::process::id();
+        let root_dir = std::env::temp_dir().join(format!("miraserve-fcgi-{tag}-{pid}-{stamp}"));
+        std::fs::create_dir_all(&root_dir)?;
+        std::fs::write(root_dir.join("index.php"), "<?php echo 'ok'; ?>")?;
+
+        let kdl = format!(
+            r#"
+server {{
+    listen "127.0.0.1:8443"
+    tls {{ cert "/etc/miraserve/certs/a.crt"; key "/etc/miraserve/certs/a.key"; }}
+    limits {{
+        trusted-proxies "127.0.0.1/32"
+    }}
+}}
+site "app.example.test" {{
+    root "{}"
+    route "*.php" {{
+        fastcgi-pass "tcp://127.0.0.1:{}"
+    }}
+}}
+"#,
+            common::kdl_path(&root_dir),
+            fcgi_addr.port(),
+        );
+        let (cfg, _) = parse_kdl("fcgi-client-headers.kdl", &kdl)?;
+        let engine =
+            HttpEngine::from_config(&cfg, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
+
+        Ok(Self {
+            engine,
+            params_rx,
+            fcgi_task,
+            root_dir,
+        })
+    }
+
+    async fn send_and_capture(
+        &mut self,
+        req: Request<HttpBody>,
+        ctx: &RequestContext,
+    ) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+        let resp = self.engine.handle_request(req, ctx).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
+        assert_eq!(body, "ok");
+
+        let raw_params = self
+            .params_rx
+            .recv()
+            .await
+            .ok_or("mock FastCGI server did not record request params")?;
+        let mut params = BTreeMap::new();
+        for (k, v) in raw_params {
+            let prev = params.insert(k.clone(), v);
+            assert_eq!(prev, None, "duplicate FastCGI param key: {k}");
+        }
+        Ok(params)
+    }
+}
+
+impl Drop for RecordingFastCgiHarness {
+    fn drop(&mut self) {
+        self.fcgi_task.abort();
+        let _ = std::fs::remove_dir_all(&self.root_dir);
+    }
+}
+
+/// An untrusted peer's client-address and forwarding headers (including mixed case and duplicate
+/// values) are removed before FastCGI dispatch while `REMOTE_ADDR` stays the socket peer address.
+#[tokio::test]
+async fn fastcgi_untrusted_peer_removes_client_address_headers() -> TestResult {
+    let mut harness = RecordingFastCgiHarness::start("untrusted").await?;
+    let untrusted_ctx = RequestContext {
+        client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+        remote_port: Some(54322),
+        server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        server_port: 8443,
+        is_https: true,
+        tls: None,
+    };
+
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri("/index.php")
+        .header(HOST, "app.example.test")
+        .header("Forwarded", "for=203.0.113.20")
+        .header("forwarded", "for=203.0.113.120")
+        .header("X-Real-IP", "203.0.113.21")
+        .header("x-real-ip", "203.0.113.121")
+        .header("X-Forwarded-For", "203.0.113.22")
+        .header("x-forwarded-for", "203.0.113.122")
+        .header("X-Forwarded-Proto", "http")
+        .header("x-forwarded-proto", "https")
+        .header("X-Forwarded-Host", "other.example.test")
+        .header("x-forwarded-host", "second.example.test")
+        .header("X-Forwarded-Port", "8080")
+        .header("x-forwarded-port", "8443")
+        .header("X-App-Trace", "keep-me");
+
+    for &(_, mixed_1, mixed_2, _, val) in EXTRA_CLIENT_ADDRESS_HEADERS {
+        builder = builder
+            .header(mixed_1, val)
+            .header(mixed_2, format!("{val}-dup"));
+    }
+
+    let req = builder.body(empty_http_body())?;
+    for &(lower, _, _, _, _) in EXTRA_CLIENT_ADDRESS_HEADERS {
+        assert_eq!(
+            req.headers().get_all(lower).iter().count(),
+            2,
+            "test request must carry duplicate values for {lower}"
+        );
+    }
+
+    let params = harness.send_and_capture(req, &untrusted_ctx).await?;
+    assert_eq!(
+        params.get("REMOTE_ADDR").map(String::as_str),
+        Some("198.51.100.9")
+    );
+    assert_eq!(
+        params.get("HTTP_X_APP_TRACE").map(String::as_str),
+        Some("keep-me")
+    );
+
+    for &(_, _, _, param_name, _) in EXTRA_CLIENT_ADDRESS_HEADERS {
+        assert_eq!(
+            params.get(param_name).map(String::as_str),
+            None,
+            "untrusted FastCGI request must omit {param_name}"
+        );
+    }
+
+    for param_name in [
+        "HTTP_FORWARDED",
+        "HTTP_X_REAL_IP",
+        "HTTP_X_FORWARDED_FOR",
+        "HTTP_X_FORWARDED_PROTO",
+        "HTTP_X_FORWARDED_HOST",
+        "HTTP_X_FORWARDED_PORT",
+    ] {
+        assert_eq!(
+            params.get(param_name).map(String::as_str),
+            None,
+            "untrusted FastCGI request must omit {param_name}"
+        );
+    }
+
+    Ok(())
+}
+
+/// A trusted proxy's additional client-address headers reach FastCGI unchanged while `Forwarded`
+/// is still removed, `REMOTE_ADDR` uses the effective client IP, and `X-Real-IP` is set to it.
+#[tokio::test]
+async fn fastcgi_trusted_peer_passes_client_address_headers_unchanged() -> TestResult {
+    let mut harness = RecordingFastCgiHarness::start("trusted").await?;
+    let trusted_ctx = RequestContext {
+        client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        remote_port: Some(54321),
+        server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        server_port: 8443,
+        is_https: true,
+        tls: None,
+    };
+
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri("/index.php")
+        .header(HOST, "app.example.test")
+        .header("Forwarded", "for=203.0.113.20")
+        .header("X-Real-IP", "198.51.100.77")
+        .header("X-Forwarded-For", "203.0.113.88")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "edge.example.test")
+        .header("X-Forwarded-Port", "443")
+        .header("X-App-Trace", "keep-me");
+
+    for &(_, mixed_1, _, _, val) in EXTRA_CLIENT_ADDRESS_HEADERS {
+        builder = builder.header(mixed_1, val);
+    }
+
+    let req = builder.body(empty_http_body())?;
+    let params = harness.send_and_capture(req, &trusted_ctx).await?;
+
+    assert_eq!(
+        params.get("REMOTE_ADDR").map(String::as_str),
+        Some("203.0.113.88")
+    );
+    assert_eq!(
+        params.get("HTTP_X_REAL_IP").map(String::as_str),
+        Some("203.0.113.88")
+    );
+    assert_eq!(
+        params.get("HTTP_X_FORWARDED_FOR").map(String::as_str),
+        Some("203.0.113.88")
+    );
+    assert_eq!(
+        params.get("HTTP_X_FORWARDED_PROTO").map(String::as_str),
+        Some("https")
+    );
+    assert_eq!(
+        params.get("HTTP_X_FORWARDED_HOST").map(String::as_str),
+        Some("edge.example.test")
+    );
+    assert_eq!(
+        params.get("HTTP_X_FORWARDED_PORT").map(String::as_str),
+        Some("443")
+    );
+    assert_eq!(
+        params.get("HTTP_FORWARDED").map(String::as_str),
+        None,
+        "Forwarded must still be removed for trusted peers"
+    );
+    assert_eq!(
+        params.get("HTTP_X_APP_TRACE").map(String::as_str),
+        Some("keep-me")
+    );
+
+    for &(_, _, _, param_name, expected_val) in EXTRA_CLIENT_ADDRESS_HEADERS {
+        assert_eq!(
+            params.get(param_name).map(String::as_str),
+            Some(expected_val),
+            "trusted FastCGI request must pass {param_name} unchanged"
+        );
+    }
+
+    Ok(())
+}
+
+/// Request headers whose names contain `.` produce no FastCGI `HTTP_*` parameters for either
+/// untrusted or trusted peers.
+#[tokio::test]
+async fn fastcgi_dotted_header_names_produce_no_http_params_for_trusted_or_untrusted_peers()
+-> TestResult {
+    let mut harness = RecordingFastCgiHarness::start("dotted").await?;
+
+    let untrusted_ctx = RequestContext {
+        client_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+        remote_port: Some(54322),
+        server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        server_port: 8443,
+        is_https: true,
+        tls: None,
+    };
+    let trusted_ctx = RequestContext {
+        client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        remote_port: Some(54321),
+        server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        server_port: 8443,
+        is_https: true,
+        tls: None,
+    };
+
+    let build_dotted_request = |with_xff: Option<&str>| -> Result<Request<HttpBody>, http::Error> {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri("/index.php")
+            .header(HOST, "app.example.test")
+            .header("Example.Name", "dot-value")
+            .header("CF.Connecting.IP", "203.0.113.30")
+            .header("X.Forwarded.For", "203.0.113.31")
+            .header("X-App-Trace", "keep-me");
+        if let Some(xff) = with_xff {
+            builder = builder.header("X-Forwarded-For", xff);
+        }
+        builder.body(empty_http_body())
+    };
+
+    let untrusted_params = harness
+        .send_and_capture(build_dotted_request(None)?, &untrusted_ctx)
+        .await?;
+    assert_eq!(
+        untrusted_params.get("REMOTE_ADDR").map(String::as_str),
+        Some("198.51.100.9")
+    );
+    let untrusted_http_params: Vec<(&str, &str)> = untrusted_params
+        .iter()
+        .filter(|(k, _)| k.starts_with("HTTP_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        untrusted_http_params,
+        vec![
+            ("HTTP_HOST", "app.example.test"),
+            ("HTTP_X_APP_TRACE", "keep-me"),
+        ]
+    );
+    assert!(untrusted_params.keys().all(|k| !k.contains('.')));
+
+    let trusted_params = harness
+        .send_and_capture(build_dotted_request(None)?, &trusted_ctx)
+        .await?;
+    assert_eq!(
+        trusted_params.get("REMOTE_ADDR").map(String::as_str),
+        Some("127.0.0.1")
+    );
+    let trusted_http_params: Vec<(&str, &str)> = trusted_params
+        .iter()
+        .filter(|(k, _)| k.starts_with("HTTP_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        trusted_http_params,
+        vec![
+            ("HTTP_HOST", "app.example.test"),
+            ("HTTP_X_APP_TRACE", "keep-me"),
+            ("HTTP_X_REAL_IP", "127.0.0.1"),
+        ]
+    );
+    assert!(trusted_params.keys().all(|k| !k.contains('.')));
+
+    let trusted_xff_params = harness
+        .send_and_capture(build_dotted_request(Some("203.0.113.88"))?, &trusted_ctx)
+        .await?;
+    assert_eq!(
+        trusted_xff_params.get("REMOTE_ADDR").map(String::as_str),
+        Some("203.0.113.88")
+    );
+    let trusted_xff_http_params: Vec<(&str, &str)> = trusted_xff_params
+        .iter()
+        .filter(|(k, _)| k.starts_with("HTTP_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        trusted_xff_http_params,
+        vec![
+            ("HTTP_HOST", "app.example.test"),
+            ("HTTP_X_APP_TRACE", "keep-me"),
+            ("HTTP_X_FORWARDED_FOR", "203.0.113.88"),
+            ("HTTP_X_REAL_IP", "203.0.113.88"),
+        ]
+    );
+    assert!(trusted_xff_params.keys().all(|k| !k.contains('.')));
+
     Ok(())
 }
 
