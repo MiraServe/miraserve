@@ -598,6 +598,24 @@ impl WasmPluginRuntime {
             )
             .map_err(|err| WasmError::Compile(err.to_string()))?;
 
+        #[cfg(feature = "test-hooks")]
+        linker
+            .func_wrap_async(
+                "miraserve_test",
+                "rendezvous",
+                |caller: Caller<'_, CoreHostState>, (): ()| {
+                    let gate = active_wasm_rendezvous(&caller.data().request_path);
+                    let fut: Box<dyn Future<Output = i32> + Send> = Box::new(async move {
+                        match gate {
+                            Some(gate) if gate.arrive().await => 1_i32,
+                            _ => 0_i32,
+                        }
+                    });
+                    fut
+                },
+            )
+            .map_err(|err| WasmError::Compile(err.to_string()))?;
+
         let instance = linker
             .instantiate_async(&mut store, module)
             .await
@@ -944,4 +962,143 @@ fn classify_wasmtime_error(
         };
     }
     WasmError::Trap(msg)
+}
+
+#[cfg(feature = "test-hooks")]
+struct WasmRendezvousState {
+    path_prefix: Vec<u8>,
+    target: usize,
+    timeout: Duration,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+    reached: AtomicBool,
+    cancelled: AtomicBool,
+    all_arrived: tokio::sync::Notify,
+}
+
+#[cfg(feature = "test-hooks")]
+impl WasmRendezvousState {
+    async fn arrive(&self) -> bool {
+        struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+
+        let notified = self.all_arrived.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _in_flight = InFlightGuard(&self.in_flight);
+        self.peak_in_flight.fetch_max(now, Ordering::AcqRel);
+
+        if now >= self.target && !self.cancelled.load(Ordering::Acquire) {
+            self.reached.store(true, Ordering::Release);
+            self.all_arrived.notify_waiters();
+            return true;
+        }
+        if self.reached.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if tokio::time::timeout(self.timeout, notified).await.is_err() {
+            return false;
+        }
+        self.reached.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static TEST_WASM_RENDEZVOUS_GATE: std::sync::Mutex<Option<Arc<WasmRendezvousState>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-hooks")]
+fn active_wasm_rendezvous(path: &[u8]) -> Option<Arc<WasmRendezvousState>> {
+    TEST_WASM_RENDEZVOUS_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|g| path.starts_with(g.path_prefix.as_slice()))
+        .map(Arc::clone)
+}
+
+/// Integration-test RAII guard synchronizing WASM guests inside `miraserve_test.rendezvous` until
+/// `target` guests are executing concurrently (or `timeout` expires).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct TestWasmRendezvousGuard {
+    state: Arc<WasmRendezvousState>,
+    prev: Option<Arc<WasmRendezvousState>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl TestWasmRendezvousGuard {
+    /// Waits up to `wait` for `target` matching WASM guests to enter `miraserve_test.rendezvous`
+    /// concurrently. Returns `true` if the rendezvous was reached before `wait` expired, and
+    /// immediately returns `false` if `wait` elapses.
+    pub async fn wait_reached(&self, wait: Duration) -> bool {
+        let notified = self.state.all_arrived.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.state.reached.load(Ordering::Acquire) {
+            return true;
+        }
+        if tokio::time::timeout(wait, notified).await.is_err() {
+            return false;
+        }
+        self.state.reached.load(Ordering::Acquire)
+    }
+
+    /// Returns the peak number of matching WASM guests observed concurrently inside
+    /// `miraserve_test.rendezvous`.
+    #[must_use]
+    pub fn peak_in_flight(&self) -> usize {
+        self.state.peak_in_flight.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for TestWasmRendezvousGuard {
+    fn drop(&mut self) {
+        self.state.cancelled.store(true, Ordering::Release);
+        self.state.all_arrived.notify_waiters();
+        *TEST_WASM_RENDEZVOUS_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev.take();
+    }
+}
+
+/// Integration-test helper synchronizing `target` concurrent WASM guests matching `path_prefix`
+/// inside the `miraserve_test.rendezvous` host import.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[must_use]
+pub fn test_wasm_rendezvous_guard(
+    path_prefix: impl Into<String>,
+    target: usize,
+    timeout: Duration,
+) -> TestWasmRendezvousGuard {
+    let state = Arc::new(WasmRendezvousState {
+        path_prefix: path_prefix.into().into_bytes(),
+        target,
+        timeout,
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        reached: AtomicBool::new(target == 0),
+        cancelled: AtomicBool::new(false),
+        all_arrived: tokio::sync::Notify::new(),
+    });
+    let prev = TEST_WASM_RENDEZVOUS_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(Arc::clone(&state));
+    TestWasmRendezvousGuard { state, prev }
 }

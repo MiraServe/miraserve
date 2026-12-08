@@ -10,6 +10,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Enables hidden RAII rendezvous hook and `miraserve_test.rendezvous` guest import for
+# cross-crate concurrency integration tests. Disabled by default: never compiled into shipped binaries.
+test-hooks = []
+
 [dependencies]
 bytes.workspace = true
 http.workspace = true

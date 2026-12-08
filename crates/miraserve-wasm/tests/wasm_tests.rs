@@ -245,3 +245,112 @@ async fn wasm_epoch_timeout_header_hygiene_and_offset0_preservation() -> TestRes
     );
     Ok(())
 }
+
+#[cfg(not(feature = "test-hooks"))]
+#[tokio::test]
+async fn miraserve_test_import_is_rejected_without_test_hooks() -> TestResult {
+    let test_import_wat = r#"
+(module
+  (import "miraserve_test" "rendezvous" (func $rendezvous (result i32)))
+  (memory (export "memory") 1)
+  (func (export "miraserve_handle") (param i32 i32 i32 i32) (result i32)
+    (drop (call $rendezvous))
+    (i32.const 200)
+  )
+)
+"#;
+    let runtime = WasmPluginRuntime::from_bytes(
+        base_config(1024 * 1024, 500_000),
+        test_import_wat.as_bytes(),
+    )?;
+    let err = runtime
+        .execute(
+            Request::builder()
+                .uri("/sync/no-feature")
+                .body(Bytes::new())?,
+            true,
+        )
+        .await;
+    assert!(
+        err.is_err(),
+        "miraserve_test.rendezvous import must fail to instantiate without test-hooks feature"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn guest_rendezvous_proves_concurrency_and_honours_timeout() -> TestResult {
+    let rendezvous_wat = r#"
+(module
+  (import "miraserve" "set_response_body" (func $set_body (param i32 i32) (result i32)))
+  (import "miraserve_test" "rendezvous" (func $rendezvous (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "reached")
+  (data (i32.const 1040) "timeout")
+  (func (export "miraserve_handle") (param i32 i32 i32 i32) (result i32)
+    (if (i32.ne (call $rendezvous) (i32.const 1))
+      (then
+        (drop (call $set_body (i32.const 1040) (i32.const 7)))
+        (return (i32.const 504))
+      )
+    )
+    (drop (call $set_body (i32.const 1024) (i32.const 7)))
+    (i32.const 200)
+  )
+)
+"#;
+    let runtime = WasmPluginRuntime::from_bytes(
+        base_config(1024 * 1024, 500_000),
+        rendezvous_wat.as_bytes(),
+    )?;
+
+    // 1. Two concurrent guests reach the rendezvous and both observe `1`.
+    {
+        let rendezvous =
+            miraserve_wasm::test_wasm_rendezvous_guard("/sync/", 2, Duration::from_secs(5));
+        let first_req = Request::builder().uri("/sync/0").body(Bytes::new())?;
+        let second_req = Request::builder().uri("/sync/1").body(Bytes::new())?;
+        let (first_out, second_out, reached) = tokio::join!(
+            runtime.execute(first_req, true),
+            runtime.execute(second_req, true),
+            rendezvous.wait_reached(Duration::from_secs(5)),
+        );
+        assert!(
+            reached,
+            "expected two concurrent guests to reach rendezvous"
+        );
+        assert_eq!(rendezvous.peak_in_flight(), 2);
+        for res in [first_out?, second_out?] {
+            assert_eq!(res.response.status(), StatusCode::OK);
+            assert_eq!(res.response.body().as_ref(), b"reached");
+        }
+    }
+
+    // 2. A solo (serialized) guest times out waiting for a second guest, receives `0`, and
+    //    `wait_reached` immediately returns `false` on `Elapsed`.
+    {
+        let rendezvous =
+            miraserve_wasm::test_wasm_rendezvous_guard("/sync/", 2, Duration::from_millis(80));
+        let req = Request::builder().uri("/sync/solo").body(Bytes::new())?;
+        let solo = runtime.execute(req, true).await?;
+        assert_eq!(solo.response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(solo.response.body().as_ref(), b"timeout");
+        assert_eq!(rendezvous.peak_in_flight(), 1);
+        assert!(
+            !rendezvous.wait_reached(Duration::from_millis(20)).await,
+            "expired wait_reached must return false"
+        );
+    }
+
+    // 3. Without an active matching rendezvous guard, the import fails closed (`0`).
+    let no_gate = runtime
+        .execute(
+            Request::builder().uri("/sync/no-gate").body(Bytes::new())?,
+            true,
+        )
+        .await?;
+    assert_eq!(no_gate.response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(no_gate.response.body().as_ref(), b"timeout");
+    Ok(())
+}

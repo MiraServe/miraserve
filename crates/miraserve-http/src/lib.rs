@@ -89,6 +89,9 @@ pub use miraserve_static::{
     scan_precompressed_siblings_no_follow, warm_nowait_kernel_probe,
     with_nonblocking_inline_context,
 };
+#[cfg(feature = "test-h2-hooks")]
+#[doc(hidden)]
+pub use miraserve_wasm::{TestWasmRendezvousGuard, test_wasm_rendezvous_guard};
 pub use offload_queue::{
     DiagnosticLogSink, OffloadDrainOutcome, OffloadLogDrainReport,
     enqueue_offloaded_diagnostic_log, flush_offloaded_diagnostic_logs,

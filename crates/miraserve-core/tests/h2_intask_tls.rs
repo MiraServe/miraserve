@@ -1674,9 +1674,9 @@ site "compress.h2it.test" {{
     })
 }
 
-/// On one TCP + TLS HTTP/2 connection, runs `CONCURRENT` WASM plugin requests concurrently
-/// against a calibrated per-request timeout, checks executor spawn counters, and verifies
-/// cancellation and trap reporting.
+/// On one TCP + TLS HTTP/2 connection, proves `CONCURRENT` WASM plugin guests execute concurrently
+/// inside `call_async` via the `miraserve_test.rendezvous` host import, checks executor spawn
+/// counters, and verifies cancellation and trap reporting.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn h2_tls_wasm_concurrent_requests_meet_deadlines_cancel_and_trap() -> TestResult {
@@ -1686,12 +1686,52 @@ fn h2_tls_wasm_concurrent_requests_meet_deadlines_cancel_and_trap() -> TestResul
 
         let tmp = TempDir::new("wasm-deadlines")?;
         let burn_wat = tmp.path.join("burn.wat");
+        let after_cancel_wat = tmp.path.join("after_cancel.wat");
         let trap_wat = tmp.path.join("trap.wat");
         let slow_wat = tmp.path.join("slow.wat");
 
-        // 2,500,000-iteration CPU loop.
+        // Guest-level rendezvous at entry followed by a 2,500,000-iteration CPU loop.
+        // If guests are serialized (e.g. a one-permit lock around `call_async`), guest 1 times out
+        // in `miraserve_test.rendezvous`, receives `0`, and returns `504` + `"wasm-rendezvous-timeout"`.
         fs::write(
             &burn_wat,
+            r#"
+(module
+  (import "miraserve" "set_response_body" (func $set_body (param i32 i32) (result i32)))
+  (import "miraserve_test" "rendezvous" (func $rendezvous (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "wasm-deadline-ok")
+  (data (i32.const 1056) "wasm-rendezvous-timeout")
+  (func (export "miraserve_handle") (param i32 i32 i32 i32) (result i32)
+    (local $i i32)
+    (local $acc i32)
+    (if (i32.ne (call $rendezvous) (i32.const 1))
+      (then
+        (drop (call $set_body (i32.const 1056) (i32.const 23)))
+        (return (i32.const 504))
+      )
+    )
+    (local.set $i (i32.const 0))
+    (local.set $acc (i32.const 1))
+    (block $done
+      (loop $step
+        (br_if $done (i32.ge_u (local.get $i) (i32.const 2500000)))
+        (local.set $acc (i32.xor (i32.mul (local.get $acc) (i32.const 1664525)) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $step)
+      )
+    )
+    (i32.store (i32.const 2048) (local.get $acc))
+    (drop (call $set_body (i32.const 1024) (i32.const 16)))
+    (i32.const 200)
+  )
+)
+"#,
+        )?;
+        // Solo follow-up module for `/burn/after-cancel` under the 1-slot cancellation check
+        // (no multi-guest rendezvous).
+        fs::write(
+            &after_cancel_wat,
             r#"
 (module
   (import "miraserve" "set_response_body" (func $set_body (param i32 i32) (result i32)))
@@ -1752,9 +1792,8 @@ fn h2_tls_wasm_concurrent_requests_meet_deadlines_cancel_and_trap() -> TestResul
         )?;
 
         let tls_port = reserve_free_port()?;
-        let make_kdl = |burn_timeout_ms: u64| {
-            format!(
-                r#"
+        let kdl = format!(
+            r#"
 server {{
     listen "127.0.0.1:{tls_port}" protocols="h2,h1"
 }}
@@ -1762,8 +1801,11 @@ site "wasm-dl.h2it.test" {{
     rewrite {{
         rule "^/rw-slow$" to="/slow"
     }}
+    route "/burn/after-cancel" {{
+        wasm-plugin "{after_cancel}" max-memory="2MB" max-fuel=50000000 timeout="10s"
+    }}
     route "/burn/*" {{
-        wasm-plugin "{burn}" max-memory="2MB" max-fuel=50000000 timeout="{burn_timeout_ms}ms"
+        wasm-plugin "{burn}" max-memory="2MB" max-fuel=50000000 timeout="15s"
     }}
     route "/trap" {{
         wasm-plugin "{trap}" max-memory="2MB" max-fuel=1000000 timeout="2s"
@@ -1773,12 +1815,12 @@ site "wasm-dl.h2it.test" {{
     }}
 }}
 "#,
-                burn = burn_wat.to_string_lossy().replace('\\', "/"),
-                trap = trap_wat.to_string_lossy().replace('\\', "/"),
-                slow = slow_wat.to_string_lossy().replace('\\', "/"),
-            )
-        };
-        let (cfg, _) = parse_kdl("h2it-wasm-dl.kdl", &make_kdl(10_000))?;
+            after_cancel = after_cancel_wat.to_string_lossy().replace('\\', "/"),
+            burn = burn_wat.to_string_lossy().replace('\\', "/"),
+            trap = trap_wat.to_string_lossy().replace('\\', "/"),
+            slow = slow_wat.to_string_lossy().replace('\\', "/"),
+        );
+        let (cfg, _) = parse_kdl("h2it-wasm-dl.kdl", &kdl)?;
         let server = MiraServeServer::start(
             Arc::new(ConfigStore::new(cfg)),
             ServerOptions {
@@ -1797,70 +1839,66 @@ site "wasm-dl.h2it.test" {{
         let (mut sender, conn_task) =
             connect_h2_tls::<Empty<Bytes>>(https_addr, "wasm-dl.h2it.test", &tls_cfg).await?;
 
-        // Calibrate solo runtime on this machine (warmup + median of 3 solo runs).
-        let mut solo_samples = Vec::with_capacity(3);
-        for i in 0..4 {
-            let t0 = Instant::now();
-            sender.ready().await?;
-            let resp = sender
-                .send_request(
+        // Check that all `CONCURRENT` guests on one HTTP/2 connection reach `miraserve_test.rendezvous` inside `call_async`.
+        {
+            let rendezvous_wait = Duration::from_secs(10);
+            let rendezvous = miraserve_http::test_wasm_rendezvous_guard(
+                "/burn/run-",
+                CONCURRENT,
+                rendezvous_wait,
+            );
+            let (in_before, sp_before) = miraserve_http::test_h2_exec_stream_counts();
+            let inner_wasm_spawned_before = miraserve_http::test_wasm_spawned_count();
+            let mut handles = Vec::with_capacity(CONCURRENT);
+            for i in 0..CONCURRENT {
+                tokio::time::timeout(rendezvous_wait, sender.ready()).await??;
+                let fut = sender.send_request(
                     Request::builder()
-                        .uri(format!("https://wasm-dl.h2it.test/burn/cal-{i}"))
+                        .uri(format!("https://wasm-dl.h2it.test/burn/run-{i}"))
                         .body(Empty::new())?,
-                )
-                .await?;
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body = resp.into_body().collect().await?.to_bytes();
-            assert_eq!(body.as_ref(), b"wasm-deadline-ok");
-            if i > 0 {
-                solo_samples.push(u64::try_from(t0.elapsed().as_millis()).unwrap_or(50));
+                );
+                handles.push(tokio::spawn(async move {
+                    let r = fut.await?;
+                    let status = r.status();
+                    let body = r.into_body().collect().await?.to_bytes();
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
+                }));
             }
-        }
-        solo_samples.sort_unstable();
-        let solo_ms = solo_samples.get(1).copied().unwrap_or(30).max(15);
-        // Calibrate the per-request timeout as 5x solo, clamped to 120..=5_000 ms.
-        let deadline_ms = (solo_ms.saturating_mul(5)).clamp(120, 5_000);
-        server.reload_from_str("h2it-wasm-dl-tight.kdl", &make_kdl(deadline_ms))?;
-
-        let (in_before, sp_before) = miraserve_http::test_h2_exec_stream_counts();
-        let inner_wasm_spawned_before = miraserve_http::test_wasm_spawned_count();
-        let mut handles = Vec::with_capacity(CONCURRENT);
-        for i in 0..CONCURRENT {
-            sender.ready().await?;
-            let fut = sender.send_request(
-                Request::builder()
-                    .uri(format!("https://wasm-dl.h2it.test/burn/run-{i}"))
-                    .body(Empty::new())?,
+            let reached = rendezvous.wait_reached(rendezvous_wait).await;
+            assert!(
+                reached,
+                "expected {CONCURRENT} concurrent WASM guests inside miraserve_test.rendezvous within {rendezvous_wait:?} (peak observed: {})",
+                rendezvous.peak_in_flight()
             );
-            handles.push(tokio::spawn(async move {
-                let r = fut.await?;
-                let status = r.status();
-                let body = r.into_body().collect().await?.to_bytes();
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, body))
-            }));
-        }
-        for (idx, h) in handles.into_iter().enumerate() {
-            let (status, body) = tokio::time::timeout(Duration::from_secs(10), h)
-                .await??
-                .map_err(|e| e.to_string())?;
+            assert!(
+                rendezvous.peak_in_flight() >= CONCURRENT,
+                "expected peak in-flight WASM guest count >= {CONCURRENT}, got {}",
+                rendezvous.peak_in_flight()
+            );
+            for (idx, h) in handles.into_iter().enumerate() {
+                let (status, body) = tokio::time::timeout(rendezvous_wait, h)
+                    .await??
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "concurrent WASM stream {idx} failed with status {status} (body: {:?})",
+                    String::from_utf8_lossy(&body)
+                );
+                assert_eq!(body.as_ref(), b"wasm-deadline-ok");
+            }
+            let (in_after, sp_after) = miraserve_http::test_h2_exec_stream_counts();
             assert_eq!(
-                status,
-                StatusCode::OK,
-                "concurrent WASM stream {idx} missed deadline ({deadline_ms}ms, solo={solo_ms}ms)"
+                (in_after - in_before, sp_after - sp_before),
+                (0, CONCURRENT),
+                "direct WASM routes must run as spawned streams via per-request handoff"
             );
-            assert_eq!(body.as_ref(), b"wasm-deadline-ok");
+            assert_eq!(
+                miraserve_http::test_wasm_spawned_count(),
+                inner_wasm_spawned_before,
+                "direct spawned WASM streams must not double-spawn inside execute_wasm_plugin"
+            );
         }
-        let (in_after, sp_after) = miraserve_http::test_h2_exec_stream_counts();
-        assert_eq!(
-            (in_after - in_before, sp_after - sp_before),
-            (0, CONCURRENT),
-            "direct WASM routes must run as spawned streams via per-request handoff"
-        );
-        assert_eq!(
-            miraserve_http::test_wasm_spawned_count(),
-            inner_wasm_spawned_before,
-            "direct spawned WASM streams must not double-spawn inside execute_wasm_plugin"
-        );
 
         // Trap reporting must remain identical (`500 Internal Server Error`) without hurting the
         // connection.

@@ -13,7 +13,11 @@ workspace = true
 [features]
 # Enables hidden RAII override/injection hooks used by cross-crate HTTP/2 integration tests
 # (including `--release` test builds). Disabled by default: never compiled into shipped binaries.
-test-h2-hooks = ["miraserve-static/test-h2-hooks", "miraserve-proxy/test-h2-hooks"]
+test-h2-hooks = [
+    "miraserve-static/test-h2-hooks",
+    "miraserve-proxy/test-h2-hooks",
+    "miraserve-wasm/test-hooks",
+]
 
 [dependencies]
 regex.workspace = true
