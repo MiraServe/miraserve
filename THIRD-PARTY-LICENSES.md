@@ -3,7 +3,7 @@
 MiraServe is licensed under Apache-2.0 OR MIT (see `LICENSE-APACHE` and `LICENSE-MIT`). A MiraServe binary also
 includes third-party components from the inventory below, each under its own license. This file lists every
 third-party package in the workspace's locked dependency graph reachable from the `miraserve` binary package at
-version 0.1.11 (normal and build dependencies across all targets, which conservatively includes some crates that
+version 0.1.12 (normal and build dependencies across all targets, which conservatively includes some crates that
 a given build does not link), followed by the license, copyright, and notice texts those crates ship. Texts are
 reproduced verbatim and deduplicated on raw file bytes, so files that differ only in whitespace, line endings, or
 a trailing newline are printed separately; in this LF-encoded Markdown file, CRLF line endings are represented as
