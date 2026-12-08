@@ -4,6 +4,7 @@
 //! The fixtures hold the expected `check` output for this version. Run with
 //! `MIRASERVE_PARITY_BIN=/path/to/miraserve` to verify another binary byte-for-byte against the
 //! committed fixtures, or with `RECORD_V016_PARITY=1` to record fixtures from the selected binary.
+//! Recording requires a host whose `/etc/resolv.conf` does not point into `/run/systemd/resolve`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -74,6 +75,16 @@ fn host_expects_systemd_resolved_note() -> bool {
 #[cfg(not(target_os = "linux"))]
 const fn host_expects_systemd_resolved_note() -> bool {
     false
+}
+
+fn check_recording_host(record_mode: bool, host_expects_resolver_note: bool) -> TestResult {
+    if record_mode && host_expects_resolver_note {
+        return Err(
+            "recording requires a host whose /etc/resolv.conf does not point into /run/systemd/resolve"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn append_note_to_pretty_json(
@@ -557,6 +568,10 @@ fn check_output_matches_current_fixtures() -> TestResult {
     let Some(profile) = fixture_profile() else {
         return Ok(());
     };
+    let record_mode = std::env::var("RECORD_V016_PARITY").as_deref() == Ok("1");
+    let host_expects_resolver_note = host_expects_systemd_resolved_note();
+    check_recording_host(record_mode, host_expects_resolver_note)?;
+
     let bin = parity_bin();
     let repo = fs::canonicalize(repo_root())?;
     let repo_raw = repo_root();
@@ -603,13 +618,10 @@ fn check_output_matches_current_fixtures() -> TestResult {
         ("check_dump_normalized", &["check", "--dump-normalized"]),
     ];
 
-    let record_mode = std::env::var("RECORD_V016_PARITY").as_deref() == Ok("1");
     let fdir = fixture_dir(profile);
     if record_mode {
         fs::create_dir_all(&fdir)?;
     }
-
-    let host_expects_resolver_note = host_expects_systemd_resolved_note();
 
     for case in &cases {
         let mut actual_commands = BTreeMap::new();
@@ -715,6 +727,17 @@ fn systemd_resolved_parity_expected_adjustment_is_exact() -> TestResult {
     assert!(!target_inside_systemd_resolve_dir(Path::new(
         "/run/systemd/resolve"
     )));
+
+    assert!(check_recording_host(false, false).is_ok());
+    assert!(check_recording_host(false, true).is_ok());
+    assert!(check_recording_host(true, false).is_ok());
+    let record_err = check_recording_host(true, true)
+        .err()
+        .ok_or("expected recording guard error when host points into /run/systemd/resolve")?;
+    assert_eq!(
+        record_err.to_string(),
+        "recording requires a host whose /etc/resolv.conf does not point into /run/systemd/resolve"
+    );
 
     let text_ok = CommandSnapshot {
         exit_code: Some(0),

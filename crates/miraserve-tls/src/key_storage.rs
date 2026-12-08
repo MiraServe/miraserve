@@ -3765,6 +3765,29 @@ mod tests {
             Ok(out)
         }
 
+        #[cfg(target_os = "macos")]
+        fn darwin_user_temp_dir() -> std::io::Result<PathBuf> {
+            let out = std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()?;
+            if !out.status.success() {
+                return Err(std::io::Error::other(format!(
+                    "getconf DARWIN_USER_TEMP_DIR failed with status {}",
+                    out.status
+                )));
+            }
+            let text = String::from_utf8(out.stdout)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "getconf DARWIN_USER_TEMP_DIR returned empty output",
+                ));
+            }
+            Ok(PathBuf::from(trimmed))
+        }
+
         struct FixtureRoot {
             dir: PathBuf,
         }
@@ -3791,15 +3814,36 @@ mod tests {
             fn new(tag: &str) -> std::io::Result<Self> {
                 // On Linux containers `/tmp` is often overlayfs, while `/dev/shm` is tmpfs.
                 #[cfg(target_os = "linux")]
-                let base = if Path::new("/dev/shm").is_dir() {
-                    PathBuf::from("/dev/shm")
-                } else {
-                    std::env::temp_dir()
-                };
+                {
+                    let base = if Path::new("/dev/shm").is_dir() {
+                        PathBuf::from("/dev/shm")
+                    } else {
+                        std::env::temp_dir()
+                    };
+                    Self::new_in(&base, tag)
+                }
                 #[cfg(target_os = "macos")]
-                let base = std::env::temp_dir();
+                {
+                    use std::io::ErrorKind;
 
-                Self::new_in(&base, tag)
+                    let base = std::env::temp_dir();
+                    match Self::new_in(&base, tag) {
+                        Ok(root) => Ok(root),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                            ) =>
+                        {
+                            let darwin_tmp = darwin_user_temp_dir()?;
+                            if darwin_tmp.as_os_str() == base.as_os_str() {
+                                return Err(err);
+                            }
+                            Self::new_in(&darwin_tmp, tag)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
             }
 
             fn open_root_fd(&self) -> Result<OwnedFd, Box<dyn std::error::Error>> {
@@ -3841,35 +3885,43 @@ mod tests {
         }
 
         #[cfg(target_os = "macos")]
+        #[derive(Debug, PartialEq, Eq)]
+        enum MacosTempScreenRejection {
+            Skip(String),
+            PermissionDenied(String),
+        }
+
+        #[cfg(target_os = "macos")]
         fn screen_macos_temp_dir(
             base: &Path,
             require_var_prefix: bool,
-        ) -> std::io::Result<Result<(), String>> {
+        ) -> std::io::Result<Result<(), MacosTempScreenRejection>> {
+            use std::io::ErrorKind;
             use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::fs::MetadataExt as _;
 
             let euid = rustix::process::geteuid().as_raw();
             let raw = base.as_os_str().as_bytes();
             if raw.is_empty() || raw.contains(&0) {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' is not a valid path",
                     base.display()
-                )));
+                ))));
             }
             if !raw.starts_with(b"/") {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' is not absolute",
                     base.display()
-                )));
+                ))));
             }
             if require_var_prefix
                 && !raw.starts_with(b"/var/")
                 && !raw.starts_with(b"/private/var/")
             {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' is not under /var/ or /private/var/",
                     base.display()
-                )));
+                ))));
             }
             let raw_segments: Vec<&[u8]> = if raw == b"/" {
                 Vec::new()
@@ -3879,58 +3931,94 @@ mod tests {
                 rest.split(|&b| b == b'/').collect()
             };
             if raw_segments.iter().any(|seg| seg.is_empty()) {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' contains repeated path separators",
                     base.display()
-                )));
+                ))));
             }
             if raw_segments.iter().any(|seg| *seg == b"." || *seg == b"..") {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' contains relative path segments",
                     base.display()
-                )));
+                ))));
             }
 
-            let check_dir_owner_mode = |dir: &Path, md: &fs::Metadata| -> Result<(), String> {
-                if !md.is_dir() {
-                    return Err(format!(
-                        "temp dir ancestor '{}' is not a directory",
-                        dir.display()
-                    ));
-                }
-                let uid = md.uid();
-                let mode = md.mode();
-                if uid != 0 && uid != euid {
-                    return Err(format!(
-                        "temp dir ancestor '{}' owned by uid {uid} (expected 0 or {euid})",
-                        dir.display()
-                    ));
-                }
-                if (mode & 0o022) != 0 {
-                    return Err(format!(
-                        "temp dir ancestor '{}' is group/other-writable (mode {:04o})",
-                        dir.display(),
-                        mode & 0o7777
-                    ));
-                }
-                Ok(())
-            };
+            let check_dir_owner_mode =
+                |dir: &Path, md: &fs::Metadata| -> Result<(), MacosTempScreenRejection> {
+                    if !md.is_dir() {
+                        return Err(MacosTempScreenRejection::Skip(format!(
+                            "temp dir ancestor '{}' is not a directory",
+                            dir.display()
+                        )));
+                    }
+                    let uid = md.uid();
+                    let mode = md.mode();
+                    if uid != 0 && uid != euid {
+                        return Err(MacosTempScreenRejection::Skip(format!(
+                            "temp dir ancestor '{}' owned by uid {uid} (expected 0 or {euid})",
+                            dir.display()
+                        )));
+                    }
+                    if (mode & 0o022) != 0 {
+                        return Err(MacosTempScreenRejection::Skip(format!(
+                            "temp dir ancestor '{}' is group/other-writable (mode {:04o})",
+                            dir.display(),
+                            mode & 0o7777
+                        )));
+                    }
+                    Ok(())
+                };
+
+            let read_metadata =
+                |path: &Path| -> std::io::Result<Result<fs::Metadata, MacosTempScreenRejection>> {
+                    match fs::symlink_metadata(path) {
+                        Ok(md) => Ok(Ok(md)),
+                        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                            Ok(Err(MacosTempScreenRejection::PermissionDenied(format!(
+                                "temp dir ancestor '{}' is not accessible: {err}",
+                                path.display()
+                            ))))
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+
+            let read_root_link =
+                |path: &Path| -> std::io::Result<Result<PathBuf, MacosTempScreenRejection>> {
+                    match fs::read_link(path) {
+                        Ok(target) => Ok(Ok(target)),
+                        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                            Ok(Err(MacosTempScreenRejection::PermissionDenied(format!(
+                                "temp dir ancestor '{}' link is not readable: {err}",
+                                path.display()
+                            ))))
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
 
             let mut cur = PathBuf::from("/");
-            let root_md = fs::symlink_metadata(&cur)?;
+            let root_md = match read_metadata(&cur)? {
+                Ok(md) => md,
+                Err(rej) => return Ok(Err(rej)),
+            };
             if root_md.file_type().is_symlink() {
-                return Ok(Err(format!(
+                return Ok(Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir ancestor '{}' is a symlink",
                     cur.display()
-                )));
+                ))));
             }
-            if let Err(reason) = check_dir_owner_mode(&cur, &root_md) {
-                return Ok(Err(reason));
+            if let Err(rej) = check_dir_owner_mode(&cur, &root_md) {
+                return Ok(Err(rej));
             }
 
-            for seg in raw_segments {
+            let mut root_link_target: Option<&str> = None;
+            for seg in &raw_segments {
                 cur.push(OsStr::from_bytes(seg));
-                let md = fs::symlink_metadata(&cur)?;
+                let md = match read_metadata(&cur)? {
+                    Ok(md) => md,
+                    Err(rej) => return Ok(Err(rej)),
+                };
                 if md.file_type().is_symlink() {
                     let expected_target: Option<(&[u8], &str)> = if cur == Path::new("/var") {
                         Some((b"private/var", "/private/var"))
@@ -3942,31 +4030,99 @@ mod tests {
                     if let Some((target_rel, target_abs)) = expected_target
                         && md.uid() == 0
                     {
-                        let link = fs::read_link(&cur)?;
+                        let link = match read_root_link(&cur)? {
+                            Ok(link) => link,
+                            Err(rej) => return Ok(Err(rej)),
+                        };
                         if link.as_os_str().as_bytes() == target_rel {
                             for resolved in [Path::new("/private"), Path::new(target_abs)] {
-                                let rmd = fs::symlink_metadata(resolved)?;
+                                let rmd = match read_metadata(resolved)? {
+                                    Ok(rmd) => rmd,
+                                    Err(rej) => return Ok(Err(rej)),
+                                };
                                 if rmd.file_type().is_symlink() {
-                                    return Ok(Err(format!(
+                                    return Ok(Err(MacosTempScreenRejection::Skip(format!(
                                         "temp dir ancestor '{}' is a symlink",
                                         resolved.display()
-                                    )));
+                                    ))));
                                 }
-                                if let Err(reason) = check_dir_owner_mode(resolved, &rmd) {
-                                    return Ok(Err(reason));
+                                if let Err(rej) = check_dir_owner_mode(resolved, &rmd) {
+                                    return Ok(Err(rej));
                                 }
                             }
+                            root_link_target = Some(target_abs);
                             continue;
                         }
                     }
-                    return Ok(Err(format!(
+                    return Ok(Err(MacosTempScreenRejection::Skip(format!(
                         "temp dir ancestor '{}' is a symlink",
                         cur.display()
-                    )));
+                    ))));
                 }
-                if let Err(reason) = check_dir_owner_mode(&cur, &md) {
-                    return Ok(Err(reason));
+                if let Err(rej) = check_dir_owner_mode(&cur, &md) {
+                    return Ok(Err(rej));
                 }
+            }
+
+            let dir_flags_root = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let open_dir_ro =
+                |parent_fd: BorrowedFd<'_>,
+                 seg: &OsStr,
+                 flags: OFlags,
+                 display_path: &Path|
+                 -> std::io::Result<Result<OwnedFd, MacosTempScreenRejection>> {
+                    match openat(parent_fd, seg, flags, Mode::empty()) {
+                        Ok(fd) => Ok(Ok(fd)),
+                        Err(err) => {
+                            let io_err = std::io::Error::from(err);
+                            if io_err.kind() == ErrorKind::PermissionDenied {
+                                Ok(Err(MacosTempScreenRejection::PermissionDenied(format!(
+                                    "temp dir ancestor '{}' is not readable: {io_err}",
+                                    display_path.display()
+                                ))))
+                            } else {
+                                Err(io_err)
+                            }
+                        }
+                    }
+                };
+
+            let mut cur_path = PathBuf::from("/");
+            let mut cur_fd = match open_dir_ro(CWD, OsStr::new("/"), dir_flags_root, &cur_path)? {
+                Ok(fd) => fd,
+                Err(rej) => return Ok(Err(rej)),
+            };
+            for (idx, seg) in raw_segments.iter().enumerate() {
+                let seg_os = OsStr::from_bytes(seg);
+                cur_path.push(seg_os);
+                if idx == 0
+                    && let Some(target_abs) = root_link_target
+                {
+                    let private_dir_fd = match open_dir_ro(
+                        cur_fd.as_fd(),
+                        OsStr::new("private"),
+                        dir_flags,
+                        Path::new("/private"),
+                    )? {
+                        Ok(fd) => fd,
+                        Err(rej) => return Ok(Err(rej)),
+                    };
+                    cur_fd = match open_dir_ro(
+                        private_dir_fd.as_fd(),
+                        seg_os,
+                        dir_flags,
+                        Path::new(target_abs),
+                    )? {
+                        Ok(fd) => fd,
+                        Err(rej) => return Ok(Err(rej)),
+                    };
+                    continue;
+                }
+                cur_fd = match open_dir_ro(cur_fd.as_fd(), seg_os, dir_flags, &cur_path)? {
+                    Ok(fd) => fd,
+                    Err(rej) => return Ok(Err(rej)),
+                };
             }
             Ok(Ok(()))
         }
@@ -3981,9 +4137,21 @@ mod tests {
             use std::io::ErrorKind;
             use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-            let try_candidate = |base: &Path| -> Result<ScreenedMacosFixture, std::io::Error> {
-                if let Err(reason) = screen_macos_temp_dir(base, require_var_prefix)? {
-                    return Ok(ScreenedMacosFixture::Skipped(reason));
+            enum CandidateOutcome {
+                Ready(FixtureRoot),
+                Skipped(String),
+                PermissionDenied(String),
+            }
+
+            let try_candidate = |base: &Path| -> Result<CandidateOutcome, std::io::Error> {
+                match screen_macos_temp_dir(base, require_var_prefix)? {
+                    Ok(()) => {}
+                    Err(MacosTempScreenRejection::Skip(reason)) => {
+                        return Ok(CandidateOutcome::Skipped(reason));
+                    }
+                    Err(MacosTempScreenRejection::PermissionDenied(reason)) => {
+                        return Ok(CandidateOutcome::PermissionDenied(reason));
+                    }
                 }
                 let effective_base: Cow<'_, Path> = if require_var_prefix {
                     let raw = base.as_os_str().as_bytes();
@@ -3992,8 +4160,14 @@ mod tests {
                         var_bytes.extend_from_slice(b"/var/");
                         var_bytes.extend_from_slice(rest);
                         let var_path = PathBuf::from(OsString::from_vec(var_bytes));
-                        if let Err(reason) = screen_macos_temp_dir(&var_path, true)? {
-                            return Ok(ScreenedMacosFixture::Skipped(reason));
+                        match screen_macos_temp_dir(&var_path, true)? {
+                            Ok(()) => {}
+                            Err(MacosTempScreenRejection::Skip(reason)) => {
+                                return Ok(CandidateOutcome::Skipped(reason));
+                            }
+                            Err(MacosTempScreenRejection::PermissionDenied(reason)) => {
+                                return Ok(CandidateOutcome::PermissionDenied(reason));
+                            }
                         }
                         Cow::Owned(var_path)
                     } else {
@@ -4003,14 +4177,14 @@ mod tests {
                     Cow::Borrowed(base)
                 };
                 match FixtureRoot::new_in(effective_base.as_ref(), tag) {
-                    Ok(root) => Ok(ScreenedMacosFixture::Ready(root)),
+                    Ok(root) => Ok(CandidateOutcome::Ready(root)),
                     Err(err)
                         if matches!(
                             err.kind(),
                             ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
                         ) =>
                     {
-                        Ok(ScreenedMacosFixture::Skipped(format!(
+                        Ok(CandidateOutcome::Skipped(format!(
                             "temp dir '{}' is not writable: {err}",
                             effective_base.display()
                         )))
@@ -4020,29 +4194,35 @@ mod tests {
             };
 
             let env_tmp = std::env::temp_dir();
-            let env_reason = match try_candidate(&env_tmp)? {
-                ScreenedMacosFixture::Ready(root) => return Ok(ScreenedMacosFixture::Ready(root)),
-                ScreenedMacosFixture::Skipped(reason) => reason,
+            let (env_reason, env_perm_denied) = match try_candidate(&env_tmp)? {
+                CandidateOutcome::Ready(root) => return Ok(ScreenedMacosFixture::Ready(root)),
+                CandidateOutcome::Skipped(reason) => (reason, false),
+                CandidateOutcome::PermissionDenied(reason) => (reason, true),
             };
 
-            let out = std::process::Command::new("/usr/bin/getconf")
-                .arg("DARWIN_USER_TEMP_DIR")
-                .output()?;
-            assert!(out.status.success(), "getconf DARWIN_USER_TEMP_DIR failed");
-            let text = String::from_utf8(out.stdout)?;
-            let trimmed = text.trim_end_matches(['\r', '\n']);
-            let darwin_tmp = PathBuf::from(trimmed);
+            let darwin_tmp = darwin_user_temp_dir()?;
             if darwin_tmp.as_os_str() != env_tmp.as_os_str() {
                 return match try_candidate(&darwin_tmp)? {
-                    ScreenedMacosFixture::Ready(root) => Ok(ScreenedMacosFixture::Ready(root)),
-                    ScreenedMacosFixture::Skipped(darwin_reason) => {
-                        Ok(ScreenedMacosFixture::Skipped(format!(
-                            "{env_reason}; fallback temp dir unavailable: {darwin_reason}"
-                        )))
+                    CandidateOutcome::Ready(root) => Ok(ScreenedMacosFixture::Ready(root)),
+                    CandidateOutcome::Skipped(darwin_reason) => {
+                        let msg =
+                            format!("{env_reason}; fallback temp dir unavailable: {darwin_reason}");
+                        if env_perm_denied {
+                            Err(msg.into())
+                        } else {
+                            Ok(ScreenedMacosFixture::Skipped(msg))
+                        }
                     }
+                    CandidateOutcome::PermissionDenied(darwin_reason) => Err(format!(
+                        "{env_reason}; fallback temp dir unavailable: {darwin_reason}"
+                    )
+                    .into()),
                 };
             }
 
+            if env_perm_denied {
+                return Err(env_reason.into());
+            }
             Ok(ScreenedMacosFixture::Skipped(env_reason))
         }
 
@@ -6505,16 +6685,86 @@ mod tests {
 
             assert_eq!(
                 screen_macos_temp_dir(Path::new("/var/folders/./t"), true)?,
-                Err("temp dir '/var/folders/./t' contains relative path segments".to_owned()),
+                Err(MacosTempScreenRejection::Skip(
+                    "temp dir '/var/folders/./t' contains relative path segments".to_owned(),
+                )),
             );
             assert_eq!(
                 screen_macos_temp_dir(Path::new("/var/folders//t"), true)?,
-                Err("temp dir '/var/folders//t' contains repeated path separators".to_owned()),
+                Err(MacosTempScreenRejection::Skip(
+                    "temp dir '/var/folders//t' contains repeated path separators".to_owned(),
+                )),
             );
             assert_eq!(
                 screen_macos_temp_dir(Path::new("/tmp"), false)?,
-                Err("temp dir ancestor '/tmp' is a symlink".to_owned()),
+                Err(MacosTempScreenRejection::Skip(
+                    "temp dir ancestor '/tmp' is a symlink".to_owned(),
+                )),
             );
+
+            let check_ancestors_readable = |dir: &Path| -> Result<(), String> {
+                let mut cur = PathBuf::new();
+                for comp in dir.components() {
+                    cur.push(comp.as_os_str());
+                    if matches!(comp, std::path::Component::Normal(_)) {
+                        match fs::symlink_metadata(&cur) {
+                            Ok(md) if md.file_type().is_symlink() => {
+                                let expected_target: Option<(&[u8], &str)> =
+                                    if cur == Path::new("/var") {
+                                        Some((b"private/var", "/private/var"))
+                                    } else if cur == Path::new("/etc") {
+                                        Some((b"private/etc", "/private/etc"))
+                                    } else {
+                                        None
+                                    };
+                                if let Some((target_rel, target_abs)) = expected_target {
+                                    match fs::read_link(&cur) {
+                                        Ok(link) if link.as_os_str().as_bytes() == target_rel => {
+                                            for resolved in
+                                                [Path::new("/private"), Path::new(target_abs)]
+                                            {
+                                                if let Err(err) = fs::read_dir(resolved)
+                                                    && err.kind() == ErrorKind::PermissionDenied
+                                                {
+                                                    return Err(format!(
+                                                        "temp dir ancestor '{}' is not readable: {err}",
+                                                        resolved.display()
+                                                    ));
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                                            return Err(format!(
+                                                "temp dir ancestor '{}' link is not readable: {err}",
+                                                cur.display()
+                                            ));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                break;
+                            }
+                            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                                return Err(format!(
+                                    "temp dir ancestor '{}' is not accessible: {err}",
+                                    cur.display()
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Err(err) = fs::read_dir(&cur)
+                        && err.kind() == ErrorKind::PermissionDenied
+                    {
+                        return Err(format!(
+                            "temp dir ancestor '{}' is not readable: {err}",
+                            cur.display()
+                        ));
+                    }
+                }
+                Ok(())
+            };
 
             let ctx = unit_ctx();
             let provider = crate::build_crypto_provider(true);
@@ -6527,6 +6777,9 @@ mod tests {
                         "temp dir '{}' is not absolute",
                         base.display()
                     )));
+                }
+                if let Err(reason) = check_ancestors_readable(base) {
+                    return Ok(Err(reason));
                 }
                 let root = match FixtureRoot::new_in(base, "macos-screen-probe") {
                     Ok(root) => root,
@@ -6548,6 +6801,16 @@ mod tests {
                 fs::create_dir_all(&certs)?;
                 fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
                 fs::set_permissions(&certs, fs::Permissions::from_mode(0o755))?;
+                for created in [&root.dir, &parent] {
+                    if let Err(err) = fs::read_dir(created)
+                        && err.kind() == ErrorKind::PermissionDenied
+                    {
+                        return Ok(Err(format!(
+                            "temp dir ancestor '{}' is not readable: {err}",
+                            created.display()
+                        )));
+                    }
+                }
                 let cert_p = certs.join("p.crt");
                 let key_p = parent.join("p.key");
                 let _ = write_dev_pair(&cert_p, &key_p, "probe.example.test")?;
@@ -6584,13 +6847,7 @@ mod tests {
             let (_root, parent) = match try_independent_parent(&env_tmp)? {
                 Ok(ready) => ready,
                 Err(env_reason) => {
-                    let out = std::process::Command::new("/usr/bin/getconf")
-                        .arg("DARWIN_USER_TEMP_DIR")
-                        .output()?;
-                    assert!(out.status.success(), "getconf DARWIN_USER_TEMP_DIR failed");
-                    let text = String::from_utf8(out.stdout)?;
-                    let trimmed = text.trim_end_matches(['\r', '\n']);
-                    let darwin_tmp = PathBuf::from(trimmed);
+                    let darwin_tmp = darwin_user_temp_dir()?;
                     if darwin_tmp.as_os_str() == env_tmp.as_os_str() {
                         eprintln!("not run on this host: {env_reason}");
                         return Ok(());
@@ -6622,10 +6879,10 @@ mod tests {
             let dot_path = PathBuf::from(OsString::from_vec(dot_bytes));
             assert_eq!(
                 screen_macos_temp_dir(&dot_path, false)?,
-                Err(format!(
+                Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' contains relative path segments",
                     dot_path.display()
-                )),
+                ))),
             );
 
             let mut rep_bytes = Vec::with_capacity(base_trimmed.len() + 2 + name_bytes.len());
@@ -6635,21 +6892,60 @@ mod tests {
             let rep_path = PathBuf::from(OsString::from_vec(rep_bytes));
             assert_eq!(
                 screen_macos_temp_dir(&rep_path, false)?,
-                Err(format!(
+                Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir '{}' contains repeated path separators",
                     rep_path.display()
-                )),
+                ))),
             );
 
             let nested_etc = parent.join("etc");
             symlink("private/etc", &nested_etc)?;
             assert_eq!(
                 screen_macos_temp_dir(&nested_etc, false)?,
-                Err(format!(
+                Err(MacosTempScreenRejection::Skip(format!(
                     "temp dir ancestor '{}' is a symlink",
                     nested_etc.display()
-                )),
+                ))),
             );
+
+            if ctx.keyd_euid != 0 {
+                let exec_only = parent.join("exec_only");
+                let exec_child = exec_only.join("child");
+                fs::create_dir_all(&exec_child)?;
+                let clear_acl = std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(&exec_only)
+                    .output()?;
+                if !clear_acl.status.success() {
+                    return Err(format!(
+                        "chmod -N {} failed with status {}: {}",
+                        exec_only.display(),
+                        clear_acl.status,
+                        String::from_utf8_lossy(&clear_acl.stderr)
+                    )
+                    .into());
+                }
+                fs::set_permissions(&exec_child, fs::Permissions::from_mode(0o700))?;
+                fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o100))?;
+                let exec_res = screen_macos_temp_dir(&exec_child, false)?;
+                fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o700))?;
+                let exec_reason = match exec_res {
+                    Err(MacosTempScreenRejection::PermissionDenied(reason)) => reason,
+                    other => {
+                        return Err(format!(
+                            "expected execute-only ancestor permission rejection, got {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                assert!(
+                    exec_reason.contains(&format!(
+                        "temp dir ancestor '{}' is not readable:",
+                        exec_only.display()
+                    )),
+                    "unexpected execute-only screen reason: {exec_reason}"
+                );
+            }
 
             Ok(())
         }

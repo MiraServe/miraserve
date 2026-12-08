@@ -381,6 +381,16 @@ impl Drop for ChildGuard {
     }
 }
 
+fn format_stderr_detail(stderr_bytes: &[u8], read_res: Result<(), &std::io::Error>) -> String {
+    match read_res {
+        Ok(()) => format!("stderr:\n{}", String::from_utf8_lossy(stderr_bytes)),
+        Err(err) => format!(
+            "stderr read error: {err}\npartial stderr:\n{}",
+            String::from_utf8_lossy(stderr_bytes)
+        ),
+    }
+}
+
 /// Delivers the shutdown signal while `child_guard` still owns the child, checks the signal
 /// result, and polls `try_wait` up to `timeout` (killing the child and failing the test if the
 /// deadline expires).
@@ -395,13 +405,14 @@ fn stop_child_and_collect_stderr(
 
     if let Some(status) = child.try_wait()? {
         let mut stderr_buf = Vec::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_end(&mut stderr_buf);
-        }
+        let read_res = match child.stderr.take() {
+            Some(mut pipe) => pipe.read_to_end(&mut stderr_buf).map(|_| ()),
+            None => Ok(()),
+        };
         child_guard.0 = None;
+        let stderr_detail = format_stderr_detail(&stderr_buf, read_res.as_ref().copied());
         return Err(format!(
-            "miraserve child exited prematurely with {status} before shutdown signal\nstderr:\n{}",
-            String::from_utf8_lossy(&stderr_buf)
+            "miraserve child exited prematurely with {status} before shutdown signal\n{stderr_detail}"
         )
         .into());
     }
@@ -424,13 +435,14 @@ fn stop_child_and_collect_stderr(
             .map_err(|e| format!("failed to terminate child PID {}: {e}", child.id()))?;
     }
 
-    let stderr_pipe = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or("missing piped stderr handle on miraserve child")?;
+    let stderr_thread = std::thread::spawn(move || -> (Vec<u8>, std::io::Result<usize>) {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+        let read_result = stderr_pipe.read_to_end(&mut buf);
+        (buf, read_result)
     });
 
     let deadline = Instant::now() + timeout;
@@ -450,10 +462,14 @@ fn stop_child_and_collect_stderr(
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let stderr_bytes = stderr_thread.join().unwrap_or_default();
+            let stderr_detail = match stderr_thread.join() {
+                Ok((stderr_bytes, read_res)) => {
+                    format_stderr_detail(&stderr_bytes, read_res.as_ref().map(|_| ()))
+                }
+                Err(_) => "stderr reader thread panicked".to_owned(),
+            };
             return Err(format!(
-                "miraserve child did not exit within {timeout:?} after shutdown signal; killed child\nstderr:\n{}",
-                String::from_utf8_lossy(&stderr_bytes)
+                "miraserve child did not exit within {timeout:?} after shutdown signal; killed child\n{stderr_detail}"
             )
             .into());
         }
@@ -464,10 +480,15 @@ fn stop_child_and_collect_stderr(
         );
     };
 
-    let stderr_bytes = stderr_thread
+    let (stderr_bytes, stderr_read_result) = stderr_thread
         .join()
         .map_err(|_| "stderr reader thread panicked")?;
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    stderr_read_result.map_err(|err| {
+        format!(
+            "failed to read miraserve child stderr (exit status={status}): {err}\npartial stderr:\n{stderr_text}"
+        )
+    })?;
     #[cfg(unix)]
     assert!(
         status.success(),
