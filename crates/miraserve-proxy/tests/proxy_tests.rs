@@ -919,7 +919,7 @@ async fn proxy_body_idle_timeout_get_tls_handshake_timeout_and_uri_rejects() -> 
         .map_err(|_| "test timed out waiting for the upstream body frame")?;
     assert!(
         matches!(second, Some(Err(_))),
-        "expected idle timeout error on stalled upstream body, got {second:?}"
+        "expected an error in the second upstream body frame, got {second:?}"
     );
     drop(body);
     assert_eq!(
@@ -1944,7 +1944,7 @@ async fn upstream_failover_retries_on_connect_error_ejects_passively_and_does_no
     use http::Method;
     use std::sync::atomic::AtomicUsize;
 
-    // Allocate a guaranteed-closed port for dead backend #1.
+    // Use the address of a dropped listener for backend 1.
     let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
     let dead_addr = dead_listener.local_addr()?;
     drop(dead_listener);

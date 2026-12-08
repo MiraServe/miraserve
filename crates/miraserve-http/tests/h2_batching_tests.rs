@@ -3355,8 +3355,8 @@ dual_runtime_test!(
 );
 
 // ---------------------------------------------------------------------------
-// 8. Mixed large + small responses on one connection under a slow reader,
-//    concurrently with an unrelated fast connection and a connection with a capped writer
+// 8. Mixed large + small responses on one connection with a paced server writer,
+//    concurrently with connection B and a connection with a capped writer
 // ---------------------------------------------------------------------------
 
 struct PacedWriteIo<T> {
@@ -3465,8 +3465,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PacedWriteIo<T> {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn mixed_large_and_small_under_slow_reader_with_unrelated_fast_connection_impl() -> TestResult
-{
+async fn mixed_large_and_small_with_paced_writer_with_connection_b_impl() -> TestResult {
     const MIXED_TOTAL_PAYLOAD: usize = 65_536 * 2 + 1_024 * 6;
     let _ = global_access_capture();
     let seq = next_test_seq();
@@ -3548,7 +3547,7 @@ site "mixed.example.test" {{
         shut_rx.clone(),
     ));
 
-    // Connection B: unrelated fast HTTP/2 connection to the same HttpEngine.
+    // Connection B uses a separate HTTP/2 connection to the same HttpEngine.
     let (client_b, server_b) = tokio::io::duplex(256 * 1024);
     let srv_b = tokio::spawn(Arc::clone(&engine).serve_hyper_connection(
         server_b,
@@ -3697,8 +3696,7 @@ site "mixed.example.test" {{
     // Start the request on connection C.
     let c_req = sender_c.send_request(mk_req("/large0.bin")?);
 
-    // While Connection A is actively backpressured in flight, run a full mixed burst on unrelated
-    // Connection B and assert B completes BEFORE Connection A finishes.
+    // Run the mixed burst on B and check that A is still incomplete when B finishes.
     let fast_started = Instant::now();
     let mut b_futs = Vec::new();
     for path in [
@@ -3735,17 +3733,17 @@ site "mixed.example.test" {{
         };
         assert_eq!(body.as_ref(), expected, "Connection B mismatch for {path}");
     }
-    let fast_elapsed = fast_started.elapsed();
+    let b_elapsed = fast_started.elapsed();
     let a_written_at_b_end = a_bytes_written.load(Ordering::Acquire);
     let a_done_at_b_end = a_finished.load(Ordering::Acquire);
     assert!(
         !a_done_at_b_end && a_written_at_b_end < MIXED_TOTAL_PAYLOAD,
-        "simultaneous progress violated: unrelated fast Connection B finished in {fast_elapsed:?}, \
+        "simultaneous progress violated: Connection B finished in {b_elapsed:?}, \
          but paced Connection A was no longer in flight (a_done={a_done_at_b_end}, a_written={a_written_at_b_end}/{MIXED_TOTAL_PAYLOAD})"
     );
     assert!(
-        fast_elapsed < Duration::from_secs(2),
-        "Connection B reached or exceeded the two-second test threshold while Connection A was backpressured (took {fast_elapsed:?})"
+        b_elapsed < Duration::from_secs(2),
+        "Connection B reached or exceeded the two-second test threshold (took {b_elapsed:?})"
     );
 
     // Now verify all 8 mixed large + small responses on slow steady Connection A finish intact.
@@ -3759,7 +3757,7 @@ site "mixed.example.test" {{
     );
     assert!(
         slow_started.elapsed() >= Duration::from_millis(250),
-        "Connection A must actually experience sustained write backpressure (finished in {:?})",
+        "expected at least 250 ms since starting the request burst on A, got {:?}",
         slow_started.elapsed()
     );
 
@@ -3806,7 +3804,7 @@ site "mixed.example.test" {{
 }
 
 dual_runtime_test!(
-    mixed_large_and_small_under_slow_reader_with_unrelated_fast_connection,
-    mixed_large_and_small_under_slow_reader_with_unrelated_fast_connection_multi_thread,
-    mixed_large_and_small_under_slow_reader_with_unrelated_fast_connection_impl
+    mixed_large_and_small_with_paced_writer_with_connection_b,
+    mixed_large_and_small_with_paced_writer_with_connection_b_multi_thread,
+    mixed_large_and_small_with_paced_writer_with_connection_b_impl
 );

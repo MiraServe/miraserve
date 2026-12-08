@@ -126,6 +126,8 @@ sudo miraserve service generate --target systemd-keyd \
 sudo systemctl daemon-reload
 ```
 
+On hosts with many CPU cores, the service unit can set `Environment=MALLOC_ARENA_MAX=2` in a systemd drop-in.
+
 ### 2.3 Split-Privilege `miraserve-keyd` Mode (Threat Model T2)
 
 In split-daemon mode, the worker's TLS set-up (inbound TLS resolver) obtains public certificate chains from `miraserve-keyd` and delegates handshake signatures to it without loading any configured signing key (`server.tls.key`, `site[N].tls.key`), and the worker's credential inventory does not open a configured signing key, nor another inventory entry that is the same file by name or, on Unix, by `(device, inode)` read from metadata. Outbound mTLS client keys are loaded by the worker. Reloading the worker refreshes its view of the running `keyd` certificate table.

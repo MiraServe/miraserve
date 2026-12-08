@@ -25,7 +25,7 @@ use crate::check::{OutputFormat, QuarantinedSiteReport};
 /// Maximum accepted PID-file length in bytes.
 const MAX_PID_FILE_BYTES: usize = 64;
 
-/// Maximum safe POSIX PID (avoids `0`, `1` init, and `> i32::MAX` negative process-group wrap).
+/// Maximum PID accepted from the PID file.
 const MAX_SAFE_PID: u32 = 2_147_483_647;
 
 /// CLI arguments for `miraserve run`.
@@ -1236,7 +1236,7 @@ fn wait_for_reload_status(
             }
             // If the live server reported an explicit reload ERROR (e.g. its own on-disk config is
             // broken while `reload --config other.kdl` pre-validated another file), surface that
-            // error immediately instead of waiting 20s and reporting "superseded"!
+            // error on this poll.
             if cur.status != "ok" {
                 return Err(ReloadWaitError::Refused(format!(
                     "server reload failed on its own on-disk config (differs from --config): {}",
@@ -2747,7 +2747,7 @@ mod tests {
             "expected 'superseded or unknown' diagnostic, got: {err:?}"
         );
 
-        // Matching digest succeeds immediately!
+        // Matching digest succeeds!
         fs::write(
             &status_path,
             "seq=3\nstatus=ok\ngeneration=3\nconfig_sha256=aaaaaaaaaaaaaaaa\n",
@@ -2763,8 +2763,7 @@ mod tests {
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.generation, Some(3));
 
-        // Check the daemon's on-disk configuration error when the CLI prevalidated a different
-        // configuration.
+        // Check an error status whose configuration digest differs from the expected digest.
         fs::write(
             &status_path,
             "seq=4\nstatus=error\nconfig_sha256=cccccccccccccccc\nerror=broken on-disk KDL\n",
@@ -3823,8 +3822,7 @@ mod nonblocking_runtime_writer_tests {
                         );
                     }
 
-                    // 3. Outside non-blocking context: writes synchronously BEFORE warn! returns
-                    //    (preserving default spawned/startup/shutdown/panic behavior).
+                    // 3. Outside non-blocking context: writes synchronously BEFORE warn! returns.
                     tracing::warn!("sync-outside-context");
                     assert!(
                         lines

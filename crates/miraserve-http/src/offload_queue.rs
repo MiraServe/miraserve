@@ -17,8 +17,8 @@
 //! - **Bounded queue:** Normal enqueue applies record and approximate byte limits to the waiting
 //!   queue. An oversized incoming item is dropped. Otherwise, overflow evicts the
 //!   oldest queued items. Each drop increments the queue's monotonic drop counter, and the drainer
-//!   emits a rate-limited drop summary (obeying the configured interval uniformly, including when
-//!   the queue empties).
+//!   applies the configured minimum interval between drop-report selections (including on an
+//!   empty-queue check).
 //! - **Caller-measured shutdown drain:** [`OffloadLogQueue::flush_until_blocking`] and
 //!   [`OffloadLogQueue::flush_until_async`] measure one deadline from the caller, skip spawning
 //!   a blocking-pool waiter when already drained, count both queued items and items currently held
@@ -37,7 +37,7 @@ pub(crate) const MAX_OFFLOADED_LOG_BYTES: usize = 1024 * 1024;
 /// Record limit used for normal enqueue.
 pub(crate) const MAX_OFFLOADED_LOG_RECORDS: usize = 4_096;
 
-/// Minimum interval between stderr drop-report summaries from a drainer thread.
+/// Minimum interval between drop-report selections.
 pub(crate) const OFFLOAD_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Maximum number of queued records popped per drainer lock acquisition.
@@ -301,8 +301,8 @@ impl<T: OffloadLogItem> OffloadLogQueue<T> {
                     state.queued_bytes = state.queued_bytes.saturating_sub(item.approx_bytes());
                     token.batch.push_back(item);
                 }
-                // Obey `drop_report_interval` uniformly (including when the queue empties) so
-                // bursty stalls cannot spam stderr more often than once per interval.
+                // Apply `drop_report_interval` as the minimum interval between drop-report
+                // selections, including on an empty-queue check.
                 let report = if state.dropped_unreported > 0
                     && state
                         .last_drop_report
@@ -725,7 +725,7 @@ mod tests {
             noop_report,
         );
         let emitted: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-        let active_drainers = Arc::new(AtomicUsize::new(0));
+        let active_sink_calls = Arc::new(AtomicUsize::new(0));
         let max_concurrent = Arc::new(AtomicUsize::new(0));
 
         let (a_paused_tx, a_paused_rx) = std::sync::mpsc::channel::<()>();
@@ -752,7 +752,7 @@ mod tests {
 
         let make_item = |id: u32, block_on_b: bool| {
             let emitted = Arc::clone(&emitted);
-            let active = Arc::clone(&active_drainers);
+            let active = Arc::clone(&active_sink_calls);
             let max_c = Arc::clone(&max_concurrent);
             let b_entered = b_entered_tx.clone();
             let b_release = Arc::clone(&b_release_rx);
@@ -810,7 +810,7 @@ mod tests {
             assert_eq!(
                 max_concurrent.load(Ordering::Acquire),
                 1,
-                "at most one concurrent drainer may ever run"
+                "expected one peak concurrent sink call"
             );
             let mid2 = q.snapshot_outcome();
             assert!(!mid2.drained);
@@ -825,7 +825,7 @@ mod tests {
             assert_eq!(
                 max_concurrent.load(Ordering::Acquire),
                 1,
-                "no second concurrent drainer may run across the whole test"
+                "expected one peak concurrent sink call"
             );
             let got = emitted
                 .lock()
@@ -934,8 +934,7 @@ mod tests {
         })
     }
 
-    /// Drop-report rate-limiting interval is obeyed uniformly — including in the
-    /// empty-batch exit branch of the drainer.
+    /// Checks the report count after two oversized enqueues on the empty-batch path.
     #[test]
     fn empty_batch_branch_obeys_drop_report_interval() -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -951,8 +950,7 @@ mod tests {
                 let _ = exit_tx.send(());
             })));
 
-            // Burst 1: enqueue an oversized item (size 64 > max_bytes 32) -> dropped, triggers
-            // 1st drop report immediately when the drainer inspects the empty queue.
+            // The first empty-queue inspection selects a drop report.
             q.enqueue(TestItem {
                 size: 64,
                 run: Box::new(|| {}),
@@ -969,8 +967,7 @@ mod tests {
                 .map_err(|_| "Burst 1 drainer did not reach post-emission exit hook")?;
             assert_eq!(q.drop_reports_emitted(), 1);
 
-            // Burst 2 immediately afterward (well within the 60 s interval): MUST increment
-            // `dropped_total` and still respects the interval on the empty-batch exit branch.
+            // Enqueue a second oversized item and check the drop and report counts.
             q.enqueue(TestItem {
                 size: 64,
                 run: Box::new(|| {}),
@@ -988,7 +985,7 @@ mod tests {
             assert_eq!(
                 q.drop_reports_emitted(),
                 1,
-                "empty-batch branch must obey the 30s/60s drop-report interval"
+                "expected one drop-report callback after the second enqueue"
             );
             q.set_after_empty_exit_hook(None);
             Ok::<_, Box<dyn std::error::Error>>(())

@@ -948,7 +948,6 @@ mod tests {
 
     #[test]
     fn piece_size_lets_a_reader_at_the_minimum_rate_finish_a_piece_in_half_the_deadline() {
-        // Defaults: 1 KiB/s and 30 s give 15 KiB, not 64 KiB (which would take 64 s).
         assert_eq!(piece_bytes(1_024, Duration::from_secs(30)), 15_360);
         assert_eq!(piece_bytes(16_384, Duration::from_secs(30)), 64 * 1024);
         assert_eq!(piece_bytes(10, Duration::from_secs(1)), 1_024);

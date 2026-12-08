@@ -73,8 +73,7 @@ mod tests {
     const WRITE_IDLE: Duration = Duration::from_secs(30);
     const CHUNK: u64 = 16 * 1024;
 
-    /// Bursty delivery well above `MIN_RATE` (one chunk after 1.1 s followed by seven chunks at
-    /// 1 ms each, repeated for 120 bursts) must not trigger a cut.
+    /// Checks that the budget accepts repeated bursts with unequal send durations.
     #[test]
     fn bursty_delivery_far_above_the_minimum_rate_is_not_cut() {
         let mut budget = StreamRateBudget::new(MIN_RATE, WRITE_IDLE);
@@ -83,7 +82,7 @@ mod tests {
             for _ in 0..7 {
                 assert!(
                     !budget.record(CHUNK, Duration::from_millis(1)),
-                    "a client receiving 8 x 16 KiB per 1.1 s is far above 16 KiB/s"
+                    "expected the budget to accept the remaining chunks in the burst"
                 );
             }
         }
@@ -107,8 +106,6 @@ mod tests {
 
     #[test]
     fn reader_below_the_minimum_rate_is_cut_once_the_allowance_is_used_up() {
-        // 4 KiB every second: a quarter of the minimum rate, 12 KiB/s behind. The allowance is
-        // 30 s x 16 KiB = 480 KiB, so the client is cut in second 41.
         let mut budget = StreamRateBudget::new(MIN_RATE, WRITE_IDLE);
         let mut cut_after = None;
         for second in 1..=120_u32 {
@@ -140,8 +137,7 @@ mod tests {
         );
     }
 
-    /// Many waits that are each short still count. 256 bytes every 8 ms is
-    /// 32 KiB/s, above the minimum; 64 bytes every 8 ms is 8 KiB/s, half of it.
+    /// Checks that the budget accumulates short waits across sends.
     #[test]
     fn short_waits_add_up() {
         let mut ok = StreamRateBudget::new(MIN_RATE, WRITE_IDLE);
@@ -158,7 +154,7 @@ mod tests {
         }
         assert!(
             matches!(cut_at_ms, Some(55_000..=65_000)),
-            "half the minimum rate uses up a 30 s allowance in about 60 s, got {cut_at_ms:?}"
+            "expected the budget to report a cut from 55000 through 65000 ms, got {cut_at_ms:?}"
         );
     }
 

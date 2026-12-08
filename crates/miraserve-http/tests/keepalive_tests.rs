@@ -108,7 +108,7 @@ async fn read_response(client: &mut DuplexStream) -> Result<String, Box<dyn std:
     }
 }
 
-/// Time until the server closes the connection (EOF), up to `limit`.
+/// Measures elapsed time until EOF or a read error, subject to the supplied limit.
 async fn time_until_closed(client: &mut DuplexStream, limit: Duration) -> Option<Duration> {
     let started = Instant::now();
     let mut chunk = [0_u8; 1024];
@@ -141,13 +141,13 @@ async fn idle_keepalive_connection_outlives_header_read_and_serves_the_next_requ
     })?;
     assert!(status.contains("200"), "{status}");
 
-    // With no further request it is closed at about `idle-keepalive`, not kept forever.
+    // Check the idle connection's final read when no further request arrives.
     let closed = time_until_closed(&mut fx.client, IDLE_KEEPALIVE * 3)
         .await
-        .ok_or("an idle connection must be closed at idle-keepalive")?;
+        .ok_or("expected EOF or a read error before the test deadline")?;
     assert!(
         closed >= IDLE_KEEPALIVE.mul_f32(0.7),
-        "closed after {closed:?}, expected about {IDLE_KEEPALIVE:?}"
+        "expected at least 1.4 s before the final read, got {closed:?}"
     );
     let _ = std::fs::remove_dir_all(&fx.root);
     Ok(())
@@ -164,10 +164,10 @@ async fn stalled_request_head_on_a_keepalive_connection_is_cut_after_header_read
     fx.client.write_all(b"GET /hello.txt HT").await?;
     let closed = time_until_closed(&mut fx.client, IDLE_KEEPALIVE)
         .await
-        .ok_or("a stalled request head must be cut after header-read, not at idle-keepalive")?;
+        .ok_or("expected EOF or a read error before the test deadline")?;
     assert!(
         closed >= HEADER_READ.mul_f32(0.7) && closed <= HEADER_READ * 3,
-        "cut after {closed:?}, expected about {HEADER_READ:?}"
+        "expected 280 ms through 1.2 s before the final read, got {closed:?}"
     );
     let _ = std::fs::remove_dir_all(&fx.root);
     Ok(())
@@ -196,8 +196,7 @@ async fn request_head_that_starts_late_in_the_idle_phase_gets_its_full_header_bu
     Ok(())
 }
 
-/// With `idle-keepalive` shorter than `header-read`,
-/// an idle connection is closed at the idle limit, not kept for the header limit.
+/// Checks the idle connection's final read when `idle-keepalive` is shorter than `header-read`.
 #[tokio::test]
 async fn idle_connection_is_closed_at_idle_keepalive_when_header_read_is_longer() -> TestResult {
     let mut fx = start_with("short-idle", "5s", "600ms")?;
@@ -206,12 +205,10 @@ async fn idle_connection_is_closed_at_idle_keepalive_when_header_read_is_longer(
 
     let closed = time_until_closed(&mut fx.client, Duration::from_secs(4))
         .await
-        .ok_or(
-            "an idle connection must be closed at idle-keepalive (600 ms), not header-read (5 s)",
-        )?;
+        .ok_or("expected EOF or a read error before the test deadline")?;
     assert!(
         closed >= Duration::from_millis(400) && closed <= Duration::from_millis(2_500),
-        "closed after {closed:?}, expected about 600 ms"
+        "expected 400 ms through 2.5 s before the final read, got {closed:?}"
     );
     let _ = std::fs::remove_dir_all(&fx.root);
     Ok(())

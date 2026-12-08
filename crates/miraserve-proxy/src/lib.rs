@@ -4275,11 +4275,9 @@ mod timeout_passive_health_tests {
         }
     }
 
-    /// Creates a single-backend proxy whose initial `t = 0` active health probe has completely
-    /// finished (`record_health_success()` observed) and whose backend listener is then dropped so
-    /// the next forwarded request gets an immediate connect refusal (`ECONNREFUSED`) on its final
-    /// attempt (`is_final_attempt = true`) with zero race against the background probe task.
-    async fn single_backend_proxy_with_closed_port()
+    /// Creates a single-backend proxy, completes the one-shot health listener task, and waits
+    /// for the backend to report healthy.
+    async fn single_backend_proxy_after_health_listener_exit()
     -> Result<(ReverseProxy, SocketAddr), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -4358,7 +4356,7 @@ mod timeout_passive_health_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn final_attempt_connect_error_retains_full_body_through_passive_health_write()
     -> TestResult {
-        let (proxy, addr) = single_backend_proxy_with_closed_port().await?;
+        let (proxy, addr) = single_backend_proxy_after_health_listener_exit().await?;
         let events: Arc<std::sync::Mutex<Vec<&'static str>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_hook = Arc::clone(&events);
@@ -4419,7 +4417,7 @@ mod timeout_passive_health_tests {
     #[allow(clippy::too_many_lines)]
     async fn final_attempt_connect_error_retains_bounded_incoming_through_passive_health_write()
     -> TestResult {
-        let (proxy, addr) = single_backend_proxy_with_closed_port().await?;
+        let (proxy, addr) = single_backend_proxy_after_health_listener_exit().await?;
         let proxy = Arc::new(proxy);
         let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_ran_c = Arc::clone(&hook_ran);

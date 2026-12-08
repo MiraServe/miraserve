@@ -456,7 +456,7 @@ impl Body for BurstThenStallBody {
 }
 
 /// `BoundedBody`, flood-guard strike decay, and header-keyed GCRA checks:
-/// - `BoundedBody` starts timing on first poll (delayed poll does not falsely abort ready POST)
+/// - A delayed first poll of a ready body returns a frame.
 /// - `BoundedBody` returns `SlowBodyRate` after an initial 1 MiB frame and a stalled body poll
 /// - `ConnectionFloodGuard::record_bad_request_at` decays strikes across 60s windows
 /// - Header-keyed GCRA rate limiter enforces a per-IP baseline alongside header keys.
@@ -476,7 +476,7 @@ async fn body_rate_window_and_header_limits() -> TestResult {
     let first_frame = std::future::poll_fn(|cx| Pin::new(&mut delayed).poll_frame(cx)).await;
     assert!(
         matches!(first_frame, Some(Ok(_))),
-        "delayed first poll must NOT falsely abort ready POST: {first_frame:?}"
+        "expected a ready frame on the delayed first poll, got {first_frame:?}"
     );
 
     // 1b. Poll the burst-then-stall body and check the second result.
@@ -906,20 +906,17 @@ async fn header_rl_ceiling_idle_expiry_bounded_body_and_uri_hardening() -> TestR
 }
 
 /// Shared-NAT rate limiting, concurrent active-key caps, body-guard pause/duration, and UTF-8 framing checks:
-/// - 50 shared-NAT users (quota 100/min, burst 10, 12 req/min each) with idle keys
-///   returning well after `tat` drains (`45s < 60s` idle TTL) get full admission without touching
-///   per-IP new-key admission; header-less traffic is isolated; rotating keys are still capped.
+/// - Checks admission for returning shared-NAT keys, requests without the key header, and rotating keys.
 /// - 16 concurrent threads racing against `max_keys_per_ip = 5` never exceed 5 active
 ///   keys and leave zero ghost keys in `header_shards`.
-/// - Client uploading 100ms, pausing 250ms (`< 300ms` idle timeout), and resuming
-///   succeeds without false 408; a peer repeating 250ms pauses with 1 byte is cut.
+/// - Checks that a paused upload resumes and that repeated one-byte sends trigger the body-rate error.
 /// - `max_body_duration` terminates slow-drip uploads even when `min_body_rate_bps == 0`.
 /// - Legacy ISO-8859-1 `/fichier%E9.pdf` passes framing; overlong UTF-8 & surrogates fail.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_uri() -> TestResult
 {
-    // 1. 50 users behind ONE NAT IP (quota 100/min, burst 10, 12 req/min = 1 req / 5s).
+    // Exercise distinct user keys behind one NAT address.
     let nat_rl = GcraRateLimiter::from_config(&RateLimitConfig {
         requests: 100,
         per: Duration::from_secs(60),
@@ -931,7 +928,7 @@ async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_
     let nat_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
     let t0 = Instant::now();
 
-    // Admit 50 users smoothly over the first 50 seconds (1 new user/sec <= 100/min admission).
+    // Admit each user key before checking returning requests.
     for u in 0..50_u32 {
         let mut h = HeaderMap::new();
         h.insert(
@@ -944,8 +941,7 @@ async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_
             "initial admission for nat-user-{u} must succeed"
         );
     }
-    // Now run 2 full minutes of 50 users each sending 12 req/min (every 5s, so every user's
-    // `tat` of +0.6s has long since drained on every single request!) -> 1,200 requests, ZERO 429s!
+    // Count admitted requests as each user key returns.
     let steady_start = t0 + Duration::from_secs(55);
     let mut steady_allowed = 0_u32;
     let mut steady_total = 0_u32;
@@ -1040,7 +1036,7 @@ async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_
     };
     let (tx_ok, rx_ok) = tokio::sync::mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
-        // Send 5 chunks of 100 bytes every 20ms (5 KB/s >> 1 KB/s for 100ms).
+        // Send the initial chunks before pausing the upload.
         for _ in 0..5 {
             let _ = tx_ok.send(Bytes::from(vec![b'x'; 100])).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1066,8 +1062,7 @@ async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_
     }
     assert_eq!(received, 700, "paused upload must resume cleanly");
 
-    // Slow-drip peer sending 1 byte every 120ms repeatedly (never transferring quota
-    // between pauses) MUST still be cut with SlowBodyRate!
+    // Check the body-rate error for repeated one-byte sends separated by pauses.
     let (tx_pulse, rx_pulse) = tokio::sync::mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
         for _ in 0..8 {
@@ -1168,8 +1163,7 @@ async fn shared_ip_nat_idle_returning_keys_atomic_cap_paused_uploads_and_legacy_
 #[test]
 #[allow(clippy::too_many_lines)]
 fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
-    // Part A: Slot exhaustion — noisy peer seeds 64 keys and sends 1 req/s cycling through them;
-    // sibling user sends 300 requests over 5 minutes (1 req/s) and gets at least 290 admitted.
+    // Check admission for a sibling key while another peer cycles through keys.
     let slot_rl = GcraRateLimiter::from_config(&RateLimitConfig {
         requests: 100,
         per: Duration::from_secs(60),
@@ -1195,7 +1189,7 @@ fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
     let start_s = t0 + Duration::from_secs(40);
     for sec in 0..300_u64 {
         let now = start_s + Duration::from_secs(sec);
-        // Noisy peer sends 1 req/s cycling through its 64 keys.
+        // Select the rotating key for this iteration.
         let noisy_idx = sec % 64;
         let mut h_noisy = HeaderMap::new();
         h_noisy.insert(
@@ -1220,9 +1214,7 @@ fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
         "LRU eviction must keep tracked active keys <= 64"
     );
 
-    // Part B: Ceiling exhaustion — noisy peer runs 20 keys blasting 2,000 req/min against 1,000/min
-    // IP ceiling while sibling user sends 12 req/min (1 every 5s). Sibling user gets 12/12 while
-    // the 20 noisy keys combined remain bounded by the IP ceiling.
+    // Check the shared IP ceiling and count admissions for the sibling key.
     let ceil_rl = GcraRateLimiter::from_config(&RateLimitConfig {
         requests: 100,
         per: Duration::from_secs(60),
@@ -1233,7 +1225,7 @@ fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
     });
     let ip_b = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)));
     let tb0 = Instant::now();
-    // Pre-admit 20 noisy keys + 1 active sibling key over 13 seconds.
+    // Admit the rotating keys and the sibling key before checking the shared ceiling.
     for i in 0..20_u64 {
         let mut h = HeaderMap::new();
         h.insert("x-api-key", HeaderValue::from_str(&format!("noisy-c-{i}"))?);
@@ -1251,7 +1243,7 @@ fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
     let burst_start = tb0 + Duration::from_secs(20);
     let mut noisy_allowed = 0_u32;
     let mut quiet_c_allowed = 0_u32;
-    // 60 seconds at 30ms steps (~2,000 noisy attempts = 100/min per key across 20 keys).
+    // Count admissions while cycling through the keys.
     for step in 0..2_000_u64 {
         let now = burst_start + Duration::from_millis(step * 30);
         let key_idx = step % 20;
@@ -1263,7 +1255,7 @@ fn shared_ip_slot_eviction_and_fair_share_admission() -> TestResult {
         if ceil_rl.check_request_at(ip_b, &h_noisy, None, now).allowed {
             noisy_allowed += 1;
         }
-        // Quiet key sends 1 request every 5 seconds (12 total over 60 seconds).
+        // Check the sibling key on the selected iterations.
         if step > 0
             && step % 166 == 0
             && quiet_c_allowed < 12
@@ -1339,8 +1331,7 @@ async fn body_rate_pause_budget() -> TestResult {
     tokio::spawn(async move {
         // Initial healthy byte so first poll establishes timing.
         let _ = tx.send(Bytes::from(vec![b'a'; 128])).await;
-        // Peer sends 5 cycles of [pause 130ms (< 180ms idle_gap) -> 80B -> wait 65ms -> 1B]:
-        // lifetime free pause budget is `2 * 180ms = 360ms`, so cycle 3 (390ms > 360ms) MUST fail!
+        // Send up to five pause-and-send cycles; the assertion below expects the body-rate error.
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(130)).await;
             if tx.send(Bytes::from(vec![b'b'; 80])).await.is_err() {
@@ -1423,11 +1414,7 @@ async fn repeatedly_paused_upload_above_rate_survives_via_surplus_credit() -> Te
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     tokio::spawn(async move {
-        // min_body_rate_bps=1024, grace=100ms, idle_gap=80ms (max_total_free_pause=160ms).
-        // 8 cycles of [upload at ~2000 B/s for 200ms (21 x 20B every 10ms = 2 full 100ms windows,
-        // rolling the window right before the stall!) -> stall 72ms (< 80ms)].
-        // Cumulative pause = 576ms (> 3.5x max_total_free_pause), long-run rate ~1540 B/s (150% of min).
-        // Surplus pause-credit replenishment lets all 8 cycles complete cleanly.
+        // Pause after each group of chunks, then send the final chunk after the loop.
         for _ in 0..8 {
             for chunk_idx in 0..21 {
                 if tx.send(Bytes::from(vec![b'x'; 20])).await.is_err() {
@@ -1448,8 +1435,7 @@ async fn repeatedly_paused_upload_above_rate_survives_via_surplus_credit() -> Te
     let mut total_bytes = 0_usize;
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
     {
-        let frame =
-            frame_res.map_err(|err| format!("150% average stalled upload failed: {err}"))?;
+        let frame = frame_res.map_err(|err| format!("paused upload returned an error: {err}"))?;
         if let Some(d) = frame.data_ref() {
             total_bytes = total_bytes.saturating_add(d.len());
         }

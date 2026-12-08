@@ -154,7 +154,6 @@ macro_rules! dual_runtime_test {
 }
 
 async fn steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl() {
-    // 60 kB every 400 ms = 150 kB/s, 1.5x the minimum, but each gap is twice `WRITE_IDLE`.
     let io = guarded(vec![Phase {
         lasts: FOREVER,
         interval: Duration::from_millis(400),
@@ -163,7 +162,7 @@ async fn steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_i
     let (lived, err) = pump(io, Duration::from_secs(3)).await;
     assert!(
         err.is_none(),
-        "a reader at 1.5x min-response-rate-bps must not be cut, but was after {lived:?}: {err:?}"
+        "expected no write error during the run, got {err:?} after {lived:?}"
     );
 }
 
@@ -173,11 +172,6 @@ dual_runtime_test!(
     steady_reader_above_min_rate_survives_long_gaps_between_kernel_writes_impl
 );
 
-/// A receiver reopens its window in steps, so even a steady reader is
-/// silent between lumps, and the lump size is the client's choice. Here the kernel allowance is
-/// tiny (1 kB, as with a bounded unsent queue) and the reader takes 16 kB every 150 ms, just
-/// above the minimum rate: before each lump it is 15 kB behind, far more than the kernel
-/// allowance. Every silence is shorter than `WRITE_IDLE`, so it must not be cut.
 /// How late short timer sleeps run on this machine right now (the worst of five 10 ms sleeps).
 /// The tests below use real time; on a heavily loaded machine the simulated reader cannot keep
 /// the rate it is meant to have, so a "must not be cut" test would measure the machine.
@@ -191,12 +185,12 @@ async fn timer_lateness() -> Duration {
     worst
 }
 
-async fn steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl() {
+/// Checks that the guarded writer completes the four-second run without a write error.
+async fn steady_reader_above_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl()
+{
     let lateness = timer_lateness().await;
     if lateness > Duration::from_millis(15) {
-        eprintln!(
-            "skipped: timers run {lateness:?} late, so the reader does not hold the minimum rate this test needs"
-        );
+        eprintln!("skipped: sampled timer lateness {lateness:?} exceeded 15 ms");
         return;
     }
     let io = WriteGuardedIo::new(
@@ -213,17 +207,16 @@ async fn steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel
     let (lived, err) = pump(io, Duration::from_secs(4)).await;
     assert!(
         err.is_none(),
-        "a reader at the minimum rate whose silences stay below write-idle must not be cut, but was after {lived:?}: {err:?}"
+        "expected no write error during the four-second run, got {err:?} after {lived:?}"
     );
 }
 
 dual_runtime_test!(
-    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance,
-    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_multi_thread,
-    steady_reader_at_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl
+    steady_reader_above_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance,
+    steady_reader_above_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_multi_thread,
+    steady_reader_above_the_minimum_rate_survives_lumps_larger_than_the_kernel_allowance_impl
 );
 
-/// The same lumps at half the size (53 kB/s, about half the minimum rate) must still be cut.
 async fn reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowance_impl()
 -> Result<(), String> {
     let io = WriteGuardedIo::new(
@@ -238,14 +231,14 @@ async fn reader_below_the_minimum_rate_is_still_cut_with_a_small_kernel_allowanc
     .with_rate_grace(RATE_GRACE)
     .with_send_buffer_probe(Box::new(|_: &BurstyKernel| Some(1_000)));
     let (lived, err) = pump(io, Duration::from_secs(8)).await;
-    let err = err.ok_or_else(|| "a reader at half the minimum rate must be cut".to_owned())?;
+    let err = err.ok_or_else(|| "expected a write error during the run".to_owned())?;
     assert!(
         err.to_string().contains("min-response-rate-bps"),
         "the rate rule must be what cuts it: {err}"
     );
     assert!(
         lived <= Duration::from_secs(3),
-        "the allowance (21 kB) is used up after about 0.5 s, got {lived:?}"
+        "expected elapsed time of at most 3 s, got {lived:?}"
     );
     Ok(())
 }
@@ -283,24 +276,20 @@ dual_runtime_test!(
 
 async fn reader_below_min_rate_is_cut_and_allowance_is_granted_only_once_impl() -> Result<(), String>
 {
-    // 20 kB every 400 ms = 50 kB/s, half the minimum. Every gap is inside the idle limit, so
-    // only the rate rule can end this, and it must: the allowance (one 64 kB buffer plus
-    // WRITE_IDLE worth of data, 20 kB) is used up after about 1.7 s of a 50 kB/s shortfall. If
-    // the allowance were granted afresh at every check this reader would never be cut.
     let io = guarded(vec![Phase {
         lasts: FOREVER,
         interval: Duration::from_millis(400),
         burst: 20_000,
     }]);
     let (lived, err) = pump(io, Duration::from_secs(8)).await;
-    let err = err.ok_or_else(|| "a reader at half the minimum rate must be cut".to_owned())?;
+    let err = err.ok_or_else(|| "expected a write error during the run".to_owned())?;
     assert!(
         err.to_string().contains("min-response-rate-bps"),
         "the rate rule must be what cuts it: {err}"
     );
     assert!(
         lived >= Duration::from_millis(700) && lived <= Duration::from_secs(6),
-        "expected the cut after the allowance runs out (about 1.3 s to 3 s), got {lived:?}"
+        "expected elapsed time from 700 ms through 6 s, got {lived:?}"
     );
     Ok(())
 }
@@ -312,9 +301,7 @@ dual_runtime_test!(
     -> Result<(), String>
 );
 
-/// A fast start buys silence, but only up to the capped lead (1 MiB): at 1 MB/s minimum a
-/// client that took 6 MB in 2 s and then trickles one byte at a time is cut about 1 s into the
-/// trickle (1 MiB / 1 MB/s), not after the 4 s its full lead would have bought.
+/// Checks the rate error after a two-second initial phase followed by one-byte writes.
 async fn fast_start_buys_at_most_the_capped_lead_impl() -> Result<(), String> {
     let fast = Duration::from_secs(2);
     let io = WriteGuardedIo::new(
@@ -344,7 +331,7 @@ async fn fast_start_buys_at_most_the_capped_lead_impl() -> Result<(), String> {
     let into_trickle = lived.saturating_sub(fast);
     assert!(
         lived > fast && into_trickle <= Duration::from_millis(2_500),
-        "expected the cut about 1 s into the trickle (capped lead), got {into_trickle:?}"
+        "expected a rate error within 2.5 s after the initial phase, got {into_trickle:?}"
     );
     Ok(())
 }
@@ -356,9 +343,7 @@ dual_runtime_test!(
     -> Result<(), String>
 );
 
-/// A reader that banks a burst ahead of `MIN_RATE_BPS` and then pauses longer than `WRITE_IDLE`
-/// between bursts while staying above the minimum rate must not be cut: minimum 100 kB/s, initial
-/// 400 kB burst, then 300 kB every 2 s (10x `WRITE_IDLE`) for 9 s.
+/// Checks that the guarded writer completes the run with gaps between bursts.
 async fn reader_spending_its_lead_through_long_silences_is_not_cut_impl() {
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![
@@ -471,10 +456,7 @@ dual_runtime_test!(
     -> Result<(), String>
 );
 
-/// The lead is capped at 1 MiB also when the minimum rate times
-/// `response-write-idle` is larger. Minimum 1 MB/s, idle 2 s (2 MB): a client that takes 5 MB in
-/// one second and then stops is cut after about 2 s + (64 kB + 1 MiB) / 1 MB/s = 3.1 s of
-/// silence, not after the 4 s an uncapped 2 MB lead would buy.
+/// Checks the write timeout after a one-second burst with a two-second write-idle setting.
 async fn silence_credit_is_capped_at_one_mib_impl() -> Result<(), String> {
     let fast = Duration::from_secs(1);
     let io = WriteGuardedIo::new(
@@ -494,7 +476,7 @@ async fn silence_credit_is_capped_at_one_mib_impl() -> Result<(), String> {
     let silence = lived.saturating_sub(fast);
     assert!(
         silence <= Duration::from_millis(3_600),
-        "silence credit must stop at 1 MiB: cut after {silence:?} of silence"
+        "expected at most 3.6 s after the burst, got {silence:?}"
     );
     Ok(())
 }
@@ -506,10 +488,7 @@ dual_runtime_test!(
     -> Result<(), String>
 );
 
-/// A burst taken before the first blocked write counts. A fresh
-/// connection puts 400 kB into the client's buffers at once; the client reads at 150 kB/s, so
-/// the window first reopens after 2.5 s, far beyond the base allowance (0.2 s + 64 kB at
-/// 100 kB/s = 0.84 s) but within the burst's lead. It must not be cut.
+/// Checks that the guarded writer completes the run after a burst before its first blocked write.
 async fn burst_before_the_first_blocked_write_counts_as_lead_impl() {
     let io = WriteGuardedIo::new(
         BurstyKernel::new(vec![
