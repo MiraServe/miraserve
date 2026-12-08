@@ -1049,6 +1049,7 @@ impl HttpEngine {
                 let record = AccessLogRecord {
                     started,
                     telemetry: conn_writer.is_none().then(|| Arc::clone(&self.telemetry)),
+                    record_http_metrics: true,
                     request_id: pages::generate_request_id_inline(),
                     proto: "h1",
                     scheme: ctx.scheme(),
@@ -1186,6 +1187,7 @@ impl HttpEngine {
         let access_record = AccessLogRecord {
             started,
             telemetry: record_telemetry,
+            record_http_metrics: true,
             request_id,
             proto,
             scheme: ctx.scheme(),
@@ -1215,16 +1217,17 @@ impl HttpEngine {
         Response::from_parts(parts, tracked)
     }
 
-    /// Builds the ordinary access-log record for a redirect-branch deny-list refusal (§4.2).
+    /// Builds the ordinary access-log record for a logged redirect-branch response:
+    /// either a server deny-list `403` refusal or an opt-in `308`/`421` response.
     #[allow(clippy::too_many_arguments)]
-    fn build_redirect_deny_record<B>(
+    fn build_redirect_record<B>(
         req: &Request<B>,
-        deny_info: router::RedirectDenyInfo,
+        log_info: router::RedirectLogInfo,
         started: Instant,
         request_id: pages::RequestId,
         status: u16,
         peer_ip: Option<IpAddr>,
-        redact_logs: bool,
+        deny_redact_logs: bool,
         telemetry: Option<Arc<TelemetryRegistry>>,
     ) -> AccessLogRecord {
         let proto = match req.version() {
@@ -1244,8 +1247,38 @@ impl HttpEngine {
             .headers()
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok());
+        let (validated_host, client_ip, redact_logs, deny, log_tag, record_http_metrics, telemetry) =
+            match log_info {
+                router::RedirectLogInfo::Deny {
+                    cause,
+                    policy_ip,
+                    validated_host,
+                } => (
+                    validated_host,
+                    policy_ip,
+                    deny_redact_logs,
+                    Some(cause),
+                    None,
+                    true,
+                    telemetry,
+                ),
+                router::RedirectLogInfo::Ordinary {
+                    client_ip,
+                    validated_host,
+                    log_tag,
+                    redact_logs,
+                } => (
+                    validated_host,
+                    client_ip,
+                    redact_logs,
+                    None,
+                    log_tag,
+                    false,
+                    None,
+                ),
+            };
         let strings = AccessLogStrings::from_raw_parts(
-            Some(deny_info.validated_host.as_str()),
+            Some(validated_host.as_str()),
             raw_target,
             raw_ua,
             raw_referer,
@@ -1254,17 +1287,18 @@ impl HttpEngine {
         AccessLogRecord {
             started,
             telemetry,
+            record_http_metrics,
             request_id,
             proto,
             scheme: "http",
             method: req.method().clone(),
             strings,
             status,
-            client_ip: IpText::from_opt(deny_info.policy_ip),
+            client_ip: IpText::from_opt(client_ip),
             peer_ip: IpText::from_opt(peer_ip),
             redacted: redact_logs,
-            deny: Some(deny_info.cause),
-            log_tag: None,
+            deny,
+            log_tag,
         }
     }
 
@@ -1350,10 +1384,11 @@ impl HttpEngine {
                 return (resp, None);
             }
         }
-        let redirect_started = router.server_lists_active().then(Instant::now);
+        let redirect_started =
+            (router.server_lists_active() || router.log_redirects()).then(Instant::now);
         let request_id = pages::generate_request_id_inline();
         let resp = if let Some(req_ref) = req_slot.as_ref() {
-            let (resp, deny_info) = router::serve_https_redirect_with_request_id_async(
+            let (resp, log_info) = router::serve_https_redirect_with_request_id_async(
                 req_ref,
                 settings.https_redirect_port,
                 &settings.limits,
@@ -1364,13 +1399,15 @@ impl HttpEngine {
                 Some(&self.telemetry),
             )
             .await;
-            if let Some(deny_info) = deny_info {
+            if let Some(log_info) = log_info {
                 let status_u16 = resp.status().as_u16();
                 let stream_eof = http_body::Body::is_end_stream(resp.body());
-                let record_telemetry = conn_writer.is_none().then(|| Arc::clone(&self.telemetry));
-                let access_record = Self::build_redirect_deny_record(
+                let record_telemetry = (matches!(log_info, router::RedirectLogInfo::Deny { .. })
+                    && conn_writer.is_none())
+                .then(|| Arc::clone(&self.telemetry));
+                let access_record = Self::build_redirect_record(
                     req_ref,
-                    deny_info,
+                    log_info,
                     redirect_started.unwrap_or_else(Instant::now),
                     request_id,
                     status_u16,
@@ -2660,6 +2697,9 @@ struct AccessLogRecord {
     /// (direct `handle_request` / HTTP/3). Hyper H1/H2 connections reuse the single
     /// `Arc<TelemetryRegistry>` held by `ConnWriteTracker`.
     telemetry: Option<Arc<TelemetryRegistry>>,
+    /// Whether `emit` updates `miraserve_http_requests_total` and request-duration metrics.
+    /// Set `false` for opt-in redirect-responder `308`/`421` records so metrics stay unchanged.
+    record_http_metrics: bool,
     request_id: pages::RequestId,
     proto: &'static str,
     scheme: &'static str,
@@ -2767,7 +2807,9 @@ impl AccessLogRecord {
         delivery: TransportDelivery,
     ) {
         let elapsed = self.started.elapsed();
-        if let Some(telemetry) = self.telemetry.as_deref().or(fallback_telemetry) {
+        if self.record_http_metrics
+            && let Some(telemetry) = self.telemetry.as_deref().or(fallback_telemetry)
+        {
             telemetry.record_http_request(self.proto, self.status, elapsed);
         }
         // Record response-body completion and transport delivery separately. Use
@@ -3643,30 +3685,31 @@ fn box_access_log_response(resp: Response<AccessLogBody>) -> Response<HttpBody> 
     Response::from_parts(parts, tracked.boxed())
 }
 
-/// Wraps a redirect-branch deny-list `403` response in the ordinary tracked [`AccessLogBody`] so
-/// both peerless (`HttpEngine::handle_redirect`, `serve_https_redirect`) and peer-aware entry
-/// points share identical access-log reporting (bytes sent, body completion, delivery status).
+/// Wraps a logged redirect-branch response (`403` deny-list refusal or opt-in `308`/`421`) in the
+/// ordinary tracked [`AccessLogBody`] so both peerless (`HttpEngine::handle_redirect`,
+/// `serve_https_redirect`) and peer-aware entry points share identical access-log reporting (bytes
+/// sent, body completion, delivery status).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn wrap_redirect_deny_response<B>(
+pub(crate) fn wrap_redirect_logged_response<B>(
     req: &Request<B>,
     resp: Response<PipeRespBody>,
-    deny_info: router::RedirectDenyInfo,
+    log_info: router::RedirectLogInfo,
     started: Instant,
     request_id: pages::RequestId,
     peer_ip: Option<IpAddr>,
-    redact_logs: bool,
+    deny_redact_logs: bool,
     telemetry: Option<Arc<TelemetryRegistry>>,
 ) -> Response<HttpBody> {
     let status_u16 = resp.status().as_u16();
     let stream_eof = http_body::Body::is_end_stream(resp.body());
-    let access_record = HttpEngine::build_redirect_deny_record(
+    let access_record = HttpEngine::build_redirect_record(
         req,
-        deny_info,
+        log_info,
         started,
         request_id,
         status_u16,
         peer_ip,
-        redact_logs,
+        deny_redact_logs,
         telemetry,
     );
     let (parts, body) = resp.into_parts();
@@ -4379,6 +4422,7 @@ mod access_line_tests {
         AccessLogRecord {
             started: Instant::now(),
             telemetry: Some(Arc::new(TelemetryRegistry::new())),
+            record_http_metrics: true,
             request_id: crate::pages::RequestId::from_ascii_bytes(*b"01M80S7H68T38Y3SXC6EWWT8NA"),
             proto: "h1",
             scheme,
@@ -4942,6 +4986,289 @@ mod access_line_tests {
                 "expected tail {expected_tail:?}, got {direct:?}"
             );
         }
+    }
+
+    #[test]
+    fn redirect_421_and_308_hostile_host_escaping_and_capping_match_tracing_formatter() {
+        let _tracing_serial = crate::test_tracing_lock().blocking_lock();
+        let long_host = format!("{}\"\\\r\n\x00\x1b{}", "A".repeat(250), "Z".repeat(40));
+        let cases: &[(&str, u16, u64, Option<&str>)] = &[
+            (long_host.as_str(), 421, 161, None),
+            ("BAD\"HOST\r\n\x00\x1b\\TAIL", 421, 161, None),
+            ("REDIR.EXAMPLE.TEST", 308, 0, Some("acct-42")),
+            ("UNTAGGED.EXAMPLE.TEST", 308, 0, None),
+        ];
+        for &(raw_host, status, bytes_sent, tag) in cases {
+            let make_rec = || {
+                let mut rec = record_with_tag(
+                    raw_host,
+                    "/docs?token=secret&q=1",
+                    Some("curl/8.5.0"),
+                    true,
+                    "http",
+                    status,
+                    tag,
+                );
+                rec.record_http_metrics = false;
+                rec
+            };
+            let capture = Capture::default();
+            let writer_clone = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer_clone.clone())
+                .with_ansi(false)
+                .with_target(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                make_rec().emit(None, bytes_sent, true, TransportDelivery::Confirmed);
+            });
+            let traced = String::from_utf8(capture.0.lock().map(|b| b.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            let latency = traced
+                .split(" latency_us=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let fields = AccessLineFields {
+                bytes_sent,
+                body_complete: true,
+                delivery: TransportDelivery::Confirmed.as_str(),
+                completed: true,
+                latency_us: latency,
+            };
+            let mut direct = String::new();
+            let rec = make_rec();
+            assert!(
+                rec.strings.host().len() <= 255,
+                "host must be capped at 255 bytes: {}",
+                rec.strings.host().len()
+            );
+            assert!(
+                !rec.strings.host().bytes().any(|b| b <= 0x1F || b == 0x7F),
+                "host must escape control bytes: {:?}",
+                rec.strings.host()
+            );
+            rec.format_line(
+                &mut direct,
+                std::time::SystemTime::now(),
+                "http request completed",
+                fields,
+            );
+            let after = |line: &str| line.split_once("Z ").map(|(_, r)| r.to_owned());
+            assert_eq!(
+                after(&direct),
+                after(&traced),
+                "direct vs tracing mismatch for status={status} host={raw_host:?} tag={tag:?}"
+            );
+            assert!(
+                !direct.contains(" deny="),
+                "ordinary redirect/421 line must never emit deny: {direct}"
+            );
+            if let Some(t) = tag {
+                assert!(
+                    direct.ends_with(&format!(" redacted=true scheme=\"http\" log_tag=\"{t}\"\n")),
+                    "unexpected tagged tail: {direct}"
+                );
+            } else {
+                assert!(
+                    direct.ends_with(" redacted=true scheme=\"http\"\n"),
+                    "unexpected untagged tail: {direct}"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn redirect_redaction_source_follows_router_for_ordinary_and_settings_for_async_deny()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{HttpEngine, RequestContext, empty_http_body};
+        use http::header::HOST;
+        use http::{Request, StatusCode};
+        use http_body_util::BodyExt as _;
+        use std::net::{IpAddr, Ipv4Addr};
+        use tracing::instrument::WithSubscriber as _;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+        let _tracing_serial = crate::test_tracing_lock().lock().await;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        let base =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let dir_path = base.join(format!(
+            "ms-redir-redact-src-{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&dir_path)?;
+        let dir = TempDirGuard(dir_path);
+        let root = dir.0.join("www");
+        let list_dir = dir.0.join("lists");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&list_dir)?;
+        let list_path = list_dir.join("edge.txt");
+        std::fs::write(&list_path, b"203.0.113.5/32\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o750))?;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750))?;
+            std::fs::set_permissions(&list_dir, std::fs::Permissions::from_mode(0o750))?;
+            std::fs::set_permissions(&list_path, std::fs::Permissions::from_mode(0o640))?;
+        }
+
+        let kdl_escape = |p: &std::path::Path| -> String {
+            p.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let allowed_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+        let blocked_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+
+        for (router_redact, settings_redact) in [(true, false), (false, true)] {
+            let rd = if router_redact { "#true" } else { "#false" };
+            let kdl = format!(
+                r#"
+server {{
+    listen "127.0.0.1:8443"
+    listen "127.0.0.1:8080" redirect-https=#true
+    log-redirects #true
+    deny-list "{list}" label="edge"
+    telemetry {{
+        redact-logs {rd}
+    }}
+}}
+site "redir.example.test" {{
+    log-tag "acct-src"
+    root "{root}"
+}}
+"#,
+                list = kdl_escape(&list_path),
+                root = kdl_escape(&root),
+            );
+            let (cfg, _) = miraserve_config::parse_kdl("redact-src.kdl", &kdl)?;
+            let engine = HttpEngine::from_config(
+                &cfg,
+                Arc::new(miraserve_tls::AcmeChallengeStore::new()),
+                None,
+                8443,
+            )?;
+
+            // Deliberately split the two independent ArcSwaps (`router` vs `settings`) to
+            // simulate the transient reload window under A6.
+            engine.settings.rcu(|current| {
+                let mut next = (**current).clone();
+                next.redact_logs = settings_redact;
+                next
+            });
+            assert_eq!(engine.router.load().redact_logs(), router_redact);
+            assert_eq!(engine.settings.load().redact_logs, settings_redact);
+
+            let capture = Capture::default();
+            let writer = capture.clone();
+            let dispatch = tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+
+            let cases: &[(&str, &str, IpAddr, StatusCode, bool, &str)] = &[
+                (
+                    "ordinary 308",
+                    "redir.example.test",
+                    allowed_peer,
+                    StatusCode::PERMANENT_REDIRECT,
+                    router_redact,
+                    " scheme=\"http\" log_tag=\"acct-src\"",
+                ),
+                (
+                    "ordinary 421",
+                    "unknown.example.test",
+                    allowed_peer,
+                    StatusCode::MISDIRECTED_REQUEST,
+                    router_redact,
+                    " scheme=\"http\"",
+                ),
+                (
+                    "async deny 403",
+                    "redir.example.test",
+                    blocked_peer,
+                    StatusCode::FORBIDDEN,
+                    settings_redact,
+                    " deny=\"deny-list:edge\" scheme=\"http\"",
+                ),
+            ];
+
+            for &(label, host, peer, expected_status, expect_redacted, expected_suffix) in cases {
+                if let Ok(mut buf) = capture.0.lock() {
+                    buf.clear();
+                }
+                let req = Request::builder()
+                    .uri("/p?token=secret")
+                    .header(HOST, host)
+                    .body(empty_http_body())?;
+                let ctx = RequestContext {
+                    client_ip: Some(peer),
+                    remote_port: Some(41_000),
+                    server_addr: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    server_port: 80,
+                    is_https: false,
+                    tls: None,
+                };
+                let status = async {
+                    let resp = engine.handle_redirect_listener_request(req, &ctx).await;
+                    let status = resp.status();
+                    let _ = resp.into_body().collect().await?;
+                    Ok::<_, Box<dyn std::error::Error>>(status)
+                }
+                .with_subscriber(dispatch.clone())
+                .await?;
+                assert_eq!(status, expected_status, "{label}");
+
+                let captured =
+                    String::from_utf8(capture.0.lock().map(|b| b.clone()).unwrap_or_default())?;
+                let lines: Vec<&str> = captured
+                    .lines()
+                    .filter(|l| l.contains(" INFO http request "))
+                    .collect();
+                assert_eq!(
+                    lines.len(),
+                    1,
+                    "{label} (router_redact={router_redact}, settings_redact={settings_redact}): {lines:?}"
+                );
+                let line = lines
+                    .first()
+                    .copied()
+                    .ok_or("missing captured access line")?;
+                let expected_target = if expect_redacted {
+                    " target=\"/p?token=[REDACTED]\" "
+                } else {
+                    " target=\"/p?token=secret\" "
+                };
+                let expected_tail = format!(" redacted={expect_redacted}{expected_suffix}");
+                assert!(
+                    line.contains(expected_target) && line.ends_with(&expected_tail),
+                    "{label} (router_redact={router_redact}, settings_redact={settings_redact}) expected target={expected_target:?} and tail={expected_tail:?}, got: {line}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -1589,6 +1589,180 @@ tok-golden.thumbprint",
     Ok(())
 }
 
+/// Raw-TCP wire-byte comparison with `server.log-redirects` OFF vs ON for the tagged 308
+/// (HTTP/1.1 & HTTP/1.0), untagged 308, tracked 421, and specified rejection fixtures
+/// (`400`/`413`/`414`/`431`). Reuses [`normalize_v012_wire_response`] so any added header
+/// (such as an exposed `x-request-id` on a logged `308`) fails the comparison.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn redirect_listener_log_redirects_off_vs_on_raw_tcp_wire_parity() -> TestResult {
+    let root = TempDir::new("wire-redirlog")?;
+    fs::write(root.path.join("index.html"), b"wire-site")?;
+    let root_str = root.kdl_str();
+
+    let render_kdl =
+        |tls_port: u16, http_port: u16, log_redirects: bool, max_header_bytes: &str| -> String {
+            let lr = if log_redirects { "#true" } else { "#false" };
+            format!(
+                r#"
+server {{
+    listen "127.0.0.1:{tls_port}" protocols="h1"
+    listen "127.0.0.1:{http_port}" redirect-https=#true
+    log-redirects {lr}
+    limits {{
+        max-header-bytes "{max_header_bytes}"
+        max-body-bytes "128B"
+    }}
+}}
+site "redir.example.test" {{
+    log-tag "acct-wire"
+    root "{root_str}"
+}}
+site "untagged.example.test" {{
+    root "{root_str}"
+}}
+"#
+            )
+        };
+
+    let (server, _tls_addr, http_addr, tls_port, http_port) =
+        start_server_retrying(|tls_port, http_port| render_kdl(tls_port, http_port, false, "1KiB"))
+            .await?;
+
+    let req_414 = format!(
+        "GET /{} HTTP/1.1\r\nHost: redir.example.test\r\nConnection: close\r\n\r\n",
+        "x".repeat(8_200)
+    );
+    let req_431 = format!(
+        "GET / HTTP/1.1\r\nHost: redir.example.test\r\nX-Big: {}\r\nConnection: close\r\n\r\n",
+        "h".repeat(1_200)
+    );
+    // Phase 1 (`max-header-bytes "1KiB"`, hyper `max_buf_size = 8192`): covers 308, 421, 400,
+    // 413, and 431 (1200-byte header fits inside hyper's 8192-byte buffer and hits MiraServe's
+    // 1KiB `validate_request_framing` budget).
+    let phase1_fixtures: Vec<(&str, &[u8], &str)> = vec![
+        (
+            "tagged 308 HTTP/1.1",
+            b"GET /docs?token=secret&q=1 HTTP/1.1\r\nHost: REDIR.EXAMPLE.TEST\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 308 Permanent Redirect\r\n",
+        ),
+        (
+            "tagged 308 HTTP/1.0",
+            b"GET /docs?token=secret&q=1 HTTP/1.0\r\nHost: REDIR.EXAMPLE.TEST\r\n\r\n",
+            "HTTP/1.0 308 Permanent Redirect\r\n",
+        ),
+        (
+            "untagged 308 HTTP/1.1",
+            b"GET /plain HTTP/1.1\r\nHost: untagged.example.test\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 308 Permanent Redirect\r\n",
+        ),
+        (
+            "tracked 421 unknown host",
+            b"GET /probe HTTP/1.1\r\nHost: unknown.unlisted.test\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 421 Misdirected Request\r\n",
+        ),
+        (
+            "400 invalid host",
+            b"GET /bad-host HTTP/1.1\r\nHost: bad..host\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n",
+        ),
+        (
+            "400 missing host HTTP/1.0",
+            b"GET /no-host HTTP/1.0\r\n\r\n",
+            "HTTP/1.0 400 Bad Request\r\n",
+        ),
+        (
+            "400 framing dot-segment",
+            b"GET /a/../b HTTP/1.1\r\nHost: redir.example.test\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n",
+        ),
+        (
+            "413 payload too large",
+            b"POST /upload HTTP/1.1\r\nHost: redir.example.test\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 413 Payload Too Large\r\n",
+        ),
+        (
+            "431 header fields too large",
+            req_431.as_bytes(),
+            "HTTP/1.1 431 Request Header Fields Too Large\r\n",
+        ),
+    ];
+
+    let mut off_phase1 = Vec::with_capacity(phase1_fixtures.len());
+    for &(label, raw_req, expected_status_line) in &phase1_fixtures {
+        let raw_off = raw_tcp_exchange(http_addr, raw_req).await?;
+        let norm_off = normalize_v012_wire_response(&raw_off)?;
+        assert!(
+            norm_off.starts_with(expected_status_line),
+            "OFF {label}: expected status line {expected_status_line:?}, got:\n{norm_off}"
+        );
+        off_phase1.push(norm_off);
+    }
+
+    // Reload the exact same running server to `log-redirects #true` so ports and bindings match.
+    server.reload_from_str(
+        "wire-on-1k.kdl",
+        &render_kdl(tls_port, http_port, true, "1KiB"),
+    )?;
+
+    for ((label, raw_req, expected_status_line), norm_off) in
+        phase1_fixtures.iter().zip(off_phase1.iter())
+    {
+        let raw_on = raw_tcp_exchange(http_addr, raw_req).await?;
+        let norm_on = normalize_v012_wire_response(&raw_on)?;
+        assert!(
+            norm_on.starts_with(expected_status_line),
+            "ON {label}: expected status line {expected_status_line:?}, got:\n{norm_on}"
+        );
+        assert_eq!(
+            &norm_on, norm_off,
+            "wire bytes differed between log-redirects OFF and ON for {label}"
+        );
+        if label.contains("308") {
+            assert!(
+                !norm_on.contains("x-request-id:"),
+                "logged 308 must not expose x-request-id header: {norm_on:?}"
+            );
+            // Self-check: injecting an extra header into the ON response must break equality.
+            let injected_extra =
+                raw_on.replacen("\r\n\r\n", "\r\nx-extra-header: leaked\r\n\r\n", 1);
+            let norm_injected = normalize_v012_wire_response(&injected_extra)?;
+            assert_ne!(
+                &norm_injected, norm_off,
+                "wire comparison must detect an extra header on {label}"
+            );
+        }
+    }
+
+    // Phase 2 (`max-header-bytes "16KiB"`, hyper `max_buf_size = 16384`): an 8200-byte URI
+    // passes hyper's header read buffer and reaches MiraServe's 8192-byte `414 URI Too Long`
+    // framing rejection.
+    server.reload_from_str(
+        "wire-off-16k.kdl",
+        &render_kdl(tls_port, http_port, false, "16KiB"),
+    )?;
+    let raw_414_off = raw_tcp_exchange(http_addr, req_414.as_bytes()).await?;
+    let norm_414_off = normalize_v012_wire_response(&raw_414_off)?;
+    assert!(
+        norm_414_off.starts_with("HTTP/1.1 414 URI Too Long\r\n"),
+        "OFF 414: unexpected response:\n{norm_414_off}"
+    );
+
+    server.reload_from_str(
+        "wire-on-16k.kdl",
+        &render_kdl(tls_port, http_port, true, "16KiB"),
+    )?;
+    let raw_414_on = raw_tcp_exchange(http_addr, req_414.as_bytes()).await?;
+    let norm_414_on = normalize_v012_wire_response(&raw_414_on)?;
+    assert_eq!(
+        norm_414_on, norm_414_off,
+        "wire bytes differed between log-redirects OFF and ON for 414 URI too long"
+    );
+
+    server.shutdown().await;
+    Ok(())
+}
+
 /// For both `[::1]:80` and `[::1]`, serve mode returns 200 and redirect mode returns the
 /// normalized 400 Bad Request fixture.
 #[tokio::test]

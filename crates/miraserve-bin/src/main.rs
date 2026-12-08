@@ -101,7 +101,7 @@ fn print_version() -> ExitCode {
     );
     let _ = writeln!(
         stdout,
-        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list"
+        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects"
     );
     ExitCode::SUCCESS
 }

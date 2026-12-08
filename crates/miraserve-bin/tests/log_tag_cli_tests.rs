@@ -117,7 +117,7 @@ fn assert_untagged_cli_invariants(label: &str, out: &Output) -> TestResult {
             let s = String::from_utf8_lossy(&out.stdout);
             assert!(
                 s.lines().any(|l| {
-                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list"
+                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects"
                 }),
                 "features line changed: {s}"
             );

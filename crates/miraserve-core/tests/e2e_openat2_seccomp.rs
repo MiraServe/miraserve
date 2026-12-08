@@ -18,7 +18,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, mpsc};
@@ -64,11 +63,6 @@ fn make_temp_dir(tag: &str) -> Result<PathBuf, std::io::Error> {
     ));
     fs::create_dir_all(&path)?;
     Ok(path)
-}
-
-fn reserve_free_port() -> Result<u16, std::io::Error> {
-    let sock = StdTcpListener::bind("127.0.0.1:0")?;
-    Ok(sock.local_addr()?.port())
 }
 
 /// Probes whether the running Linux kernel enforces Landlock LSM by installing a minimal policy on
@@ -471,15 +465,18 @@ async fn run_child_scenario(expect_openat2_allowed: bool) -> TestResult {
     }
 
     let (helper_tx, helper_handle) = spawn_unconfined_helper();
-    let tls_port = reserve_free_port()?;
+    // Bind port 0 and read the assigned address from `server.bound_listeners()`.
     let kdl = format!(
-        "server {{\n    listen \"127.0.0.1:{tls_port}\" protocols=\"h1\"\n    workers 1\n    sandbox {{ landlock #{use_landlock}; seccomp \"strict\" }}\n}}\n\
+        "server {{\n    listen \"127.0.0.1:8443\" protocols=\"h1\"\n    workers 1\n    sandbox {{ landlock #{use_landlock}; seccomp \"strict\" }}\n}}\n\
          site \"cached.openat2.test\" {{\n    root \"{}\"\n    file-cache \"60s\"\n}}\n\
          site \"plain.openat2.test\" {{\n    root \"{}\"\n}}\n",
         kdl_escape_path(&cached_root),
         kdl_escape_path(&plain_root),
     );
-    let (cfg, _) = parse_kdl("openat2-seccomp.kdl", &kdl)?;
+    let (mut cfg, _) = parse_kdl("openat2-seccomp.kdl", &kdl)?;
+    for listen in &mut cfg.server.listeners {
+        listen.addr.port = 0;
+    }
 
     if expect_openat2_allowed {
         assert!(probe_openat2_refused().is_none());
@@ -654,7 +651,6 @@ async fn run_kill_openat2_proxy_child(
         }
     });
 
-    let tls_port = reserve_free_port()?;
     let protocols = if use_h2 { "h2,h1" } else { "h1" };
     let tenant_dir = if with_quarantined_static_tenant {
         let dir = make_temp_dir("kill-openat2-tenant")?;
@@ -684,7 +680,7 @@ site "quarantined-tenant.test" {{
     let kdl = format!(
         r#"
 server {{
-    listen "127.0.0.1:{tls_port}" protocols="{protocols}"
+    listen "127.0.0.1:8443" protocols="{protocols}"
     sandbox {{ landlock #false; seccomp "strict" }}
 }}
 site "kill-openat2.test" {{
@@ -698,6 +694,9 @@ site "kill-openat2.test" {{
 "#
     );
     let (mut cfg, _) = parse_kdl("kill-openat2-proxy.kdl", &kdl)?;
+    for listen in &mut cfg.server.listeners {
+        listen.addr.port = 0;
+    }
     if with_quarantined_static_tenant {
         // Preflight quarantines the missing-root tenant (clearing its root paths while retaining
         // its `static` route declaration). Both `check --fs`'s classified advisory and runtime
@@ -915,13 +914,12 @@ async fn run_openat2_level_child(mode: &str) -> TestResult {
     let www = tmp_path.join("www");
     fs::create_dir_all(&www)?;
     fs::write(www.join("index.html"), b"ok")?;
-    let tls_port = reserve_free_port()?;
 
     let www_escaped = kdl_escape_path(&www);
     let (kdl, expected_level, expected_impact) = match mode {
         "default_h2_static" => (
             format!(
-                "server {{\n    listen \"127.0.0.1:{tls_port}\"\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
+                "server {{\n    listen \"127.0.0.1:8443\"\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
                  site \"level.openat2.test\" {{\n    root \"{www_escaped}\"\n}}\n"
             ),
             tracing::Level::INFO,
@@ -929,7 +927,7 @@ async fn run_openat2_level_child(mode: &str) -> TestResult {
         ),
         "file_cache_zero_budget" => (
             format!(
-                "server {{\n    listen \"127.0.0.1:{tls_port}\"\n    limits {{ file-cache-bytes \"0\" }}\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
+                "server {{\n    listen \"127.0.0.1:8443\"\n    limits {{ file-cache-bytes \"0\" }}\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
                  site \"level.openat2.test\" {{\n    root \"{www_escaped}\"\n    file-cache \"5s\"\n}}\n"
             ),
             tracing::Level::INFO,
@@ -937,7 +935,7 @@ async fn run_openat2_level_child(mode: &str) -> TestResult {
         ),
         "file_cache_enabled" => (
             format!(
-                "server {{\n    listen \"127.0.0.1:{tls_port}\"\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
+                "server {{\n    listen \"127.0.0.1:8443\"\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
                  site \"level.openat2.test\" {{\n    root \"{www_escaped}\"\n    file-cache \"5s\"\n}}\n"
             ),
             tracing::Level::WARN,
@@ -946,7 +944,7 @@ async fn run_openat2_level_child(mode: &str) -> TestResult {
         ),
         "workers_non_shared" => (
             format!(
-                "server {{\n    listen \"127.0.0.1:{tls_port}\"\n    workers 1\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
+                "server {{\n    listen \"127.0.0.1:8443\"\n    workers 1\n    sandbox {{ landlock #false; seccomp \"strict\" }}\n}}\n\
                  site \"level.openat2.test\" {{\n    root \"{www_escaped}\"\n}}\n"
             ),
             tracing::Level::WARN,
@@ -956,7 +954,10 @@ async fn run_openat2_level_child(mode: &str) -> TestResult {
         other => return Err(format!("unknown level child mode: {other}").into()),
     };
 
-    let (cfg, _) = parse_kdl("openat2-level.kdl", &kdl)?;
+    let (mut cfg, _) = parse_kdl("openat2-level.kdl", &kdl)?;
+    for listen in &mut cfg.server.listeners {
+        listen.addr.port = 0;
+    }
     let server = MiraServeServer::start(
         Arc::new(ConfigStore::new(cfg)),
         ServerOptions {

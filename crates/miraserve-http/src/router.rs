@@ -128,8 +128,10 @@ pub struct CompiledRouter {
     server_deny_lists: Arc<[CompiledNamedDenyList]>,
     /// True when at least one server-wide deny list has at least one entry.
     server_lists_active: bool,
-    /// Configured `server.telemetry.redact_logs` flag used by standalone `serve_https_redirect`.
+    /// Configured `server.telemetry.redact_logs` flag used by redirect access-log builders.
     redact_logs: bool,
+    /// Configured `server.log-redirects` flag for opt-in redirect-responder access logging.
+    log_redirects: bool,
 }
 
 /// Why a compiled site answers 503 as a whole, with its warning code: isolated before
@@ -979,12 +981,24 @@ struct DeferredAcmeDenyCheck {
     route_idx: usize,
 }
 
-/// Metadata returned when the redirect branch denies a request via server deny lists (§4.2).
+/// Metadata returned when the redirect responder produces a logged response:
+/// either a server deny-list `403` refusal or an opt-in (`server.log-redirects`)
+/// ordinary `308` redirect / unknown-host `421` response.
 #[derive(Debug, Clone)]
-pub(crate) struct RedirectDenyInfo {
-    pub(crate) cause: DenyCause,
-    pub(crate) policy_ip: Option<IpAddr>,
-    pub(crate) validated_host: String,
+pub(crate) enum RedirectLogInfo {
+    /// Server deny-list `403` refusal (§4.2).
+    Deny {
+        cause: DenyCause,
+        policy_ip: Option<IpAddr>,
+        validated_host: String,
+    },
+    /// Opt-in redirect-responder `308` or unknown-host `421` record (`server.log-redirects`).
+    Ordinary {
+        client_ip: Option<IpAddr>,
+        validated_host: String,
+        log_tag: Option<Arc<str>>,
+        redact_logs: bool,
+    },
 }
 
 /// Exact site route pattern eligible for the site-route ACME exemption (A3, A13, A14 item 1).
@@ -2203,6 +2217,7 @@ impl CompiledRouter {
             server_deny_lists,
             server_lists_active,
             redact_logs: config.server.telemetry.redact_logs,
+            log_redirects: config.server.log_redirects,
         })
     }
 
@@ -2216,6 +2231,12 @@ impl CompiledRouter {
     #[must_use]
     pub(crate) const fn redact_logs(&self) -> bool {
         self.redact_logs
+    }
+
+    /// Returns the configured `server.log-redirects` setting of this router snapshot.
+    #[must_use]
+    pub(crate) const fn log_redirects(&self) -> bool {
+        self.log_redirects
     }
 
     /// Evaluates the server exempt file and server-wide deny lists in §3.5 order.
@@ -4657,10 +4678,12 @@ const fn hex_digit(b: u8) -> Option<u8> {
 /// Handles plaintext HTTP `redirect-https=true` listeners:
 /// - Runs full RFC 9110/9112 anti-smuggling validation first.
 /// - Serves active domain-scoped RFC 8555 ACME HTTP-01 challenges under `/.well-known/acme-challenge/`.
-/// - Rejects unconfigured hosts (`421 Misdirected Request`).
+/// - Rejects unconfigured hosts (`421 Misdirected Request`), wrapped in the ordinary tracked
+///   access-log response body when `server.log-redirects` is enabled.
 /// - Enforces server deny lists when active (peerless API treats the visitor address as unknown),
 ///   wrapping the `403` refusal in the ordinary tracked access-log response body.
-/// - Redirects configured hosts to `https://` with `308 Permanent Redirect`.
+/// - Redirects configured hosts to `https://` with `308 Permanent Redirect`, wrapped in the
+///   ordinary tracked access-log response body when `server.log-redirects` is enabled.
 ///
 /// Callers with a [`TelemetryRegistry`] that also want the `deny_list` security-block counter
 /// updated should use [`serve_https_redirect_with_telemetry`].
@@ -4705,9 +4728,10 @@ fn serve_https_redirect_impl(
     acme_challenges: &AcmeChallengeStore,
     telemetry: Option<&Arc<TelemetryRegistry>>,
 ) -> Response<HttpBody> {
-    let started = router.server_lists_active().then(std::time::Instant::now);
+    let started =
+        (router.server_lists_active() || router.log_redirects()).then(std::time::Instant::now);
     let request_id = generate_request_id_inline();
-    let (resp, deny_info) = serve_https_redirect_with_request_id_with_peer(
+    let (resp, log_info) = serve_https_redirect_with_request_id_with_peer(
         req,
         https_port,
         limits,
@@ -4717,11 +4741,11 @@ fn serve_https_redirect_impl(
         None,
         telemetry.map(Arc::as_ref),
     );
-    if let Some(deny_info) = deny_info {
-        return crate::wrap_redirect_deny_response(
+    if let Some(log_info) = log_info {
+        return crate::wrap_redirect_logged_response(
             req,
             resp,
-            deny_info,
+            log_info,
             started.unwrap_or_else(std::time::Instant::now),
             request_id,
             None,
@@ -4730,6 +4754,24 @@ fn serve_https_redirect_impl(
         );
     }
     resp.map(PipeRespBody::into_http_body)
+}
+
+fn make_ordinary_redirect_log<B>(
+    req: &Request<B>,
+    router: &CompiledRouter,
+    peer_ip: Option<IpAddr>,
+    validated_host: &str,
+    log_tag: Option<&Arc<str>>,
+) -> Option<RedirectLogInfo> {
+    if !router.log_redirects {
+        return None;
+    }
+    Some(RedirectLogInfo::Ordinary {
+        client_ip: resolve_effective_client_ip(peer_ip, req.headers(), &router.trusted_proxies),
+        validated_host: validated_host.to_owned(),
+        log_tag: log_tag.map(Arc::clone),
+        redact_logs: router.redact_logs,
+    })
 }
 
 /// Returns `true` when a request arriving on a `redirect-https=#true` listener should be
@@ -4774,7 +4816,7 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
     request_id: &str,
     peer_ip: Option<IpAddr>,
     telemetry: Option<&TelemetryRegistry>,
-) -> (Response<PipeRespBody>, Option<RedirectDenyInfo>) {
+) -> (Response<PipeRespBody>, Option<RedirectLogInfo>) {
     let raw_host = extract_request_host_ref(req);
     if let Err(rejection) = validate_request_framing(req, limits) {
         let meta = ErrorMeta::from_request(
@@ -4818,10 +4860,7 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
         {
             return (resp, None);
         }
-        return (
-            finish_https_redirect(req, raw_host, https_port, router, &err_meta),
-            None,
-        );
+        return finish_https_redirect(req, raw_host, https_port, router, &err_meta, peer_ip);
     }
 
     // Active server deny lists on the redirect branch follow A3 steps 1..8:
@@ -4832,12 +4871,11 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
     let Some(host) = raw_host else {
         return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
     };
-    if !router.matches_configured_host(host) {
-        return (
-            err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None),
-            None,
-        );
-    }
+    let Some((_, site)) = router.match_site_indexed(Some(host)) else {
+        let resp = err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
+        let log_info = make_ordinary_redirect_log(req, router, peer_ip, host, None);
+        return (resp, log_info);
+    };
 
     let acme_candidate = classify_acme_candidate(req.method(), canonical_path.as_ref(), path_flags);
     if let AcmeCandidate::GetOrHead(token) = acme_candidate
@@ -4872,7 +4910,7 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
         apply_deny_list_headers(resp.headers_mut());
         return (
             resp,
-            Some(RedirectDenyInfo {
+            Some(RedirectLogInfo::Deny {
                 cause,
                 policy_ip,
                 validated_host: host.to_owned(),
@@ -4884,10 +4922,13 @@ pub(crate) async fn serve_https_redirect_with_request_id_async<B>(
         return (acme_method_not_allowed_response(&err_meta), None);
     }
 
-    (
-        build_https_redirect_for_host(req, host, https_port, &err_meta),
-        None,
-    )
+    let resp = build_https_redirect_for_host(req, host, https_port, &err_meta);
+    let log_info = if router.log_redirects && resp.status() == StatusCode::PERMANENT_REDIRECT {
+        make_ordinary_redirect_log(req, router, peer_ip, host, site.log_tag.as_ref())
+    } else {
+        None
+    };
+    (resp, log_info)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -4900,7 +4941,7 @@ pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
     request_id: &str,
     peer_ip: Option<IpAddr>,
     telemetry: Option<&TelemetryRegistry>,
-) -> (Response<PipeRespBody>, Option<RedirectDenyInfo>) {
+) -> (Response<PipeRespBody>, Option<RedirectLogInfo>) {
     let raw_host = extract_request_host_ref(req);
     if let Err(rejection) = validate_request_framing(req, limits) {
         let meta = ErrorMeta::from_request(
@@ -4943,10 +4984,7 @@ pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
         {
             return (resp, None);
         }
-        return (
-            finish_https_redirect(req, raw_host, https_port, router, &err_meta),
-            None,
-        );
+        return finish_https_redirect(req, raw_host, https_port, router, &err_meta, peer_ip);
     }
 
     // Original authority was already validated once by `validate_request_framing`; use the
@@ -4954,12 +4992,11 @@ pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
     let Some(host) = raw_host else {
         return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
     };
-    if !router.matches_configured_host(host) {
-        return (
-            err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None),
-            None,
-        );
-    }
+    let Some((_, site)) = router.match_site_indexed(Some(host)) else {
+        let resp = err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
+        let log_info = make_ordinary_redirect_log(req, router, peer_ip, host, None);
+        return (resp, log_info);
+    };
 
     let acme_candidate = classify_acme_candidate(req.method(), canonical_path.as_ref(), path_flags);
     if let AcmeCandidate::GetOrHead(token) = acme_candidate
@@ -4992,7 +5029,7 @@ pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
         apply_deny_list_headers(resp.headers_mut());
         return (
             resp,
-            Some(RedirectDenyInfo {
+            Some(RedirectLogInfo::Deny {
                 cause,
                 policy_ip,
                 validated_host: host.to_owned(),
@@ -5004,10 +5041,13 @@ pub(crate) fn serve_https_redirect_with_request_id_with_peer<B>(
         return (acme_method_not_allowed_response(&err_meta), None);
     }
 
-    (
-        build_https_redirect_for_host(req, host, https_port, &err_meta),
-        None,
-    )
+    let resp = build_https_redirect_for_host(req, host, https_port, &err_meta);
+    let log_info = if router.log_redirects && resp.status() == StatusCode::PERMANENT_REDIRECT {
+        make_ordinary_redirect_log(req, router, peer_ip, host, site.log_tag.as_ref())
+    } else {
+        None
+    };
+    (resp, log_info)
 }
 
 fn finish_https_redirect<B>(
@@ -5016,21 +5056,30 @@ fn finish_https_redirect<B>(
     https_port: u16,
     router: &CompiledRouter,
     err_meta: &ErrorMeta<'_>,
-) -> Response<PipeRespBody> {
+    peer_ip: Option<IpAddr>,
+) -> (Response<PipeRespBody>, Option<RedirectLogInfo>) {
     let Some(host) = raw_host else {
-        return err_meta.framing_error(StatusCode::BAD_REQUEST);
+        return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
     };
 
     if !is_valid_rfc3986_host_port(host) {
-        return err_meta.framing_error(StatusCode::BAD_REQUEST);
+        return (err_meta.framing_error(StatusCode::BAD_REQUEST), None);
     }
 
     // Only redirect hosts configured in MiraServe.
-    if !router.matches_configured_host(host) {
-        return err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
-    }
+    let Some((_, site)) = router.match_site_indexed(Some(host)) else {
+        let resp = err_meta.render_error(StatusCode::MISDIRECTED_REQUEST, None, None);
+        let log_info = make_ordinary_redirect_log(req, router, peer_ip, host, None);
+        return (resp, log_info);
+    };
 
-    build_https_redirect_for_host(req, host, https_port, err_meta)
+    let resp = build_https_redirect_for_host(req, host, https_port, err_meta);
+    let log_info = if router.log_redirects && resp.status() == StatusCode::PERMANENT_REDIRECT {
+        make_ordinary_redirect_log(req, router, peer_ip, host, site.log_tag.as_ref())
+    } else {
+        None
+    };
+    (resp, log_info)
 }
 
 fn build_https_redirect_for_host<B>(

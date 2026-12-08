@@ -56,6 +56,10 @@ pub struct ServerConfig {
     /// Server-wide IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_lists: Vec<DenyListConfig>,
+    /// Emit access-log records for ordinary `308` redirects and unknown-host `421` responses
+    /// produced by the `redirect-https=#true` responder (`log-redirects #true | #false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_redirects: bool,
 }
 
 /// Maximum number of server-wide `deny-list` declarations accepted in `server`.

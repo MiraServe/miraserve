@@ -319,6 +319,7 @@ impl<'a> ParserCtx<'a> {
         let mut seen_limits = false;
         let mut seen_telemetry = false;
         let mut seen_deny_list_exempt = false;
+        let mut seen_log_redirects = false;
         let mut deny_list_occurrences: usize = 0;
 
         for child in children.nodes() {
@@ -424,12 +425,25 @@ impl<'a> ParserCtx<'a> {
                         self.deny_list_meta.server_indices.push(idx);
                     }
                 }
+                "log-redirects" => {
+                    if !self.mark_singleton(
+                        &mut seen_log_redirects,
+                        "server.log-redirects",
+                        child.span(),
+                    ) {
+                        continue;
+                    }
+                    self.record_span("server.log-redirects", child.span());
+                    if let Some(enabled) = self.expect_single_bool_node(child) {
+                        config.log_redirects = enabled;
+                    }
+                }
                 other => {
                     self.push_error(
                         "E002",
                         format!("unknown directive '{other}' inside 'server'"),
                         Some(child.span()),
-                        Some("allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers, deny-list, deny-list-exempt"),
+                        Some("allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers, deny-list, deny-list-exempt, log-redirects"),
                     );
                 }
             }
