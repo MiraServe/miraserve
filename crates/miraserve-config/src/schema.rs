@@ -56,10 +56,40 @@ pub struct ServerConfig {
     /// Server-wide IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_lists: Vec<DenyListConfig>,
+    /// Optional server-wide per-address GCRA rate limit (`rate-limit ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// Optional server-wide rate-limit exemption file (`rate-limit-exempt "<path>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_exempt: Option<String>,
+    /// Enforcement mode for configured GCRA rate limits (`rate-limit-mode "on" | "detect"`).
+    #[serde(default, skip_serializing_if = "ServerRateLimitMode::is_on")]
+    pub rate_limit_mode: ServerRateLimitMode,
     /// Emit access-log records for ordinary `308` redirects and unknown-host `421` responses
     /// produced by the `redirect-https=#true` responder (`log-redirects #true | #false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_redirects: bool,
+}
+
+/// Enforcement mode for configured GCRA rate limits (`server { rate-limit-mode "on" | "detect" }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServerRateLimitMode {
+    /// Enforce configured server, site, and route GCRA rate limits with `429` (default).
+    #[default]
+    On,
+    /// Evaluate configured server, site, and route GCRA rate limits without returning `429`,
+    /// recording the first would-block cause in `detect="..."` and emitting `detected`
+    /// security events.
+    Detect,
+}
+
+impl ServerRateLimitMode {
+    /// Returns `true` when this mode is the default ([`Self::On`]).
+    #[must_use]
+    pub const fn is_on(&self) -> bool {
+        matches!(self, Self::On)
+    }
 }
 
 /// Maximum number of server-wide `deny-list` declarations accepted in `server`.
@@ -67,6 +97,9 @@ pub const MAX_SERVER_DENY_LISTS: usize = 16;
 
 /// Maximum number of per-site `deny-list` declarations accepted in one `site`.
 pub const MAX_SITE_DENY_LISTS: usize = 4;
+
+/// Maximum number of per-site `allow-list` declarations accepted in one `site`.
+pub const MAX_SITE_ALLOW_LISTS: usize = 4;
 
 /// Maximum distinct deny-list path keys permitted per activation (A1, `E319`).
 pub const MAX_DENY_LIST_DISTINCT_FILES: usize = 4_096;
@@ -252,6 +285,11 @@ pub fn first_deny_list_distinct_file_overflow_with_limit(
     {
         return Some(hit);
     }
+    if let Some(rl_exempt) = &config.server.rate_limit_exempt
+        && let Some(hit) = check("server.rate_limit_exempt".to_owned(), rl_exempt)
+    {
+        return Some(hit);
+    }
     for (idx, list) in config.server.deny_lists.iter().enumerate() {
         if let Some(hit) = check(format!("server.deny_lists[{idx}]"), &list.path) {
             return Some(hit);
@@ -261,6 +299,14 @@ pub fn first_deny_list_distinct_file_overflow_with_limit(
         for (list_idx, list) in site.deny_lists.iter().enumerate() {
             if let Some(hit) = check(
                 format!("sites[{site_idx}].deny_lists[{list_idx}]"),
+                &list.path,
+            ) {
+                return Some(hit);
+            }
+        }
+        for (list_idx, list) in site.allow_lists.iter().enumerate() {
+            if let Some(hit) = check(
+                format!("sites[{site_idx}].allow_lists[{list_idx}]"),
                 &list.path,
             ) {
                 return Some(hit);
@@ -1080,6 +1126,10 @@ pub struct SiteConfig {
     /// Per-site IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked after server lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_lists: Vec<DenyListConfig>,
+    /// Per-site IP/CIDR allow-only lists (`allow-list "<path>" label="<label>"`), evaluated
+    /// against the validated transport peer before deny lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_lists: Vec<DenyListConfig>,
     /// Optional per-site enforcement mode for deterministic preset blocks and explicit rewrite
     /// `deny` actions (`security-mode "on" | "detect" | "off"`).
     ///

@@ -7330,7 +7330,7 @@ fn version_features_line_appends_writable_set_in_order() -> TestResult {
         .ok_or("missing features line in `miraserve version`")?;
     assert_eq!(
         features_line,
-        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field",
+        "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, allow-list, server-rate-limit, rate-limit-deny-field",
         "features tokens must keep existing order and append log-redirects"
     );
     Ok(())

@@ -968,7 +968,7 @@ fn same_path_old_input_parity_against_f52beda_baseline() -> TestResult {
                 assert_eq!(cand_out.stderr.len(), 0);
                 let s = String::from_utf8_lossy(&cand_out.stdout);
                 assert!(s.lines().any(|l| {
-                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field"
+                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, allow-list, server-rate-limit, rate-limit-deny-field"
                 }));
             }
             "check --help" => {

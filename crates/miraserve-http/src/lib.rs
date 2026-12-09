@@ -42,10 +42,7 @@ use miraserve_telemetry::redact::{
     escape_log_controls_cow, redact_header_value_cow, redact_request_target_cow,
     redact_uri_query_cow,
 };
-use miraserve_telemetry::{
-    SecurityEventAction, SecurityEventKind, SecurityLogBindError, SecurityLogHandle,
-    TelemetryRegistry,
-};
+use miraserve_telemetry::{SecurityLogBindError, SecurityLogHandle, TelemetryRegistry};
 use miraserve_tls::AcmeChallengeStore;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -54,12 +51,14 @@ use tracing::{debug, info, warn};
 
 pub use basic_auth::users_file_alias_problem;
 pub use deny_list::{
-    CompiledDenyList, CompiledDenyLists, CompiledNamedDenyList, DenyListLoadError,
-    DenyListLoadOutcome, DenyListParseError, DenyListRefReport, DenyListScope,
-    DenyListShortPrefixWarning, MAX_DENY_LIST_AGGREGATE_BYTES, MAX_DENY_LIST_DISTINCT_FILES,
-    MAX_DENY_LIST_EXEMPT_ENTRIES, MAX_DENY_LIST_FILE_BYTES, MAX_DENY_LIST_TOTAL_ENTRIES,
-    ParentGrantCheck, ShortPrefixSummary, deny_list_refs_without_fs, load_deny_lists,
+    AllowListRefReport, CompiledDenyList, CompiledDenyLists, CompiledNamedDenyList,
+    DenyListLoadError, DenyListLoadOutcome, DenyListParseError, DenyListRefReport, DenyListScope,
+    DenyListShortPrefixWarning, MAX_ALLOW_LIST_ENTRIES, MAX_DENY_LIST_AGGREGATE_BYTES,
+    MAX_DENY_LIST_DISTINCT_FILES, MAX_DENY_LIST_EXEMPT_ENTRIES, MAX_DENY_LIST_FILE_BYTES,
+    MAX_DENY_LIST_TOTAL_ENTRIES, ParentGrantCheck, RateLimitExemptRefReport, ShortPrefixSummary,
+    allow_list_refs_without_fs, deny_list_refs_without_fs, load_deny_lists,
     load_deny_lists_with_grant_check, load_deny_lists_with_limits,
+    rate_limit_exempt_ref_without_fs,
 };
 pub use h2_intask::{H2ExecMode, H2ExecSelection, select_h2_exec_mode};
 #[cfg(any(test, feature = "test-h2-hooks"))]
@@ -1297,16 +1296,33 @@ impl HttpEngine {
         ) = match log_info {
             router::RedirectLogInfo::Deny {
                 cause,
-                policy_ip,
+                access_client_ip,
                 validated_host,
+                ..
             } => (
                 validated_host,
-                policy_ip,
+                access_client_ip,
                 deny_redact_logs,
                 Some(router::AccessLogOutcomeTag::Deny(cause)),
                 None,
                 true,
                 telemetry,
+            ),
+            router::RedirectLogInfo::Detect {
+                cause,
+                client_ip,
+                validated_host,
+                log_tag,
+                redact_logs,
+                ..
+            } => (
+                validated_host,
+                client_ip,
+                redact_logs,
+                Some(router::AccessLogOutcomeTag::Detect(cause)),
+                log_tag,
+                false,
+                None,
             ),
             router::RedirectLogInfo::Ordinary {
                 client_ip,
@@ -1432,8 +1448,10 @@ impl HttpEngine {
                 return (resp, None);
             }
         }
-        let redirect_started =
-            (router.server_lists_active() || router.log_redirects()).then(Instant::now);
+        let redirect_started = (router.server_lists_active()
+            || router.redirect_post_acme_policy()
+            || router.log_redirects())
+        .then(Instant::now);
         let request_id = pages::generate_request_id_inline();
         let resp = if let Some(req_ref) = req_slot.as_ref() {
             let (resp, log_info) = router::serve_https_redirect_with_request_id_async(
@@ -1449,30 +1467,13 @@ impl HttpEngine {
             .await;
             if let Some(log_info) = log_info {
                 let status_u16 = resp.status().as_u16();
-                if let (
-                    Some(sec_log),
-                    router::RedirectLogInfo::Deny {
-                        cause, policy_ip, ..
-                    },
-                ) = (self.security_log.as_deref(), &log_info)
-                {
-                    let raw_path = req_ref
-                        .uri()
-                        .path_and_query()
-                        .map_or_else(|| req_ref.uri().path(), http::uri::PathAndQuery::as_str);
-                    router::emit_security_event(
+                if let Some(sec_log) = self.security_log.as_deref() {
+                    router::emit_redirect_security_event(
                         sec_log,
+                        req_ref,
                         request_id.as_str(),
-                        SecurityEventKind::DenyList,
-                        SecurityEventAction::Blocked,
-                        cause.as_str(),
-                        "client-ip",
-                        "",
-                        None,
-                        *policy_ip,
+                        &log_info,
                         ctx.client_ip,
-                        req_ref.method(),
-                        raw_path,
                         status_u16,
                     );
                 }

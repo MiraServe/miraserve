@@ -126,7 +126,8 @@ pub(crate) struct CheckArgs {
     pub(crate) security_log: Option<PathBuf>,
 
     /// Maximum log file size in bytes before built-in rotation, matching
-    /// `miraserve run --log-max-bytes` (`0` disables built-in rotation).
+    /// `miraserve run --log-max-bytes` (`0` disables rotation for the runtime and access logs and
+    /// selects 64 MiB for the security log).
     #[arg(long, default_value_t = 0)]
     pub(crate) log_max_bytes: u64,
 
@@ -174,12 +175,22 @@ struct JsonCheckReport<'a> {
     warnings: Vec<ConfigIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deny_lists: Option<Vec<miraserve_core::DenyListRefReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_lists: Option<Vec<miraserve_core::AllowListRefReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit_exempt: Option<miraserve_core::RateLimitExemptRefReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     io_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<&'a Config>,
+}
+
+struct ListCheckReports {
+    deny_lists: Vec<miraserve_core::DenyListRefReport>,
+    allow_lists: Vec<miraserve_core::AllowListRefReport>,
+    rate_limit_exempt: Option<miraserve_core::RateLimitExemptRefReport>,
 }
 
 fn format_duration_short(d: std::time::Duration) -> String {
@@ -586,17 +597,11 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
 
     // Optional `--fs` disk readability,
     // symlink/overlap docroot confinement (`E301`), deny-list checks, & PEM/pair/keyd verification.
-    let (
-        fs_errors,
-        classified_for_notes,
-        socket_access_status,
-        deny_list_report,
-        deny_list_w036,
-    ): (
+    let (fs_errors, classified_for_notes, socket_access_status, list_reports, deny_list_w036): (
         Vec<ConfigIssue>,
         Option<Config>,
         FastCgiSocketAccessNotes,
-        Vec<miraserve_core::DenyListRefReport>,
+        ListCheckReports,
         Vec<miraserve_core::DenyListShortPrefixWarning>,
     ) = if args.fs {
         let check_landlock_grants =
@@ -622,7 +627,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                 extra_writable_dirs.push(cwd);
             }
         }
-        let (issues, _, classified, sock_notes, dl_report, dl_w036) =
+        let (issues, _, classified, sock_notes, reports, dl_w036) =
             collect_filesystem_issues_classified(
                 loaded,
                 cfg_path_opt,
@@ -631,13 +636,19 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                 check_landlock_grants,
                 &extra_writable_dirs,
             );
-        (issues, Some(classified), sock_notes, dl_report, dl_w036)
+        (issues, Some(classified), sock_notes, reports, dl_w036)
     } else {
+        let (deny_lists, allow_lists, rate_limit_exempt) =
+            miraserve_core::DenyListLoadOutcome::refs_without_fs(&loaded.config);
         (
             Vec::new(),
             None,
             FastCgiSocketAccessNotes::default(),
-            miraserve_core::deny_list_refs_without_fs(&loaded.config),
+            ListCheckReports {
+                deny_lists,
+                allow_lists,
+                rate_limit_exempt,
+            },
             Vec::new(),
         )
     };
@@ -770,6 +781,11 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
 
     match args.format {
         OutputFormat::Json => {
+            let ListCheckReports {
+                deny_lists: deny_list_report,
+                allow_lists: allow_list_report,
+                rate_limit_exempt: rate_limit_exempt_report,
+            } = list_reports;
             let report = JsonCheckReport {
                 valid: !failed,
                 strict: args.strict,
@@ -779,6 +795,8 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                 warnings: filtered_warnings,
                 notes,
                 deny_lists: Some(deny_list_report),
+                allow_lists: (!allow_list_report.is_empty()).then_some(allow_list_report),
+                rate_limit_exempt: rate_limit_exempt_report,
                 io_error: None,
                 config: if args.dump_normalized {
                     Some(&loaded.config)
@@ -1116,7 +1134,7 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
             } else if !args.quiet {
                 let mut stdout = io::stdout().lock();
                 if args.fs {
-                    for entry in &deny_list_report {
+                    for entry in &list_reports.deny_lists {
                         if let Some(count) = entry.entries {
                             if let Some(label) = entry.label.as_deref() {
                                 let _ = writeln!(
@@ -1131,6 +1149,24 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                                     entry.path
                                 );
                             }
+                        }
+                    }
+                    if let Some(entry) = &list_reports.rate_limit_exempt
+                        && let Some(count) = entry.entries
+                    {
+                        let _ = writeln!(
+                            stdout,
+                            "rate-limit-exempt: {count} entries ({})",
+                            entry.path
+                        );
+                    }
+                    for entry in &list_reports.allow_lists {
+                        if let Some(count) = entry.entries {
+                            let _ = writeln!(
+                                stdout,
+                                "allow-list \"{}\": {count} entries ({})",
+                                entry.label, entry.path
+                            );
                         }
                     }
                 }
@@ -2194,7 +2230,7 @@ fn collect_filesystem_issues_classified(
     Vec<QuarantinedSiteReport>,
     Config,
     FastCgiSocketAccessNotes,
-    Vec<miraserve_core::DenyListRefReport>,
+    ListCheckReports,
     Vec<miraserve_core::DenyListShortPrefixWarning>,
 ) {
     let config = &loaded.config;
@@ -2854,7 +2890,11 @@ fn collect_filesystem_issues_classified(
         quarantined,
         classified,
         socket_access_notes,
-        deny_list_outcome.report,
+        ListCheckReports {
+            deny_lists: deny_list_outcome.report,
+            allow_lists: deny_list_outcome.allow_list_report,
+            rate_limit_exempt: deny_list_outcome.rate_limit_exempt_report,
+        },
         deny_list_outcome.short_prefix_warnings,
     )
 }
@@ -2884,6 +2924,8 @@ fn handle_error(err: &ConfigError, args: &CheckArgs) -> ExitCode {
                 warnings: err.validation_warnings().to_vec(),
                 notes: err_notes,
                 deny_lists: None,
+                allow_lists: None,
+                rate_limit_exempt: None,
                 io_error,
                 config: None,
             };

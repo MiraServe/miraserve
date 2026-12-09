@@ -335,7 +335,7 @@ fn log_tag_untagged_is_none_and_generic_site_e002_help_unchanged() -> TestResult
     assert_eq!(
         e002.help.as_deref(),
         Some(
-            "allowed directives in 'site' are: preset, security-headers, security-mode, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"
+            "allowed directives in 'site' are: preset, security-headers, security-mode, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, allow-list, route"
         )
     );
     Ok(())

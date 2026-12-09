@@ -15,11 +15,11 @@ use crate::parser::{
 };
 use crate::schema::{
     AcmeChallenge, AiPublishConfig, AuditLogMode, Config, DotfilesPolicy, ErrorPagesConfig,
-    FastCgiTarget, KeyIsolation, MAX_SERVER_DENY_LISTS, MAX_SITE_DENY_LISTS,
+    FastCgiTarget, KeyIsolation, MAX_SERVER_DENY_LISTS, MAX_SITE_ALLOW_LISTS, MAX_SITE_DENY_LISTS,
     MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, PreflightCheck, PublishAuthMode,
-    RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode, SecurityHeadersPolicy,
-    ServerConfig, SiteConfig, SiteHttpMode, SiteSecurityMode, TelemetryConfig, TlsVersion,
-    WasmPluginConfig, deny_list_path_key, is_valid_deny_list_label,
+    RateLimitConfig, RateLimitKey, ReverseProxyConfig, RouteHandler, SeccompMode,
+    SecurityHeadersPolicy, ServerConfig, SiteConfig, SiteHttpMode, SiteSecurityMode,
+    TelemetryConfig, TlsVersion, WasmPluginConfig, deny_list_path_key, is_valid_deny_list_label,
 };
 use crate::units::{ByteSize, Protocol};
 
@@ -335,6 +335,17 @@ impl ValidatorCtx<'_> {
         if let Some(webroot) = &server.acme_webroot {
             self.validate_acme_webroot(webroot);
         }
+        if let Some(rl) = &server.rate_limit {
+            self.validate_rate_limit(rl, "server.rate-limit");
+            if rl.key != RateLimitKey::ClientIp {
+                self.error(
+                    "E204",
+                    "server 'rate-limit' supports only key=\"client-ip\"",
+                    "server.rate-limit",
+                    Some("remove 'key' or set key=\"client-ip\""),
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -361,6 +372,28 @@ impl ValidatorCtx<'_> {
             }
         }
 
+        let mut rate_limit_exempt_key: Option<String> = None;
+        if let Some(raw) = &config.server.rate_limit_exempt {
+            let key = "server.rate_limit_exempt";
+            if let Some(reason) = edge_whitespace_reason(raw) {
+                self.error(
+                    "E202",
+                    format!("server 'rate-limit-exempt' path {reason}"),
+                    key,
+                    Some(PATH_EDGE_WHITESPACE_HELP),
+                );
+            } else if let Some(reason) = deny_list_path_rejection(raw) {
+                self.error(
+                    "E313",
+                    format!("server 'rate-limit-exempt' path is not valid: {reason}"),
+                    key,
+                    Some("specify an absolute path without control characters, '.', '..', or a trailing '/'"),
+                );
+            } else {
+                rate_limit_exempt_key = Some(deny_list_path_key(raw));
+            }
+        }
+
         let server_overflow = self.deny_list_meta.server_overflow.or_else(|| {
             (config.server.deny_lists.len() > MAX_SERVER_DENY_LISTS)
                 .then_some(MAX_SERVER_DENY_LISTS)
@@ -379,6 +412,7 @@ impl ValidatorCtx<'_> {
 
         let mut server_labels: HashMap<&str, usize> = HashMap::new();
         let mut server_keys: HashMap<String, usize> = HashMap::new();
+        let mut all_deny_keys: HashSet<String> = HashSet::new();
         for (pos, entry) in config.server.deny_lists.iter().enumerate() {
             let idx = self
                 .deny_list_meta
@@ -425,6 +459,7 @@ impl ValidatorCtx<'_> {
                         Some("declare each deny-list file at most once inside 'server'"),
                     );
                 } else {
+                    all_deny_keys.insert(path_key.clone());
                     server_keys.insert(path_key, idx);
                 }
             }
@@ -451,6 +486,7 @@ impl ValidatorCtx<'_> {
             }
         }
 
+        let mut per_site_labels: Vec<HashMap<&str, usize>> = Vec::with_capacity(config.sites.len());
         for (site_idx, site) in config.sites.iter().enumerate() {
             let primary_host = site.hosts.first().map_or("<unnamed>", String::as_str);
             let site_overflow = self
@@ -524,6 +560,7 @@ impl ValidatorCtx<'_> {
                             Some("declare each deny-list file at most once inside one 'site'"),
                         );
                     } else {
+                        all_deny_keys.insert(path_key.clone());
                         site_keys.insert(path_key, idx);
                     }
                 }
@@ -557,6 +594,133 @@ impl ValidatorCtx<'_> {
                         ),
                         &key,
                         Some("give each deny list inside a site a unique label"),
+                    );
+                } else {
+                    site_labels.insert(entry.label.as_str(), idx);
+                }
+            }
+            per_site_labels.push(site_labels);
+        }
+
+        for (site_idx, site) in config.sites.iter().enumerate() {
+            let primary_host = site.hosts.first().map_or("<unnamed>", String::as_str);
+            let allow_overflow = self
+                .deny_list_meta
+                .site_allow_overflows
+                .get(site_idx)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    (site.allow_lists.len() > MAX_SITE_ALLOW_LISTS).then_some(MAX_SITE_ALLOW_LISTS)
+                });
+            if let Some(idx) = allow_overflow {
+                self.error(
+                    "E312",
+                    format!(
+                        "site '{primary_host}' 'allow-list' occurrence {} exceeds the limit of {MAX_SITE_ALLOW_LISTS} per-site allow lists",
+                        idx + 1
+                    ),
+                    &format!("sites[{site_idx}].allow_lists[{idx}]"),
+                    Some("declare at most 4 'allow-list' entries inside a 'site'"),
+                );
+            }
+
+            let allow_indices = self
+                .deny_list_meta
+                .site_allow_indices
+                .get(site_idx)
+                .map_or(&[][..], Vec::as_slice);
+            let mut site_labels = per_site_labels
+                .get_mut(site_idx)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let mut site_allow_keys: HashMap<String, usize> = HashMap::new();
+            for (pos, entry) in site.allow_lists.iter().enumerate() {
+                let idx = allow_indices.get(pos).copied().unwrap_or(pos);
+                let key = format!("sites[{site_idx}].allow_lists[{idx}]");
+
+                if let Some(reason) = edge_whitespace_reason(&entry.path) {
+                    self.error(
+                        "E202",
+                        format!("site 'allow-list' path on site '{primary_host}' {reason}"),
+                        &key,
+                        Some(PATH_EDGE_WHITESPACE_HELP),
+                    );
+                } else if let Some(reason) = deny_list_path_rejection(&entry.path) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "site 'allow-list' path on site '{primary_host}' is not valid: {reason}"
+                        ),
+                        &key,
+                        Some("specify an absolute path without control characters, '.', '..', or a trailing '/'"),
+                    );
+                } else {
+                    let path_key = deny_list_path_key(&entry.path);
+                    if exempt_key.as_deref() == Some(path_key.as_str()) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "site 'allow-list' path '{}' on site '{primary_host}' must not share a path key with 'deny-list-exempt'",
+                                entry.path
+                            ),
+                            &key,
+                            Some("use a separate file for 'allow-list'"),
+                        );
+                    } else if rate_limit_exempt_key.as_deref() == Some(path_key.as_str()) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "site 'allow-list' path '{}' on site '{primary_host}' must not share a path key with 'rate-limit-exempt'",
+                                entry.path
+                            ),
+                            &key,
+                            Some("use a separate file for 'allow-list'"),
+                        );
+                    } else if all_deny_keys.contains(&path_key) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "site 'allow-list' path '{}' on site '{primary_host}' must not share a path key with a 'deny-list'",
+                                entry.path
+                            ),
+                            &key,
+                            Some("use a separate file for 'allow-list'"),
+                        );
+                    } else if let Some(&first_idx) = site_allow_keys.get(&path_key) {
+                        self.error(
+                            "E313",
+                            format!(
+                                "duplicate 'allow-list' path key '{}' on site '{primary_host}' (already declared at index {first_idx})",
+                                entry.path
+                            ),
+                            &key,
+                            Some("declare each allow-list file at most once inside one 'site'"),
+                        );
+                    } else {
+                        site_allow_keys.insert(path_key, idx);
+                    }
+                }
+
+                if !is_valid_deny_list_label(&entry.label) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "invalid 'allow-list' label '{}' on site '{primary_host}'",
+                            entry.label
+                        ),
+                        &key,
+                        Some("labels must match [a-z0-9][a-z0-9_-]{0,31}"),
+                    );
+                } else if site_labels.contains_key(entry.label.as_str()) {
+                    self.error(
+                        "E313",
+                        format!(
+                            "duplicate list label '{}' on site '{primary_host}' (labels must be unique across deny-list and allow-list)",
+                            entry.label
+                        ),
+                        &key,
+                        Some("give each deny-list and allow-list inside a site a unique label"),
                     );
                 } else {
                     site_labels.insert(entry.label.as_str(), idx);
@@ -689,6 +853,7 @@ impl ValidatorCtx<'_> {
         inputs.extend(cfg.server.tls.cert.as_deref());
         inputs.extend(cfg.server.tls.client_ca.as_deref());
         inputs.extend(cfg.server.deny_list_exempt.as_deref());
+        inputs.extend(cfg.server.rate_limit_exempt.as_deref());
         for dl in &cfg.server.deny_lists {
             inputs.push(dl.path.as_str());
         }
@@ -700,6 +865,9 @@ impl ValidatorCtx<'_> {
             inputs.extend(s.basic_auth.as_ref().map(|a| a.users_file.as_str()));
             for dl in &s.deny_lists {
                 inputs.push(dl.path.as_str());
+            }
+            for al in &s.allow_lists {
+                inputs.push(al.path.as_str());
             }
             for r in &s.routes {
                 inputs.extend(r.basic_auth.as_ref().map(|a| a.users_file.as_str()));

@@ -107,9 +107,9 @@ site "example.test" {
     assert_eq!(
         e002.help.as_deref(),
         Some(
-            "allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers, deny-list, deny-list-exempt, log-redirects"
+            "allowed directives in 'server' are: listen, tls, sandbox, timeouts, limits, telemetry, allow-docroot, acme-webroot, workers, deny-list, deny-list-exempt, log-redirects, rate-limit, rate-limit-exempt, rate-limit-mode"
         ),
-        "server E002 help must equal the exact legacy hint plus `, log-redirects`"
+        "server E002 help must list the supported server directives"
     );
 
     // E003: unexpected property on `log-redirects`, and `log-redirects` property on `listen`.

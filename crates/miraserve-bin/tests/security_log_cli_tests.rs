@@ -1,5 +1,5 @@
 //! CLI integration tests for 0.1.14 phase A:
-//! - `miraserve version` capability tokens (`security-log, security-mode, rate-limit-deny-field`);
+//! - `miraserve version` capability tokens (`security-log, security-mode, allow-list, server-rate-limit, rate-limit-deny-field`);
 //! - `miraserve check` for `site.security-mode`, `W037`, `--allow-warning W037`, `--dump-normalized`,
 //!   and `--writable-set --security-log`;
 //! - `miraserve run --security-log` overlap/alias refusals, Unix permission checks, startup failure
@@ -197,7 +197,7 @@ fn check_security_mode_normalized_output_w037_and_version_features() -> TestResu
     let ver_out = String::from_utf8_lossy(&ver.stdout);
     assert!(
         ver_out.lines().any(|l| {
-            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field"
+            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, allow-list, server-rate-limit, rate-limit-deny-field"
         }),
         "unexpected version features line:\n{ver_out}"
     );

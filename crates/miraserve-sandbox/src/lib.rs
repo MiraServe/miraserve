@@ -727,6 +727,13 @@ impl SandboxPolicy {
             if let Some(exempt) = &config.server.deny_list_exempt {
                 dl_refs.push(("server.deny_list_exempt".to_owned(), None, exempt.as_str()));
             }
+            if let Some(rl_exempt) = &config.server.rate_limit_exempt {
+                dl_refs.push((
+                    "server.rate_limit_exempt".to_owned(),
+                    None,
+                    rl_exempt.as_str(),
+                ));
+            }
             for (idx, list) in config.server.deny_lists.iter().enumerate() {
                 dl_refs.push((
                     format!("server.deny_lists[{idx}]"),
@@ -738,6 +745,13 @@ impl SandboxPolicy {
                 for (list_idx, list) in site.deny_lists.iter().enumerate() {
                     dl_refs.push((
                         format!("sites[{site_idx}].deny_lists[{list_idx}]"),
+                        Some(list.label.clone()),
+                        list.path.as_str(),
+                    ));
+                }
+                for (list_idx, list) in site.allow_lists.iter().enumerate() {
+                    dl_refs.push((
+                        format!("sites[{site_idx}].allow_lists[{list_idx}]"),
                         Some(list.label.clone()),
                         list.path.as_str(),
                     ));
@@ -1992,6 +2006,13 @@ impl SandboxPolicy {
                 Path::new(exempt),
             );
         }
+        if let Some(rl_exempt) = &config.server.rate_limit_exempt {
+            push_protected_file_dir(
+                &mut protected_file_dirs,
+                "server rate-limit-exempt directory",
+                Path::new(rl_exempt),
+            );
+        }
         for list in &config.server.deny_lists {
             push_protected_file_dir(
                 &mut protected_file_dirs,
@@ -2004,6 +2025,13 @@ impl SandboxPolicy {
                 push_protected_file_dir(
                     &mut protected_file_dirs,
                     "site deny-list directory",
+                    Path::new(&list.path),
+                );
+            }
+            for list in &site.allow_lists {
+                push_protected_file_dir(
+                    &mut protected_file_dirs,
+                    "site allow-list directory",
                     Path::new(&list.path),
                 );
             }

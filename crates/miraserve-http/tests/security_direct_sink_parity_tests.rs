@@ -201,5 +201,127 @@ site "rl.test" {{
         l.ends_with(" redacted=true deny=\"rate-limit:site\" log_tag=\"s4\""),
         "line 5: {l}"
     );
+
+    // 6. Allow-list 403, server rate-limit 429, and rate-limit-mode "detect" on direct sink.
+    let allow_file = dir.path.join("allow.txt");
+    fs::write(&allow_file, b"203.0.113.10/32\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir.path, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&allow_file, fs::Permissions::from_mode(0o644))?;
+    }
+    let allow_kdl = kdl_path(&allow_file);
+    let kdl_b = format!(
+        r#"
+server {{
+    listen "127.0.0.1:8080" redirect-https=#true
+    listen "127.0.0.1:8443"
+    rate-limit requests=60 per="1m" burst=1 key="client-ip"
+}}
+site "allow.test" {{
+    log-tag "s5"
+    root "{root_kdl}"
+    allow-list "{allow_kdl}" label="edge"
+}}
+"#
+    );
+    let (cfg_b, _) = parse_kdl("sink-b.kdl", &kdl_b)?;
+    let engine_b = HttpEngine::from_config(
+        &cfg_b,
+        Arc::new(AcmeChallengeStore::new()),
+        Some(8443),
+        8443,
+    )?;
+
+    let send_b = |ip: IpAddr, uri: &'static str| {
+        let engine = &engine_b;
+        async move {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _guard = tracing::subscriber::set_default(sub);
+            let req = Request::builder()
+                .uri(uri)
+                .header(HOST, "allow.test")
+                .header(REFERER, NON_EMPTY_REFERER)
+                .body(empty_http_body())?;
+            let resp = engine
+                .handle_request(req, &https_ctx(ip, "allow.test"))
+                .await;
+            let status = resp.status();
+            let _ = resp.into_body().collect().await?;
+            Ok::<StatusCode, Box<dyn std::error::Error>>(status)
+        }
+    };
+
+    // Unlisted peer -> deny="allow-list:edge".
+    assert_eq!(send_b(peer, "/index.html").await?, StatusCode::FORBIDDEN);
+    let lines = take_lines();
+    let l = lines.first().ok_or("missing line 6")?;
+    assert!(l.contains(&format!(" referer=\"{EXPECTED_REDACTED_REFERER}\" ")));
+    assert!(
+        l.ends_with(" redacted=true deny=\"allow-list:edge\" log_tag=\"s5\""),
+        "line 6: {l}"
+    );
+
+    // Allowed peer hits server rate-limit burst=1 -> 2nd request deny="rate-limit:server".
+    let allowed_ip: IpAddr = "203.0.113.10".parse()?;
+    assert_eq!(send_b(allowed_ip, "/index.html").await?, StatusCode::OK);
+    let _ = take_lines();
+    assert_eq!(
+        send_b(allowed_ip, "/index.html").await?,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let lines = take_lines();
+    let l = lines.first().ok_or("missing line 7")?;
+    assert!(l.contains(&format!(" referer=\"{EXPECTED_REDACTED_REFERER}\" ")));
+    assert!(
+        l.ends_with(" redacted=true deny=\"rate-limit:server\" log_tag=\"s5\""),
+        "line 7: {l}"
+    );
+
+    // Detect mode on direct sink -> detect="rate-limit:server" with non-empty referer.
+    let kdl_det = format!(
+        r#"
+server {{
+    listen "127.0.0.1:8443"
+    rate-limit requests=60 per="1m" burst=1 key="client-ip"
+    rate-limit-mode "detect"
+}}
+site "det.test" {{
+    log-tag "s6"
+    root "{root_kdl}"
+}}
+"#
+    );
+    let (cfg_det, _) = parse_kdl("sink-det.kdl", &kdl_det)?;
+    let engine_det =
+        HttpEngine::from_config(&cfg_det, Arc::new(AcmeChallengeStore::new()), None, 8443)?;
+    for _ in 0..2 {
+        let sub = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        let req = Request::builder()
+            .uri("/index.html")
+            .header(HOST, "det.test")
+            .header(REFERER, NON_EMPTY_REFERER)
+            .body(empty_http_body())?;
+        let resp = engine_det
+            .handle_request(req, &https_ctx(allowed_ip, "det.test"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await?;
+    }
+    let lines = take_lines();
+    let l = lines.last().ok_or("missing line 8")?;
+    assert!(l.contains(&format!(" referer=\"{EXPECTED_REDACTED_REFERER}\" ")));
+    assert!(
+        l.ends_with(" redacted=true detect=\"rate-limit:server\" log_tag=\"s6\""),
+        "line 8: {l}"
+    );
     Ok(())
 }

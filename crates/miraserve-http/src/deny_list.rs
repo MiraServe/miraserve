@@ -29,8 +29,11 @@ pub const MAX_DENY_LIST_DISTINCT_FILES: usize = miraserve_config::MAX_DENY_LIST_
 /// Maximum raw valid entries across distinct files per activation (provisional per A12).
 pub const MAX_DENY_LIST_TOTAL_ENTRIES: usize = 4_000_000;
 
-/// Maximum raw valid entries permitted in `server.deny-list-exempt`.
+/// Maximum raw valid entries permitted in `server.deny-list-exempt` and `server.rate-limit-exempt`.
 pub const MAX_DENY_LIST_EXEMPT_ENTRIES: usize = 4_096;
+
+/// Maximum raw valid entries permitted in a single `site.allow-list` file.
+pub const MAX_ALLOW_LIST_ENTRIES: usize = 4_096;
 
 /// Scope of a configured deny-list reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -66,11 +69,56 @@ pub struct DenyListRefReport {
     pub entries: Option<usize>,
 }
 
+/// One allow-list reference reported in `miraserve check --format json` (`allow_lists[]`) and
+/// `miraserve check --fs` text output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllowListRefReport {
+    /// Unique zero-based configuration reference (`sites[N].allow_lists[i]`).
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// Zero-based site index.
+    pub site_index: usize,
+    /// Primary configured hostname of the site.
+    pub site: Option<String>,
+    /// Configured label.
+    pub label: String,
+    /// Configured path string as written.
+    pub path: String,
+    /// Raw valid entry count before range merging (`null` when unread or failed).
+    pub entries: Option<usize>,
+}
+
+/// Server-wide rate-limit exemption reference reported in `miraserve check --format json`
+/// (`rate_limit_exempt`) and `miraserve check --fs` text output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RateLimitExemptRefReport {
+    /// Unique configuration reference (`server.rate_limit_exempt`).
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// Configured path string as written.
+    pub path: String,
+    /// Raw valid entry count before range merging (`null` when unread or failed).
+    pub entries: Option<usize>,
+}
+
+fn format_directive_display(ref_name: &str, label: Option<&str>) -> String {
+    if ref_name == "server.rate_limit_exempt" {
+        "rate-limit-exempt".to_owned()
+    } else if ref_name.contains(".allow_lists[") {
+        let lbl = label.unwrap_or("");
+        format!("allow-list \"{lbl}\"")
+    } else if let Some(lbl) = label {
+        format!("deny-list \"{lbl}\"")
+    } else {
+        "deny-list-exempt".to_owned()
+    }
+}
+
 /// Short-prefix warning (`W036`) collected during `check --fs` for a file containing one or more
 /// canonical prefixes shorter than `/8` (IPv4) or `/16` (IPv6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DenyListShortPrefixWarning {
-    /// Unique reference of the first reference to this file in §6.3 order.
+    /// Unique reference of the first reference to this file in report order.
     pub ref_name: String,
     /// Configured label (`None` for exempt).
     pub label: Option<String>,
@@ -83,14 +131,11 @@ pub struct DenyListShortPrefixWarning {
 }
 
 impl DenyListShortPrefixWarning {
-    /// Formats the neutral `W036` warning message naming label (or `exempt`), path, first line,
+    /// Formats the neutral `W036` warning message naming directive and label, path, first line,
     /// and total count.
     #[must_use]
     pub fn format_message(&self) -> String {
-        let what = self.label.as_deref().map_or_else(
-            || "deny-list-exempt".to_owned(),
-            |label| format!("deny-list \"{label}\""),
-        );
+        let what = format_directive_display(&self.ref_name, self.label.as_deref());
         format!(
             "{what} ({}) contains {} broad CIDR entry/entries (shorter than /8 for IPv4 or /16 for IPv6; first on line {})",
             self.path, self.count, self.first_line
@@ -98,13 +143,14 @@ impl DenyListShortPrefixWarning {
     }
 }
 
-/// Typed failure emitted while validating, opening, reading, or parsing deny-list files.
+/// Typed failure emitted while validating, opening, reading, or parsing list files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DenyListLoadError {
-    /// Error code (`"E317"`, `"E318"`, `"E319"`, `"E320"`, or `"E321"`).
+    /// Error code (`"E317"`, `"E318"`, `"E319"`, `"E320"`, `"E321"`, or `"E322"`).
     pub code: &'static str,
     /// Unique zero-based configuration reference (`server.deny_list_exempt`,
-    /// `server.deny_lists[i]`, or `sites[N].deny_lists[i]`).
+    /// `server.rate_limit_exempt`, `server.deny_lists[i]`, `sites[N].deny_lists[i]`, or
+    /// `sites[N].allow_lists[i]`).
     pub ref_name: String,
     /// Configured label (`None` for exempt).
     pub label: Option<String>,
@@ -133,14 +179,11 @@ impl DenyListLoadError {
         }
     }
 
-    /// Formats the `check --fs` diagnostic message naming label (or `exempt`), path, optional
+    /// Formats the `check --fs` diagnostic message naming directive/label, path, optional
     /// line, and reason without quoting file content (§6.3).
     #[must_use]
     pub fn format_check_message(&self) -> String {
-        let what = self.label.as_deref().map_or_else(
-            || "deny-list-exempt".to_owned(),
-            |label| format!("deny-list \"{label}\""),
-        );
+        let what = format_directive_display(&self.ref_name, self.label.as_deref());
         match self.line {
             Some(line) => format!("{what} ({}) line {line}: {}", self.path, self.reason),
             None => format!("{what} ({}): {}", self.path, self.reason),
@@ -165,6 +208,10 @@ pub struct CompiledDenyList {
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
     raw_entries: usize,
+    /// 1-based line number of entry `4,097` when this file holds more than `4,096` raw entries,
+    /// retained so role-capped references reusing this compiled set by file identity report the
+    /// exact overflowing line on `E319`.
+    role_cap_overflow_line: Option<usize>,
 }
 
 /// Low-level parse failure returned by [`CompiledDenyList::parse_bytes`].
@@ -235,10 +282,20 @@ impl CompiledDenyList {
     /// # Errors
     /// Returns [`DenyListParseError::Syntax`] (`E318`) or [`DenyListParseError::EntryBudget`]
     /// (`E319`) for the first violation in line order.
-    #[allow(clippy::too_many_lines)]
     pub fn parse_bytes(
         raw: &[u8],
         is_exempt: bool,
+        prior_entries: usize,
+        total_entry_cap: usize,
+    ) -> Result<(Self, Option<ShortPrefixSummary>), DenyListParseError> {
+        let role_cap = is_exempt.then_some(("exempt list", MAX_DENY_LIST_EXEMPT_ENTRIES));
+        Self::parse_bytes_with_role_cap(raw, role_cap, prior_entries, total_entry_cap)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_bytes_with_role_cap(
+        raw: &[u8],
+        role_cap: Option<(&str, usize)>,
         prior_entries: usize,
         total_entry_cap: usize,
     ) -> Result<(Self, Option<ShortPrefixSummary>), DenyListParseError> {
@@ -248,6 +305,7 @@ impl CompiledDenyList {
         let mut total_entries: usize = prior_entries;
         let mut first_short_line: Option<usize> = None;
         let mut short_count: usize = 0;
+        let mut role_cap_overflow_line: Option<usize> = None;
 
         for (idx, segment) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
             let line_no = idx.saturating_add(1);
@@ -291,12 +349,15 @@ impl CompiledDenyList {
 
             file_entries = file_entries.saturating_add(1);
             total_entries = total_entries.saturating_add(1);
-            if is_exempt && file_entries > MAX_DENY_LIST_EXEMPT_ENTRIES {
+            if file_entries == MAX_DENY_LIST_EXEMPT_ENTRIES.saturating_add(1) {
+                role_cap_overflow_line = Some(line_no);
+            }
+            if let Some((role_label, max_entries)) = role_cap
+                && file_entries > max_entries
+            {
                 return Err(DenyListParseError::EntryBudget {
                     line: line_no,
-                    reason: format!(
-                        "exempt list exceeds maximum of {MAX_DENY_LIST_EXEMPT_ENTRIES} entries"
-                    ),
+                    reason: format!("{role_label} exceeds maximum of {max_entries} entries"),
                 });
             }
             if total_entries > total_entry_cap {
@@ -359,6 +420,7 @@ impl CompiledDenyList {
                 v4,
                 v6,
                 raw_entries: file_entries,
+                role_cap_overflow_line,
             },
             short_summary,
         ))
@@ -465,22 +527,33 @@ pub struct CompiledNamedDenyList {
     pub set: Arc<CompiledDenyList>,
 }
 
-/// All compiled deny-list sets for one configuration activation.
+/// All compiled IP/CIDR list sets for one configuration activation.
 #[derive(Debug, Default)]
 pub struct CompiledDenyLists {
-    /// Optional server-wide exempt set (`server.deny_list_exempt`).
+    /// Optional server-wide deny-list exempt set (`server.deny_list_exempt`).
     pub exempt: Option<Arc<CompiledDenyList>>,
+    /// Optional server-wide rate-limit exempt set (`server.rate_limit_exempt`).
+    pub rate_limit_exempt: Option<Arc<CompiledDenyList>>,
     /// Server-wide deny lists in configuration order.
     pub server: Vec<CompiledNamedDenyList>,
     /// Per-site deny lists indexed by site index (`sites[site_idx]`), in configuration order.
     pub sites: Vec<Vec<CompiledNamedDenyList>>,
+    /// Per-site allow lists indexed by site index (`sites[site_idx]`), in configuration order.
+    pub site_allow_lists: Vec<Vec<CompiledNamedDenyList>>,
 }
 
-/// Full outcome of loading deny lists for an activation or `check --fs`.
+/// Full outcome of loading all configured list and exempt files for an activation or `check --fs`.
 #[derive(Debug)]
 pub struct DenyListLoadOutcome {
-    /// All configured references in §6.3 order; unread or failed references have `entries: None`.
+    /// All configured deny-list and `deny-list-exempt` references in §6.3 order; unread or failed
+    /// references have `entries: None`.
     pub report: Vec<DenyListRefReport>,
+    /// All configured per-site `allow-list` references in site and declaration order; unread or
+    /// failed references have `entries: None`.
+    pub allow_list_report: Vec<AllowListRefReport>,
+    /// Configured `server.rate-limit-exempt` reference, if any; `entries: None` when unread or
+    /// failed.
+    pub rate_limit_exempt_report: Option<RateLimitExemptRefReport>,
     /// `W036` short-prefix warnings for distinct files completely read before any failure.
     pub short_prefix_warnings: Vec<DenyListShortPrefixWarning>,
     /// `Ok(compiled)` when every configured file succeeded, or `Err(first_error)` on the first
@@ -488,69 +561,198 @@ pub struct DenyListLoadOutcome {
     pub result: Result<CompiledDenyLists, DenyListLoadError>,
 }
 
-struct RefItem {
-    ref_name: String,
-    scope: DenyListScope,
-    site_index: Option<usize>,
-    site: Option<String>,
-    label: Option<String>,
-    path: String,
+impl DenyListLoadOutcome {
+    /// Collects all configured deny-list, allow-list, and `rate-limit-exempt` references in a
+    /// single pass with `entries: None` (used by `miraserve check --format json` without `--fs`).
+    #[must_use]
+    pub fn refs_without_fs(
+        config: &Config,
+    ) -> (
+        Vec<DenyListRefReport>,
+        Vec<AllowListRefReport>,
+        Option<RateLimitExemptRefReport>,
+    ) {
+        let (_, deny_lists, allow_lists, rate_limit_exempt) = collect_refs(config);
+        (deny_lists, allow_lists, rate_limit_exempt)
+    }
 }
 
-fn collect_refs(config: &Config) -> Vec<RefItem> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    DenyListExempt,
+    RateLimitExempt,
+    ServerDeny,
+    SiteDeny,
+    SiteAllow,
+}
+
+impl RefRole {
+    const fn role_entry_cap(self) -> Option<(&'static str, usize)> {
+        match self {
+            Self::DenyListExempt | Self::RateLimitExempt => {
+                Some(("exempt list", MAX_DENY_LIST_EXEMPT_ENTRIES))
+            }
+            Self::SiteAllow => Some(("allow list", MAX_ALLOW_LIST_ENTRIES)),
+            Self::ServerDeny | Self::SiteDeny => None,
+        }
+    }
+
+    const fn requires_non_empty(self) -> bool {
+        matches!(self, Self::SiteAllow)
+    }
+}
+
+enum ReportSlot {
+    DenyList(usize),
+    AllowList(usize),
+    RateLimitExempt,
+}
+
+struct RefItem {
+    ref_name: String,
+    role: RefRole,
+    site_index: Option<usize>,
+    label: Option<String>,
+    path: String,
+    report_slot: ReportSlot,
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_refs(
+    config: &Config,
+) -> (
+    Vec<RefItem>,
+    Vec<DenyListRefReport>,
+    Vec<AllowListRefReport>,
+    Option<RateLimitExemptRefReport>,
+) {
     let mut refs = Vec::new();
+    let mut deny_report = Vec::new();
+    let mut allow_report = Vec::new();
+    let mut rate_limit_exempt_report = None;
+
     if let Some(exempt) = &config.server.deny_list_exempt {
-        refs.push(RefItem {
+        let slot = deny_report.len();
+        deny_report.push(DenyListRefReport {
             ref_name: "server.deny_list_exempt".to_owned(),
             scope: DenyListScope::Exempt,
             site_index: None,
             site: None,
             label: None,
             path: exempt.clone(),
+            entries: None,
+        });
+        refs.push(RefItem {
+            ref_name: "server.deny_list_exempt".to_owned(),
+            role: RefRole::DenyListExempt,
+            site_index: None,
+            label: None,
+            path: exempt.clone(),
+            report_slot: ReportSlot::DenyList(slot),
+        });
+    }
+    if let Some(rl_exempt) = &config.server.rate_limit_exempt {
+        rate_limit_exempt_report = Some(RateLimitExemptRefReport {
+            ref_name: "server.rate_limit_exempt".to_owned(),
+            path: rl_exempt.clone(),
+            entries: None,
+        });
+        refs.push(RefItem {
+            ref_name: "server.rate_limit_exempt".to_owned(),
+            role: RefRole::RateLimitExempt,
+            site_index: None,
+            label: None,
+            path: rl_exempt.clone(),
+            report_slot: ReportSlot::RateLimitExempt,
         });
     }
     for (idx, dl) in config.server.deny_lists.iter().enumerate() {
-        refs.push(RefItem {
-            ref_name: format!("server.deny_lists[{idx}]"),
+        let ref_name = format!("server.deny_lists[{idx}]");
+        let slot = deny_report.len();
+        deny_report.push(DenyListRefReport {
+            ref_name: ref_name.clone(),
             scope: DenyListScope::Server,
             site_index: None,
             site: None,
             label: Some(dl.label.clone()),
             path: dl.path.clone(),
+            entries: None,
+        });
+        refs.push(RefItem {
+            ref_name,
+            role: RefRole::ServerDeny,
+            site_index: None,
+            label: Some(dl.label.clone()),
+            path: dl.path.clone(),
+            report_slot: ReportSlot::DenyList(slot),
         });
     }
     for (site_idx, site) in config.sites.iter().enumerate() {
         let primary_host = site.hosts.first().cloned();
         for (idx, dl) in site.deny_lists.iter().enumerate() {
-            refs.push(RefItem {
-                ref_name: format!("sites[{site_idx}].deny_lists[{idx}]"),
+            let ref_name = format!("sites[{site_idx}].deny_lists[{idx}]");
+            let slot = deny_report.len();
+            deny_report.push(DenyListRefReport {
+                ref_name: ref_name.clone(),
                 scope: DenyListScope::Site,
                 site_index: Some(site_idx),
                 site: primary_host.clone(),
                 label: Some(dl.label.clone()),
                 path: dl.path.clone(),
+                entries: None,
+            });
+            refs.push(RefItem {
+                ref_name,
+                role: RefRole::SiteDeny,
+                site_index: Some(site_idx),
+                label: Some(dl.label.clone()),
+                path: dl.path.clone(),
+                report_slot: ReportSlot::DenyList(slot),
+            });
+        }
+        for (idx, al) in site.allow_lists.iter().enumerate() {
+            let ref_name = format!("sites[{site_idx}].allow_lists[{idx}]");
+            let slot = allow_report.len();
+            allow_report.push(AllowListRefReport {
+                ref_name: ref_name.clone(),
+                site_index: site_idx,
+                site: primary_host.clone(),
+                label: al.label.clone(),
+                path: al.path.clone(),
+                entries: None,
+            });
+            refs.push(RefItem {
+                ref_name,
+                role: RefRole::SiteAllow,
+                site_index: Some(site_idx),
+                label: Some(al.label.clone()),
+                path: al.path.clone(),
+                report_slot: ReportSlot::AllowList(slot),
             });
         }
     }
-    refs
+    (refs, deny_report, allow_report, rate_limit_exempt_report)
 }
 
 /// Lists every configured deny-list reference in §6.3 order with `entries: None` (used by
 /// `miraserve check --format json` without `--fs`).
 #[must_use]
 pub fn deny_list_refs_without_fs(config: &Config) -> Vec<DenyListRefReport> {
-    collect_refs(config)
-        .into_iter()
-        .map(|item| DenyListRefReport {
-            ref_name: item.ref_name,
-            scope: item.scope,
-            site_index: item.site_index,
-            site: item.site,
-            label: item.label,
-            path: item.path,
-            entries: None,
-        })
-        .collect()
+    collect_refs(config).1
+}
+
+/// Lists every configured per-site allow-list reference in site/declaration order with
+/// `entries: None` (used by `miraserve check --format json` without `--fs`).
+#[must_use]
+pub fn allow_list_refs_without_fs(config: &Config) -> Vec<AllowListRefReport> {
+    collect_refs(config).2
+}
+
+/// Returns the configured `server.rate-limit-exempt` reference with `entries: None`, if set
+/// (used by `miraserve check --format json` without `--fs`).
+#[must_use]
+pub fn rate_limit_exempt_ref_without_fs(config: &Config) -> Option<RateLimitExemptRefReport> {
+    collect_refs(config).3
 }
 
 /// Loads and compiles all deny lists declared in `config` (including references on quarantined
@@ -600,32 +802,24 @@ pub fn load_deny_lists_with_limits(
     max_aggregate_bytes: u64,
     max_total_entries: usize,
 ) -> DenyListLoadOutcome {
-    let refs = collect_refs(config);
+    let (refs, mut report, mut allow_list_report, mut rate_limit_exempt_report) =
+        collect_refs(config);
     let ref_keys: Vec<String> = refs
         .iter()
         .map(|item| deny_list_path_key(&item.path))
         .collect();
-    let mut report: Vec<DenyListRefReport> = refs
-        .iter()
-        .map(|item| DenyListRefReport {
-            ref_name: item.ref_name.clone(),
-            scope: item.scope,
-            site_index: item.site_index,
-            site: item.site.clone(),
-            label: item.label.clone(),
-            path: item.path.clone(),
-            entries: None,
-        })
-        .collect();
     let mut short_prefix_warnings: Vec<DenyListShortPrefixWarning> = Vec::new();
 
-    // A1: distinct path keys <= 4,096, counted BEFORE any open (E319).
+    // A1: distinct path keys <= 4,096 across all list and exempt roles, counted BEFORE any open
+    // (E319).
     {
         let mut distinct_keys: HashSet<&str> = HashSet::new();
         for (item, key) in refs.iter().zip(ref_keys.iter()) {
             if distinct_keys.insert(key.as_str()) && distinct_keys.len() > max_distinct_files {
                 return DenyListLoadOutcome {
                     report,
+                    allow_list_report,
+                    rate_limit_exempt_report,
                     short_prefix_warnings,
                     result: Err(DenyListLoadError {
                         code: "E319",
@@ -644,30 +838,91 @@ pub fn load_deny_lists_with_limits(
 
     let mut compiled = CompiledDenyLists {
         exempt: None,
+        rate_limit_exempt: None,
         server: Vec::with_capacity(config.server.deny_lists.len()),
         sites: vec![Vec::new(); config.sites.len()],
+        site_allow_lists: vec![Vec::new(); config.sites.len()],
     };
     let mut remaining_aggregate_bytes = max_aggregate_bytes;
     let mut total_entries: usize = 0;
     let mut by_key: HashMap<String, Arc<CompiledDenyList>> = HashMap::new();
     let mut by_dev_ino: HashMap<(u64, u64), Arc<CompiledDenyList>> = HashMap::new();
 
-    // §6.3/A10: on a failed load, populate counts for every reference whose path key completed
-    // before the error (including later references to that same completed path key).
+    // Check per-role entry cap (4,096 for allow lists and exempt files -> E319) and non-empty
+    // allow-list rule (zero raw entries -> E322) even when reusing a compiled set by path or file
+    // identity.
+    let check_role_limits = |item: &RefItem, set: &CompiledDenyList| -> Option<DenyListLoadError> {
+        if let Some((role_label, max_entries)) = item.role.role_entry_cap()
+            && set.raw_entries() > max_entries
+        {
+            return Some(DenyListLoadError {
+                code: "E319",
+                ref_name: item.ref_name.clone(),
+                label: item.label.clone(),
+                path: item.path.clone(),
+                line: set.role_cap_overflow_line,
+                reason: format!("{role_label} exceeds maximum of {max_entries} entries"),
+            });
+        }
+        if item.role.requires_non_empty() && set.raw_entries() == 0 {
+            return Some(DenyListLoadError {
+                code: "E322",
+                ref_name: item.ref_name.clone(),
+                label: item.label.clone(),
+                path: item.path.clone(),
+                line: None,
+                reason: "allow list contains no entries".to_owned(),
+            });
+        }
+        None
+    };
+
+    // §6.3/A10: on a failed load, populate counts for every other reference whose path key
+    // completed before the error (including later references to that same completed path key),
+    // leaving the failing reference itself at `entries: None`.
     let finish_error = |mut report: Vec<DenyListRefReport>,
+                        mut allow_list_report: Vec<AllowListRefReport>,
+                        mut rate_limit_exempt_report: Option<RateLimitExemptRefReport>,
                         short_prefix_warnings: Vec<DenyListShortPrefixWarning>,
                         by_key: &HashMap<String, Arc<CompiledDenyList>>,
+                        failed_ref_idx: usize,
                         err: DenyListLoadError|
      -> DenyListLoadOutcome {
-        for (slot, key) in report.iter_mut().zip(ref_keys.iter()) {
-            if slot.entries.is_none()
-                && let Some(set) = by_key.get(key)
-            {
-                slot.entries = Some(set.raw_entries());
+        for (idx, (item, key)) in refs.iter().zip(ref_keys.iter()).enumerate() {
+            if idx == failed_ref_idx {
+                continue;
+            }
+            let Some(set) = by_key.get(key) else {
+                continue;
+            };
+            match item.report_slot {
+                ReportSlot::DenyList(slot) => {
+                    if let Some(entry) = report.get_mut(slot)
+                        && entry.entries.is_none()
+                    {
+                        entry.entries = Some(set.raw_entries());
+                    }
+                }
+                ReportSlot::AllowList(slot) => {
+                    if let Some(entry) = allow_list_report.get_mut(slot)
+                        && entry.entries.is_none()
+                    {
+                        entry.entries = Some(set.raw_entries());
+                    }
+                }
+                ReportSlot::RateLimitExempt => {
+                    if let Some(entry) = rate_limit_exempt_report.as_mut()
+                        && entry.entries.is_none()
+                    {
+                        entry.entries = Some(set.raw_entries());
+                    }
+                }
             }
         }
         DenyListLoadOutcome {
             report,
+            allow_list_report,
+            rate_limit_exempt_report,
             short_prefix_warnings,
             result: Err(err),
         }
@@ -679,6 +934,17 @@ pub fn load_deny_lists_with_limits(
             .cloned()
             .unwrap_or_else(|| deny_list_path_key(&item.path));
         let set = if let Some(existing) = by_key.get(&key) {
+            if let Some(err) = check_role_limits(item, existing) {
+                return finish_error(
+                    report,
+                    allow_list_report,
+                    rate_limit_exempt_report,
+                    short_prefix_warnings,
+                    &by_key,
+                    ref_idx,
+                    err,
+                );
+            }
             Arc::clone(existing)
         } else {
             let path = Path::new(&item.path);
@@ -689,8 +955,11 @@ pub fn load_deny_lists_with_limits(
             {
                 return finish_error(
                     report,
+                    allow_list_report,
+                    rate_limit_exempt_report,
                     short_prefix_warnings,
                     &by_key,
+                    ref_idx,
                     DenyListLoadError {
                         code: "E320",
                         ref_name: item.ref_name.clone(),
@@ -708,8 +977,11 @@ pub fn load_deny_lists_with_limits(
                 Err(TrustedFileOpenError::Untrusted(reason)) => {
                     return finish_error(
                         report,
+                        allow_list_report,
+                        rate_limit_exempt_report,
                         short_prefix_warnings,
                         &by_key,
+                        ref_idx,
                         DenyListLoadError {
                             code: "E321",
                             ref_name: item.ref_name.clone(),
@@ -723,8 +995,11 @@ pub fn load_deny_lists_with_limits(
                 Err(TrustedFileOpenError::Io(reason)) => {
                     return finish_error(
                         report,
+                        allow_list_report,
+                        rate_limit_exempt_report,
                         short_prefix_warnings,
                         &by_key,
+                        ref_idx,
                         DenyListLoadError {
                             code: "E317",
                             ref_name: item.ref_name.clone(),
@@ -741,8 +1016,11 @@ pub fn load_deny_lists_with_limits(
                 ) => {
                     return finish_error(
                         report,
+                        allow_list_report,
+                        rate_limit_exempt_report,
                         short_prefix_warnings,
                         &by_key,
+                        ref_idx,
                         DenyListLoadError {
                             code: "E319",
                             ref_name: item.ref_name.clone(),
@@ -756,11 +1034,23 @@ pub fn load_deny_lists_with_limits(
             };
 
             // A1 sharing rule: keys whose opened handles have the same verified (dev, ino) in
-            // this activation share one compiled set without reading a second time.
+            // this activation share one compiled set without reading a second time, while still
+            // enforcing this reference's role limits (4,096 entry cap and allow-list E322).
             let dev_ino = opened.dev_ino();
             if let Some(id) = dev_ino
                 && let Some(shared) = by_dev_ino.get(&id)
             {
+                if let Some(err) = check_role_limits(item, shared) {
+                    return finish_error(
+                        report,
+                        allow_list_report,
+                        rate_limit_exempt_report,
+                        short_prefix_warnings,
+                        &by_key,
+                        ref_idx,
+                        err,
+                    );
+                }
                 let shared = Arc::clone(shared);
                 by_key.insert(key, Arc::clone(&shared));
                 shared
@@ -771,8 +1061,11 @@ pub fn load_deny_lists_with_limits(
                     Err(TrustedFileOpenError::Io(reason)) => {
                         return finish_error(
                             report,
+                            allow_list_report,
+                            rate_limit_exempt_report,
                             short_prefix_warnings,
                             &by_key,
+                            ref_idx,
                             DenyListLoadError {
                                 code: "E317",
                                 ref_name: item.ref_name.clone(),
@@ -786,8 +1079,11 @@ pub fn load_deny_lists_with_limits(
                     Err(TrustedFileOpenError::Untrusted(reason)) => {
                         return finish_error(
                             report,
+                            allow_list_report,
+                            rate_limit_exempt_report,
                             short_prefix_warnings,
                             &by_key,
+                            ref_idx,
                             DenyListLoadError {
                                 code: "E321",
                                 ref_name: item.ref_name.clone(),
@@ -804,8 +1100,11 @@ pub fn load_deny_lists_with_limits(
                     ) => {
                         return finish_error(
                             report,
+                            allow_list_report,
+                            rate_limit_exempt_report,
                             short_prefix_warnings,
                             &by_key,
+                            ref_idx,
                             DenyListLoadError {
                                 code: "E319",
                                 ref_name: item.ref_name.clone(),
@@ -820,11 +1119,10 @@ pub fn load_deny_lists_with_limits(
                 remaining_aggregate_bytes =
                     remaining_aggregate_bytes.saturating_sub(raw.len() as u64);
 
-                // Precedence 5 (E318 syntax/UTF-8) and 6 (E319 entry cap).
-                let is_exempt = item.scope == DenyListScope::Exempt;
-                let parsed = CompiledDenyList::parse_bytes(
+                // Precedence 5 (E318 syntax/UTF-8) and 6 (E319 role/aggregate entry cap).
+                let parsed = CompiledDenyList::parse_bytes_with_role_cap(
                     &raw,
-                    is_exempt,
+                    item.role.role_entry_cap(),
                     total_entries,
                     max_total_entries,
                 );
@@ -834,8 +1132,11 @@ pub fn load_deny_lists_with_limits(
                     Err(DenyListParseError::Syntax { line, reason }) => {
                         return finish_error(
                             report,
+                            allow_list_report,
+                            rate_limit_exempt_report,
                             short_prefix_warnings,
                             &by_key,
+                            ref_idx,
                             DenyListLoadError {
                                 code: "E318",
                                 ref_name: item.ref_name.clone(),
@@ -849,8 +1150,11 @@ pub fn load_deny_lists_with_limits(
                     Err(DenyListParseError::EntryBudget { line, reason }) => {
                         return finish_error(
                             report,
+                            allow_list_report,
+                            rate_limit_exempt_report,
                             short_prefix_warnings,
                             &by_key,
+                            ref_idx,
                             DenyListLoadError {
                                 code: "E319",
                                 ref_name: item.ref_name.clone(),
@@ -862,6 +1166,19 @@ pub fn load_deny_lists_with_limits(
                         );
                     }
                 };
+                // Precedence 7: after ordinary validation, zero raw entries in an allow-list
+                // reference gives E322.
+                if let Some(err) = check_role_limits(item, &list) {
+                    return finish_error(
+                        report,
+                        allow_list_report,
+                        rate_limit_exempt_report,
+                        short_prefix_warnings,
+                        &by_key,
+                        ref_idx,
+                        err,
+                    );
+                }
                 total_entries = total_entries.saturating_add(list.raw_entries());
                 if let Some(summary) = short_summary {
                     short_prefix_warnings.push(DenyListShortPrefixWarning {
@@ -881,12 +1198,27 @@ pub fn load_deny_lists_with_limits(
             }
         };
 
-        if let Some(slot) = report.get_mut(ref_idx) {
-            slot.entries = Some(set.raw_entries());
+        match item.report_slot {
+            ReportSlot::DenyList(slot) => {
+                if let Some(entry) = report.get_mut(slot) {
+                    entry.entries = Some(set.raw_entries());
+                }
+            }
+            ReportSlot::AllowList(slot) => {
+                if let Some(entry) = allow_list_report.get_mut(slot) {
+                    entry.entries = Some(set.raw_entries());
+                }
+            }
+            ReportSlot::RateLimitExempt => {
+                if let Some(entry) = rate_limit_exempt_report.as_mut() {
+                    entry.entries = Some(set.raw_entries());
+                }
+            }
         }
-        match item.scope {
-            DenyListScope::Exempt => compiled.exempt = Some(set),
-            DenyListScope::Server => {
+        match item.role {
+            RefRole::DenyListExempt => compiled.exempt = Some(set),
+            RefRole::RateLimitExempt => compiled.rate_limit_exempt = Some(set),
+            RefRole::ServerDeny => {
                 let label = item.label.as_deref().unwrap_or("");
                 compiled.server.push(CompiledNamedDenyList {
                     label: Arc::from(label),
@@ -894,7 +1226,7 @@ pub fn load_deny_lists_with_limits(
                     set,
                 });
             }
-            DenyListScope::Site => {
+            RefRole::SiteDeny => {
                 if let Some(site_idx) = item.site_index
                     && let Some(site_lists) = compiled.sites.get_mut(site_idx)
                 {
@@ -906,11 +1238,25 @@ pub fn load_deny_lists_with_limits(
                     });
                 }
             }
+            RefRole::SiteAllow => {
+                if let Some(site_idx) = item.site_index
+                    && let Some(site_lists) = compiled.site_allow_lists.get_mut(site_idx)
+                {
+                    let label = item.label.as_deref().unwrap_or("");
+                    site_lists.push(CompiledNamedDenyList {
+                        label: Arc::from(label),
+                        deny_value: Arc::from(format!("allow-list:{label}")),
+                        set,
+                    });
+                }
+            }
         }
     }
 
     DenyListLoadOutcome {
         report,
+        allow_list_report,
+        rate_limit_exempt_report,
         short_prefix_warnings,
         result: Ok(compiled),
     }

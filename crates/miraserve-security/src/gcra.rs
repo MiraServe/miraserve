@@ -397,6 +397,27 @@ impl GcraRateLimiter {
             .0
     }
 
+    /// Evaluates a `client-ip` rate-limit check for `client_ip` at the current time without
+    /// inspecting request headers.
+    #[must_use]
+    pub fn check_client_ip(&self, client_ip: Option<IpAddr>) -> RateLimitDecision {
+        self.check_client_ip_at(client_ip, Instant::now())
+    }
+
+    /// Deterministic clock variant of [`Self::check_client_ip`] for testing.
+    #[must_use]
+    pub fn check_client_ip_at(&self, client_ip: Option<IpAddr>, now: Instant) -> RateLimitDecision {
+        let digest = self.hash_ip(client_ip, now);
+        self.check_digest_in_table_with_params(
+            &self.shards,
+            digest,
+            now,
+            self.params,
+            RateLimitDecisionKey::ClientIp,
+        )
+        .0
+    }
+
     /// Evaluates a rate-limit check for an explicit string key at the current time.
     #[must_use]
     pub fn check_key(&self, key: &str) -> RateLimitDecision {
@@ -1211,5 +1232,248 @@ mod decision_key_tests {
         let c1 = limiter.check_request_at(ip, &hdr_b, None, base);
         assert!(!c1.allowed);
         assert_eq!(c1.key, RateLimitDecisionKey::IpCeiling);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn full_shard_evicts_unthrottled_first_and_never_refuses_new_address() {
+        let cfg = RateLimitConfig {
+            requests: 1,
+            per: Duration::from_secs(60),
+            burst: 2,
+            key: RateLimitKey::ClientIp,
+            ip_ceiling_multiplier: None,
+            max_keys_per_ip: None,
+        };
+        let limiter = GcraRateLimiter::from_config(&cfg);
+        let base = Instant::now();
+
+        // Collect enough IPv4 addresses hashing into shard 0 to fill capacity plus fresh keys.
+        let mut shard0_ips = Vec::with_capacity(MAX_KEYS_PER_SHARD + 4);
+        let mut digest_to_ip = HashMap::with_capacity(MAX_KEYS_PER_SHARD + 4);
+        let mut counter: u32 = 1;
+        while shard0_ips.len() < MAX_KEYS_PER_SHARD + 4 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0A00_0000_u32.wrapping_add(counter)));
+            counter = counter.wrapping_add(1);
+            let digest = limiter.hash_ip(Some(ip), base);
+            let shard_idx = usize::try_from((digest >> 64) % (NUM_SHARDS as u128)).unwrap_or(0);
+            if shard_idx == 0 {
+                shard0_ips.push((ip, digest));
+                digest_to_ip.insert(digest, ip);
+            }
+        }
+
+        // Fill all 4,096 slots in shard 0 with distinct arrival times (1 hit each -> unthrottled,
+        // distinct TATs spaced by 100 us within a ~410 ms window).
+        let mut arrival_by_digest = HashMap::with_capacity(MAX_KEYS_PER_SHARD);
+        for (idx, &(ip, digest)) in shard0_ips.iter().take(MAX_KEYS_PER_SHARD).enumerate() {
+            let t = base + Duration::from_micros(u64::try_from(idx).unwrap_or(0) * 100);
+            assert!(limiter.check_client_ip_at(Some(ip), t).allowed);
+            arrival_by_digest.insert(digest, t);
+        }
+
+        // Inspect the exact 64 entries that eviction will sample, sorted by current TAT ascending.
+        let mut sampled: Vec<(u128, u64)> = {
+            let Some(shard_lock) = limiter.shards.first() else {
+                return;
+            };
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(shard.entries.len(), MAX_KEYS_PER_SHARD);
+            shard
+                .entries
+                .iter()
+                .take(EVICTION_SAMPLE_LIMIT)
+                .map(|(&k, &tat)| (k, tat))
+                .collect()
+        };
+        assert_eq!(sampled.len(), EVICTION_SAMPLE_LIMIT);
+        sampled.sort_by_key(|&(_, tat)| tat);
+
+        // Keep two sampled entries unthrottled (distinct TATs: index 1 earliest unthrottled,
+        // index 2 later unthrottled). Throttle the other 62 sampled entries (including index 0,
+        // whose initial arrival was earliest) via a second hit at each entry's arrival time so
+        // `tat > t_evict + delay_tolerance` without rehashing the full shard map.
+        let Some(&(earliest_throttled_key, _)) = sampled.first() else {
+            return;
+        };
+        let Some(&(expected_unthrottled_victim, _)) = sampled.get(1) else {
+            return;
+        };
+        let Some(&(later_unthrottled_survivor, _)) = sampled.get(2) else {
+            return;
+        };
+        for &(digest, _) in &sampled {
+            if digest == expected_unthrottled_victim || digest == later_unthrottled_survivor {
+                continue;
+            }
+            if let (Some(&ip), Some(&t)) =
+                (digest_to_ip.get(&digest), arrival_by_digest.get(&digest))
+            {
+                assert!(limiter.check_client_ip_at(Some(ip), t).allowed);
+                assert!(!limiter.check_client_ip_at(Some(ip), t).allowed);
+            }
+        }
+
+        // Case 1: Mixed unthrottled and throttled sampled entries -> evicts the earliest-TAT
+        // unthrottled candidate while preserving the later unthrottled and all throttled entries.
+        let t_evict_mixed = base + Duration::from_millis(500);
+        let Some(&(fresh_mixed_ip, fresh_mixed_digest)) = shard0_ips.get(MAX_KEYS_PER_SHARD) else {
+            return;
+        };
+        let d_mixed = limiter.check_client_ip_at(Some(fresh_mixed_ip), t_evict_mixed);
+        assert!(
+            d_mixed.allowed,
+            "fresh address must be admitted when full shard has an unthrottled candidate"
+        );
+        if let Some(shard_lock) = limiter.shards.first() {
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(shard.entries.len(), MAX_KEYS_PER_SHARD);
+            assert!(
+                !shard.entries.contains_key(&expected_unthrottled_victim),
+                "earliest unthrottled sampled key must be evicted"
+            );
+            assert!(
+                shard.entries.contains_key(&later_unthrottled_survivor),
+                "later unthrottled sampled key must survive"
+            );
+            assert!(
+                shard.entries.contains_key(&earliest_throttled_key),
+                "throttled sampled key must survive when an unthrottled candidate exists"
+            );
+            assert!(
+                shard.entries.contains_key(&fresh_mixed_digest),
+                "fresh address must be inserted into the shard"
+            );
+        }
+
+        // Case 2: All sampled entries actively throttled with distinct TATs -> fallback evicts
+        // the earliest-TAT sampled entry and still admits the new address.
+        let t_evict_throttled = t_evict_mixed + Duration::from_millis(20);
+        let t_evict_throttled_ns = u64::try_from(
+            t_evict_throttled
+                .saturating_duration_since(limiter.epoch)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
+        let throttle_cutoff =
+            t_evict_throttled_ns.saturating_add(limiter.params.delay_tolerance_ns);
+
+        // Ensure every currently sampled entry is throttled with a distinct TAT.
+        let sampled_before_fallback: Vec<u128> = {
+            let Some(shard_lock) = limiter.shards.first() else {
+                return;
+            };
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shard
+                .entries
+                .iter()
+                .take(EVICTION_SAMPLE_LIMIT)
+                .filter(|(_, tat)| **tat <= throttle_cutoff)
+                .map(|(&k, _)| k)
+                .collect()
+        };
+        for (offset, digest) in sampled_before_fallback.into_iter().enumerate() {
+            if let Some(&ip) = digest_to_ip.get(&digest) {
+                let t = arrival_by_digest.get(&digest).copied().unwrap_or_else(|| {
+                    t_evict_mixed
+                        + Duration::from_micros(u64::try_from(offset + 1).unwrap_or(1) * 50)
+                });
+                assert!(limiter.check_client_ip_at(Some(ip), t).allowed);
+            }
+        }
+
+        let (expected_fallback_victim, fallback_survivors): (u128, Vec<u128>) = {
+            let Some(shard_lock) = limiter.shards.first() else {
+                return;
+            };
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut entries: Vec<(u128, u64)> = shard
+                .entries
+                .iter()
+                .take(EVICTION_SAMPLE_LIMIT)
+                .map(|(&k, &tat)| (k, tat))
+                .collect();
+            assert_eq!(entries.len(), EVICTION_SAMPLE_LIMIT);
+            for &(_, tat) in &entries {
+                assert!(
+                    tat > throttle_cutoff,
+                    "all sampled entries must be actively throttled for the fallback case"
+                );
+            }
+            entries.sort_by_key(|&(_, tat)| tat);
+            let mut unique_tats: Vec<u64> = entries.iter().map(|&(_, tat)| tat).collect();
+            unique_tats.dedup();
+            assert_eq!(
+                unique_tats.len(),
+                EVICTION_SAMPLE_LIMIT,
+                "sampled entries must have distinct TATs so the fallback victim is unique"
+            );
+            let Some(&(victim, _)) = entries.first() else {
+                return;
+            };
+            let survivors = entries.iter().skip(1).map(|&(k, _)| k).collect();
+            (victim, survivors)
+        };
+
+        let Some(&(fresh_all_throttled, fresh_throttled_digest)) =
+            shard0_ips.get(MAX_KEYS_PER_SHARD + 1)
+        else {
+            return;
+        };
+        let d_fresh = limiter.check_client_ip_at(Some(fresh_all_throttled), t_evict_throttled);
+        assert!(
+            d_fresh.allowed,
+            "fresh address must be admitted when full shard contains only throttled entries"
+        );
+        if let Some(shard_lock) = limiter.shards.first() {
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(shard.entries.len(), MAX_KEYS_PER_SHARD);
+            assert!(
+                !shard.entries.contains_key(&expected_fallback_victim),
+                "all-throttled fallback must evict the earliest-TAT sampled entry"
+            );
+            for survivor in &fallback_survivors {
+                assert!(
+                    shard.entries.contains_key(survivor),
+                    "non-minimum sampled throttled entry must survive fallback eviction"
+                );
+            }
+            assert!(
+                shard.entries.contains_key(&fresh_throttled_digest),
+                "fresh address must be inserted after fallback eviction"
+            );
+        }
+
+        // After the 1-second sweep cooldown and entry expiry, the shard sweeps expired entries
+        // cleanly and admits further fresh addresses without growing beyond capacity.
+        let after_expiry = base + Duration::from_secs(180);
+        let Some(&(fresh_after_sweep, _)) = shard0_ips.get(MAX_KEYS_PER_SHARD + 2) else {
+            return;
+        };
+        assert!(
+            limiter
+                .check_client_ip_at(Some(fresh_after_sweep), after_expiry)
+                .allowed
+        );
+        if let Some(shard_lock) = limiter.shards.first() {
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                shard.entries.len(),
+                1,
+                "sweep after cooldown must purge all expired entries"
+            );
+        }
     }
 }

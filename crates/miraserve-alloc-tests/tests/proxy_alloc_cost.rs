@@ -105,6 +105,11 @@ const KNOWN_ROWS: &[&str] = &[
     "proxy_get_h1_workers2",
     #[cfg(target_os = "linux")]
     "proxy_get_h2_workers2",
+    "unconfigured_get_h1",
+    "unconfigured_redirect_308_h1",
+    "unconfigured_welcome_h1",
+    "unconfigured_acme_builtin_h1",
+    "unconfigured_acme_route_h1",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -748,9 +753,10 @@ fn start_server_on_runtime(
     })
 }
 
-async fn connect_h1_get(
+async fn connect_h1_get_for_host(
     addr: SocketAddr,
     tls_cfg: &Arc<ClientConfig>,
+    server_name: &str,
 ) -> Result<
     (
         h1_client::SendRequest<Empty<Bytes>>,
@@ -761,11 +767,40 @@ async fn connect_h1_get(
     let tcp = TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     let tls = TlsConnector::from(Arc::clone(tls_cfg))
-        .connect(ServerName::try_from("bench.test".to_owned())?, tcp)
+        .connect(ServerName::try_from(server_name.to_owned())?, tcp)
         .await?;
     let (sender, conn) = h1_client::handshake(TokioIo::new(tls)).await?;
     let task = tokio::spawn(conn);
     Ok((sender, task))
+}
+
+async fn connect_h1_plain(
+    addr: SocketAddr,
+) -> Result<
+    (
+        h1_client::SendRequest<Empty<Bytes>>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let tcp = TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    let (sender, conn) = h1_client::handshake(TokioIo::new(tcp)).await?;
+    let task = tokio::spawn(conn);
+    Ok((sender, task))
+}
+
+async fn connect_h1_get(
+    addr: SocketAddr,
+    tls_cfg: &Arc<ClientConfig>,
+) -> Result<
+    (
+        h1_client::SendRequest<Empty<Bytes>>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    connect_h1_get_for_host(addr, tls_cfg, "bench.test").await
 }
 
 async fn connect_h1_post(
@@ -1291,6 +1326,386 @@ fn verify_alloc_profile_filter_validation() -> TestResult {
     Ok(())
 }
 
+async fn measure_row_without_telemetry<F>(
+    label: &'static str,
+    profile_filter: &ProfileFilter,
+    mut run_n: F,
+) -> Result<RowMetrics, Box<dyn std::error::Error>>
+where
+    F: AsyncFnMut(usize) -> TestResult,
+{
+    run_n(WARMUP_REQS).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    AllocSnapshot::reset_and_start();
+    run_n(SHORT_REQS).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let short = AllocSnapshot::stop_and_read();
+
+    AllocSnapshot::reset_and_start();
+    run_n(LONG_REQS).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let long = AllocSnapshot::stop_and_read();
+
+    if profile_filter.matches(label) {
+        const PROFILE_REQS: usize = 200;
+        AllocSnapshot::reset_and_start();
+        PROFILING.store(true, Ordering::SeqCst);
+        let profile_res = run_n(PROFILE_REQS).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        PROFILING.store(false, Ordering::SeqCst);
+        let _ = AllocSnapshot::stop_and_read();
+        profile_dump(label, PROFILE_REQS);
+        profile_res?;
+    }
+
+    Ok(RowMetrics {
+        label,
+        short_n: SHORT_REQS as u64,
+        long_n: LONG_REQS as u64,
+        short,
+        long,
+    })
+}
+
+fn start_unconfigured_site_server(
+    server_rt: &tokio::runtime::Runtime,
+    docroot: &std::path::Path,
+    acme_root: &std::path::Path,
+) -> Result<(RunningServer, SocketAddr, SocketAddr), Box<dyn std::error::Error>> {
+    let docroot_kdl = encode_kdl_string(&docroot.to_string_lossy());
+    let acme_root_kdl = encode_kdl_string(&acme_root.to_string_lossy());
+    server_rt.block_on(async move {
+        for attempt in 0..16_usize {
+            let redirect_addr = reserve_free_listen_addr()?;
+            let tls_addr = reserve_free_listen_addr()?;
+            if redirect_addr == tls_addr {
+                continue;
+            }
+            let kdl = format!(
+                r#"
+                server {{
+                    listen "{redirect_addr}" redirect-https=#true
+                    listen "{tls_addr}" protocols="h1"
+                    timeouts {{
+                        idle-keepalive "60s"
+                        header-read "10s"
+                    }}
+                }}
+                site "plain.test" {{
+                    root {docroot_kdl}
+                    route "/.well-known/acme-challenge/*" {{
+                        root {acme_root_kdl}
+                        static
+                    }}
+                }}
+                "#
+            );
+            let (cfg, _) = parse_kdl("<unconfigured-parity>", &kdl)?;
+            match MiraServeServer::start(
+                Arc::new(ConfigStore::new(cfg)),
+                ServerOptions {
+                    dev_tls: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .await
+            {
+                Ok(srv) => {
+                    let bound_http = srv
+                        .bound_listeners()
+                        .iter()
+                        .find(|b| b.kind == ListenerKind::HttpRedirect)
+                        .ok_or("missing HttpRedirect listener")?
+                        .local_addr;
+                    let bound_https = srv
+                        .bound_listeners()
+                        .iter()
+                        .find(|b| b.kind == ListenerKind::HttpsTcp)
+                        .ok_or("missing HttpsTcp listener")?
+                        .local_addr;
+                    return Ok((srv, bound_http, bound_https));
+                }
+                Err(CoreError::Bind { source, .. })
+                    if source.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < 16 => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err("could not bind ephemeral test ports after 16 attempts".into())
+    })
+}
+
+fn start_unconfigured_welcome_server(
+    server_rt: &tokio::runtime::Runtime,
+) -> Result<(RunningServer, SocketAddr), Box<dyn std::error::Error>> {
+    server_rt.block_on(async move {
+        for attempt in 0..16_usize {
+            let https_addr = reserve_free_listen_addr()?;
+            let kdl = format!(
+                r#"
+                server {{
+                    listen "{https_addr}" protocols="h1"
+                    timeouts {{
+                        idle-keepalive "60s"
+                        header-read "10s"
+                    }}
+                }}
+                "#
+            );
+            let (cfg, _) = parse_kdl("<unconfigured-welcome>", &kdl)?;
+            match MiraServeServer::start(
+                Arc::new(ConfigStore::new(cfg)),
+                ServerOptions {
+                    dev_tls: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .await
+            {
+                Ok(srv) => {
+                    let bound_https = srv
+                        .bound_listeners()
+                        .iter()
+                        .find(|b| b.kind == ListenerKind::HttpsTcp)
+                        .ok_or("missing HttpsTcp listener")?
+                        .local_addr;
+                    return Ok((srv, bound_https));
+                }
+                Err(CoreError::Bind { source, .. })
+                    if source.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < 16 => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err("could not bind ephemeral welcome port after 16 attempts".into())
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn measure_unconfigured_request_allocs(
+    client_rt: &tokio::runtime::Runtime,
+    docroot: &std::path::Path,
+    profile_filter: &ProfileFilter,
+) -> Result<Vec<RowMetrics>, Box<dyn std::error::Error>> {
+    let acme_dir = TempDir::new("acme-parity")?;
+    let acme_challenge_dir = acme_dir.path.join(".well-known/acme-challenge");
+    fs::create_dir_all(&acme_challenge_dir)?;
+    fs::write(
+        acme_challenge_dir.join("route_tok"),
+        b"route_tok.thumbprint",
+    )?;
+
+    let mut parity_rows = Vec::with_capacity(5);
+
+    // 1. Unconfigured site server: ordinary GET, redirect 308, built-in ACME, ACME challenge route.
+    {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("alloc-parity-srv")
+            .enable_all()
+            .build()?;
+        let (server, redirect_addr, tls_addr) =
+            start_unconfigured_site_server(&server_rt, docroot, &acme_dir.path)?;
+        server.acme_store().set_http01_token(
+            "plain.test",
+            "builtin_tok",
+            "builtin_tok.keyauth".to_owned(),
+        );
+        let telemetry = Arc::clone(server.telemetry());
+        let h1_tls = build_tls_client_config(&server, b"http/1.1")?;
+        let expected_redir_loc =
+            HeaderValue::from_str(&format!("https://plain.test:{}/docs", tls_addr.port()))?;
+
+        client_rt.block_on(async {
+            // (1) Ordinary GET on unconfigured site
+            let (mut s_get, t_get) =
+                connect_h1_get_for_host(tls_addr, &h1_tls, "plain.test").await?;
+            parity_rows.push(
+                measure_row(
+                    "unconfigured_get_h1",
+                    &telemetry,
+                    profile_filter,
+                    async |n| {
+                        for _ in 0..n {
+                            s_get.ready().await?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri("/hello.txt")
+                                .header(HOST, "plain.test")
+                                .body(Empty::<Bytes>::new())?;
+                            let resp = s_get.send_request(req).await?;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            let body = resp.into_body().collect().await?.to_bytes();
+                            assert_eq!(body.len(), 1024);
+                        }
+                        Ok(())
+                    },
+                )
+                .await?,
+            );
+            drop(s_get);
+            let _ = t_get.await;
+
+            // (2) Redirect 308 on HTTP redirect-https listener
+            let (mut s_redir, t_redir) = connect_h1_plain(redirect_addr).await?;
+            parity_rows.push(
+                measure_row_without_telemetry(
+                    "unconfigured_redirect_308_h1",
+                    profile_filter,
+                    async |n| {
+                        for _ in 0..n {
+                            s_redir.ready().await?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri("/docs")
+                                .header(HOST, "plain.test")
+                                .body(Empty::<Bytes>::new())?;
+                            let resp = s_redir.send_request(req).await?;
+                            assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+                            assert_eq!(resp.headers().get(LOCATION), Some(&expected_redir_loc));
+                            let body = resp.into_body().collect().await?.to_bytes();
+                            assert!(body.is_empty());
+                        }
+                        Ok(())
+                    },
+                )
+                .await?,
+            );
+            drop(s_redir);
+            let _ = t_redir.await;
+
+            // (3) ACME challenge: built-in responder hit
+            let (mut s_acme_b, t_acme_b) =
+                connect_h1_get_for_host(tls_addr, &h1_tls, "plain.test").await?;
+            parity_rows.push(
+                measure_row(
+                    "unconfigured_acme_builtin_h1",
+                    &telemetry,
+                    profile_filter,
+                    async |n| {
+                        for _ in 0..n {
+                            s_acme_b.ready().await?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri("/.well-known/acme-challenge/builtin_tok")
+                                .header(HOST, "plain.test")
+                                .body(Empty::<Bytes>::new())?;
+                            let resp = s_acme_b.send_request(req).await?;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            let body = resp.into_body().collect().await?.to_bytes();
+                            assert_eq!(body.as_ref(), b"builtin_tok.keyauth");
+                        }
+                        Ok(())
+                    },
+                )
+                .await?,
+            );
+            drop(s_acme_b);
+            let _ = t_acme_b.await;
+
+            // (4) ACME challenge: eligible static challenge route hit
+            let (mut s_acme_r, t_acme_r) =
+                connect_h1_get_for_host(tls_addr, &h1_tls, "plain.test").await?;
+            parity_rows.push(
+                measure_row(
+                    "unconfigured_acme_route_h1",
+                    &telemetry,
+                    profile_filter,
+                    async |n| {
+                        for _ in 0..n {
+                            s_acme_r.ready().await?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri("/.well-known/acme-challenge/route_tok")
+                                .header(HOST, "plain.test")
+                                .body(Empty::<Bytes>::new())?;
+                            let resp = s_acme_r.send_request(req).await?;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            let body = resp.into_body().collect().await?.to_bytes();
+                            assert_eq!(body.as_ref(), b"route_tok.thumbprint");
+                        }
+                        Ok(())
+                    },
+                )
+                .await?,
+            );
+            drop(s_acme_r);
+            let _ = t_acme_r.await;
+
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+
+        server_rt.block_on(async move {
+            let _ = server.shutdown_with_report().await;
+        });
+        drop(server_rt);
+    }
+
+    // 2. Zero-site server: Welcome page.
+    {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("alloc-welcome-srv")
+            .enable_all()
+            .build()?;
+        let (server, https_addr) = start_unconfigured_welcome_server(&server_rt)?;
+        let telemetry = Arc::clone(server.telemetry());
+        let h1_tls = build_tls_client_config(&server, b"http/1.1")?;
+
+        client_rt.block_on(async {
+            let (mut s_wel, t_wel) =
+                connect_h1_get_for_host(https_addr, &h1_tls, "localhost").await?;
+            parity_rows.push(
+                measure_row(
+                    "unconfigured_welcome_h1",
+                    &telemetry,
+                    profile_filter,
+                    async |n| {
+                        for _ in 0..n {
+                            s_wel.ready().await?;
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri("/")
+                                .header(HOST, "localhost")
+                                .body(Empty::<Bytes>::new())?;
+                            let resp = s_wel.send_request(req).await?;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            let body = resp.into_body().collect().await?.to_bytes();
+                            assert!(!body.is_empty());
+                        }
+                        Ok(())
+                    },
+                )
+                .await?,
+            );
+            drop(s_wel);
+            let _ = t_wel.await;
+
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+
+        server_rt.block_on(async move {
+            let _ = server.shutdown_with_report().await;
+        });
+        drop(server_rt);
+    }
+
+    Ok(parity_rows)
+}
+
+/// Baseline per-request allocation counts measured at commit `11f3567` on macOS
+/// (`aarch64-apple-darwin`) for an unconfigured server over `delta = 400` requests
+/// (`LONG_REQS - SHORT_REQS`). Raw 400-request totals vary by at most +-1 allocation when a
+/// 1-second wall-clock boundary crosses a window, while the per-request integer counts and
+/// raw realloc totals are deterministic across runs.
+#[cfg(target_os = "macos")]
+const BASELINE_11F3567_UNCONFIGURED_ALLOCS: &[(&str, u64, u64, u64)] = &[
+    ("unconfigured_get_h1", 35, 0, 35),
+    ("unconfigured_redirect_308_h1", 16, 2, 18),
+    ("unconfigured_acme_builtin_h1", 16, 0, 16),
+    ("unconfigured_acme_route_h1", 48, 4, 52),
+    ("unconfigured_welcome_h1", 24, 1, 25),
+];
+
 /// Note: this integration test binary installs a process-wide counting `#[global_allocator]`, so
 /// it intentionally exposes a single `#[test]` entry point to prevent sibling libtest threads from
 /// allocating concurrently during measurement windows.
@@ -1613,6 +2028,87 @@ fn proxy_and_static_allocation_cost_report() -> TestResult {
                 row.label,
                 row.bytes_per_req(),
                 max_bytes,
+            );
+        }
+    }
+    println!();
+
+    let parity_rows =
+        measure_unconfigured_request_allocs(&client_rt, &docroot.path, &profile_filter)?;
+    println!(
+        "UNCONFIGURED_PARITY_TABLE (delta = {} - {} = {} reqs, warmup = {}, platform = {})",
+        LONG_REQS,
+        SHORT_REQS,
+        LONG_REQS - SHORT_REQS,
+        WARMUP_REQS,
+        std::env::consts::OS
+    );
+    println!(
+        "{:<30} {:>10} {:>10} {:>10} {:>9} {:>9} {:>10} {:>11}",
+        "scenario",
+        "d_allocs",
+        "d_reallocs",
+        "d_ops",
+        "alloc/req",
+        "realc/req",
+        "total/req",
+        "bytes/req"
+    );
+    for row in &parity_rows {
+        let d_allocs = row.long.allocs.saturating_sub(row.short.allocs);
+        let d_reallocs = row.long.reallocs.saturating_sub(row.short.reallocs);
+        let d_ops = row.long.total_ops().saturating_sub(row.short.total_ops());
+        println!(
+            "{:<30} {:>10} {:>10} {:>10} {:>9.2} {:>9.2} {:>10.2} {:>11.1}",
+            row.label,
+            d_allocs,
+            d_reallocs,
+            d_ops,
+            row.allocs_per_req(),
+            row.reallocs_per_req(),
+            row.ops_per_req(),
+            row.bytes_per_req(),
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(
+                row.ops_per_req() > 0.0 && row.bytes_per_req() > 0.0,
+                "unconfigured parity row {} recorded zero allocations: {row:?}",
+                row.label
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let &(label, base_allocs, base_reallocs, base_total) =
+                BASELINE_11F3567_UNCONFIGURED_ALLOCS
+                    .iter()
+                    .find(|&&(name, _, _, _)| name == row.label)
+                    .ok_or_else(|| format!("missing 11f3567 baseline for {}", row.label))?;
+            let delta_n = row.delta_n();
+            let allocs_per_req_int = (d_allocs + delta_n / 2) / delta_n;
+            let reallocs_per_req_int = (d_reallocs + delta_n / 2) / delta_n;
+            let ops_per_req_int = (d_ops + delta_n / 2) / delta_n;
+            assert_eq!(
+                allocs_per_req_int, base_allocs,
+                "{label}: allocs/req diverged from 11f3567 baseline ({row:?})"
+            );
+            assert_eq!(
+                reallocs_per_req_int, base_reallocs,
+                "{label}: reallocs/req diverged from 11f3567 baseline ({row:?})"
+            );
+            assert_eq!(
+                ops_per_req_int, base_total,
+                "{label}: total ops/req diverged from 11f3567 baseline ({row:?})"
+            );
+            assert_eq!(
+                d_reallocs,
+                base_reallocs * delta_n,
+                "{label}: raw delta reallocs diverged from 11f3567 baseline ({row:?})"
+            );
+            assert!(
+                d_ops <= base_total * delta_n + 2,
+                "{label}: raw delta ops {d_ops} exceeded 11f3567 baseline {} (+2 tick bound) ({row:?})",
+                base_total * delta_n,
             );
         }
     }
