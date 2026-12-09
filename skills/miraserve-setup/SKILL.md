@@ -377,11 +377,13 @@ down while it is not active.
 A folder that was deleted and created again is a different folder to the sandbox even under the same
 name; replace a site's files inside the folder, or restart after replacing the folder itself.
 
-Test each site before DNS points to the server:
+Test each site before DNS points to the server. Use one command per hostname; it must verify the certificate:
 
 ```sh
-curl -sk --resolve www.example.com:443:127.0.0.1 -o /dev/null -w '%{http_code}\n' https://www.example.com/
+curl -sS --resolve www.example.com:443:127.0.0.1 -o /dev/null -w '%{http_code}\n' https://www.example.com/
 ```
+
+Expect the status the site should return (for example `200`). A certificate error means the site is not ready: fix the certificate before asking for the DNS change. For a private CA, add `--cacert /path/to/ca.pem`.
 
 ## 6. Sites under /home
 
@@ -424,8 +426,10 @@ miraserve import /etc/nginx/sites-enabled/example.conf --from nginx --output dra
 
 `--from` accepts `nginx`, `caddy`, `apache`, `openlitespeed` or `auto` (the default). On success the
 exit status is 0. The result is a **draft**: read the "Manual review notes" it prints, compare it with
-the old configuration, add the `user`, `read-tree` and `socket-tree` lines from section 2 to its
-`sandbox` block, and run `miraserve check` on it. Check the certificate and key paths in the generated
+the old configuration, and set `user` in its `sandbox` block to the service account from section 2.
+Add a `read-tree` or `socket-tree` line only when the site needs access throughout that directory;
+MiraServe already grants access to configured site roots and FastCGI sockets. Run `miraserve check`
+on the draft. Check the certificate and key paths in the generated
 configuration. For OpenLiteSpeed listener-level certificates, configure the pair in MiraServe before
 cutover. Check every proxied route in the draft for `allow-upgrades`: the importer writes
 `allow-upgrades #false` on some routes and leaves the line out on others (a route without the line
