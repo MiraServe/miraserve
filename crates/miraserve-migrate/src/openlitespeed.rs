@@ -3,7 +3,7 @@
 //! Uses a full nested block stack, deterministic `BTreeMap` iteration,
 //! accurate `$VH_ROOT` & `uds://` absolute path expansion (failing closed on undefined
 //! `$VH_ROOT`), bounded local `configFile` expansion when importing `httpd_config.conf`
-//! from disk, accurate `listener { address ...; secure 0|1; map ... }` classification,
+//! from disk, listener address and TLS-mode handling for accepted single-host inputs,
 //! default-deny `extraHeaders` inspection for both single-line and `<<<END` heredocs,
 //! PHP/LSAPI fail-closed protection, context `statusCode` 4xx/5xx & `RewriteFile .htaccess`
 //! & `phpIniOverride` & case-insensitive bracketed rewrite flag checks, stock `module cache` /
@@ -12,12 +12,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::includes::{BoundedIncludeResult, IncludeContext};
+use crate::includes::{BoundedIncludeError, IncludeContext};
 use crate::ir::{
     HeaderClassification, MigratedDoc, MigratedHandler, MigratedRoute, MigratedSite,
     classify_untranslated_security_header, has_blocking_rewrite_flag, is_routable_acme_email,
     normalize_bind_addr_with_default_port, normalize_fastcgi_target, normalize_route_pattern,
     normalize_upstream_url, sanitize_diagnostic_text, sanitize_untrusted_directive_token,
+};
+use crate::openlitespeed_precheck::{
+    OlsRawPrecheck, check_nul_bytes, invalid_utf8_config_file_refusal,
+    unreadable_config_file_refusal,
 };
 
 #[derive(Debug, Default)]
@@ -365,12 +369,24 @@ pub(crate) fn parse_openlitespeed_raw_with_path(
     let mut inc_ctx =
         source_path.and_then(|p| IncludeContext::from_source_path(p, true, source_root));
 
-    parse_openlitespeed_stream(input, None, inc_ctx.as_mut(), &mut state, &mut doc);
-    doc.set_source_file(None);
+    let mut precheck = OlsRawPrecheck::default();
 
-    // Populate hosts from `listener { map ... }` if `vhDomain` was absent; only fall
-    // back to internal `virtualHost` name when it looks like a real hostname (contains `.` or is
-    // `localhost`), never emitting internal labels such as `Example`!
+    parse_openlitespeed_stream(
+        input,
+        None,
+        inc_ctx.as_mut(),
+        &mut precheck,
+        &mut state,
+        &mut doc,
+    );
+    doc.set_source_file(None);
+    if doc.fatal_error.is_some() {
+        return doc;
+    }
+
+    // Accepted inputs resolve hostnames from `vhDomain`, `vhAliases`, a hostname-like
+    // `virtualHost` name (containing `.` or `localhost`), or a placeholder assigned during
+    // finalization; internal labels such as `Example` are not emitted.
     if state.site.hosts.is_empty() {
         for domain in state.mapped_domains {
             if !state.site.hosts.contains(&domain) {
@@ -607,9 +623,14 @@ fn parse_openlitespeed_stream(
     input: &str,
     source_file: Option<&str>,
     mut inc_ctx: Option<&mut IncludeContext>,
+    precheck: &mut OlsRawPrecheck,
     state: &mut OlsParseState,
     doc: &mut MigratedDoc,
 ) {
+    if let Err(err) = precheck.check_bytes(input.as_bytes()) {
+        doc.fatal_error = Some(err);
+        return;
+    }
     let prev_file = doc.set_source_file(source_file.map(str::to_owned));
     let mut stack: Vec<OlsBlock> = Vec::new();
     let mut current_proc = ExtProc::default();
@@ -1242,42 +1263,66 @@ fn parse_openlitespeed_stream(
                     if let Some(&cfg_target) = args.first()
                         && let Some(ctx) = inc_ctx.as_deref_mut()
                     {
-                        let expanded = match ctx.expand(cfg_target, false) {
-                            BoundedIncludeResult::Expanded(files) => Some(files),
-                            BoundedIncludeResult::Unavailable => cfg_target
-                                .strip_prefix("conf/")
-                                .and_then(|rel| match ctx.expand(rel, false) {
-                                    BoundedIncludeResult::Expanded(files) => Some(files),
-                                    BoundedIncludeResult::Unavailable => None,
-                                }),
-                        };
-                        if let Some(files) = expanded {
-                            let safe_target = sanitize_diagnostic_text(cfg_target, 120);
-                            doc.push_note(
-                                Some(line_no),
-                                "configFile",
-                                format!(
-                                    "Expanded OpenLiteSpeed `configFile {safe_target}` from local config tree ({} file(s))",
-                                    files.len()
-                                ),
-                            );
-                            for (canon_path, content) in files {
-                                if !ctx.enter(canon_path.clone()) {
-                                    continue;
+                        let expanded =
+                            match ctx.expand_checked(cfg_target, false, &mut check_nul_bytes) {
+                                Ok(files) => Ok(files),
+                                Err(BoundedIncludeError::NotFound) => {
+                                    if let Some(rel) = cfg_target.strip_prefix("conf/") {
+                                        ctx.expand_checked(rel, false, &mut check_nul_bytes)
+                                    } else {
+                                        Err(BoundedIncludeError::NotFound)
+                                    }
                                 }
-                                let label =
-                                    canon_path.file_name().and_then(|n| n.to_str()).map_or_else(
-                                        || canon_path.display().to_string(),
-                                        str::to_owned,
-                                    );
-                                parse_openlitespeed_stream(
-                                    &content,
-                                    Some(&label),
-                                    Some(ctx),
-                                    state,
-                                    doc,
-                                );
-                                ctx.leave(&canon_path);
+                                Err(err) => Err(err),
+                            };
+                        let files = match expanded {
+                            Ok(files) => files,
+                            Err(err) => {
+                                doc.fatal_error = Some(match err {
+                                    BoundedIncludeError::PreCheckFailed(msg) => msg,
+                                    BoundedIncludeError::InvalidUtf8 => {
+                                        invalid_utf8_config_file_refusal()
+                                    }
+                                    BoundedIncludeError::NotFound
+                                    | BoundedIncludeError::Unreadable => {
+                                        unreadable_config_file_refusal()
+                                    }
+                                });
+                                doc.set_source_file(prev_file);
+                                return;
+                            }
+                        };
+                        let safe_target = sanitize_diagnostic_text(cfg_target, 120);
+                        doc.push_note(
+                            Some(line_no),
+                            "configFile",
+                            format!(
+                                "Expanded OpenLiteSpeed `configFile {safe_target}` from local config tree ({} file(s))",
+                                files.len()
+                            ),
+                        );
+                        for (canon_path, content) in files {
+                            if !ctx.enter(canon_path.clone()) {
+                                doc.fatal_error = Some(unreadable_config_file_refusal());
+                                doc.set_source_file(prev_file);
+                                return;
+                            }
+                            let label = canon_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map_or_else(|| canon_path.display().to_string(), str::to_owned);
+                            parse_openlitespeed_stream(
+                                &content,
+                                Some(&label),
+                                Some(ctx),
+                                precheck,
+                                state,
+                                doc,
+                            );
+                            ctx.leave(&canon_path);
+                            if doc.fatal_error.is_some() {
+                                doc.set_source_file(prev_file);
+                                return;
                             }
                         }
                     }
@@ -1302,7 +1347,7 @@ fn parse_openlitespeed_stream(
                                     Some(line_no),
                                     "docRoot",
                                     format!(
-                                        "OpenLiteSpeed `docRoot '{r}'` references undefined `$VH_ROOT` (import via `httpd_config.conf` or set a concrete path); site withheld rather than guessing `/var/www`"
+                                        "OpenLiteSpeed `docRoot '{r}'` uses `$VH_ROOT`. Set an absolute `docRoot` in the import copy or supply `vhRoot` in a single-host configuration without listener maps."
                                     ),
                                 );
                                 None

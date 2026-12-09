@@ -17,7 +17,9 @@ pub enum SourceFormat {
     Caddy,
     /// Apache HTTP Server `<VirtualHost>` configuration.
     Apache,
-    /// OpenLiteSpeed `vhconf.conf` / `httpd_config.conf`.
+    /// OpenLiteSpeed configuration for one virtual host without listener maps. Use a
+    /// self-contained `vhconf.conf` or a single-host configuration with readable `configFile`
+    /// targets.
     OpenLiteSpeed,
 }
 

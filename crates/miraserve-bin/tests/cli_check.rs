@@ -2487,6 +2487,479 @@ fn cli_import_source_root_and_refuse_dangling_symlink_output() -> TestResult {
     Ok(())
 }
 
+/// CLI `miraserve import` refuses every OpenLiteSpeed raw-line pre-check violation with exit code
+/// 1 and no output file in both default mode and `--allow-insecure`, while accepted single-vhost
+/// inputs exit 0 and pass `miraserve check`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_import_openlitespeed_raw_precheck_rules() -> TestResult {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!(
+        "miraserve-import-olsvh-{}-{nanos}",
+        std::process::id()
+    ));
+    let conf_dir = base.join("ols/conf");
+    std::fs::create_dir_all(conf_dir.join("vhosts/a"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/b"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/bad_docroot"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/bad_nul"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/bad_ff00"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/bad_utf8"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/glob_ff00"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/inc_a"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/inc_b"))?;
+    std::fs::create_dir_all(conf_dir.join("vhosts/inc_glued_sub/conf"))?;
+    std::fs::create_dir_all(conf_dir.join("inc_glued/conf/vhosts/a"))?;
+    std::fs::create_dir_all(conf_dir.join("inc_glued/conf/vhosts/b"))?;
+
+    std::fs::write(
+        conf_dir.join("vhosts/a/vhconf.conf"),
+        "docRoot $VH_ROOT/html/\nvhDomain a.example.com\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/b/vhconf.conf"),
+        "docRoot /var/www/b\nvhDomain b.example.com\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/bad_docroot/vhconf.conf"),
+        "docRoot /var/www/b\nvhDomain b.example.com\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/bad_nul/vhconf.conf"),
+        b"docRoot $VH_ROOT/html/\nvhDomain a.example.com\0\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/bad_ff00/vhconf.conf"),
+        [0xFF_u8, 0x00],
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/bad_utf8/vhconf.conf"),
+        [0xFF_u8, 0xFE],
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/glob_ff00/a.conf"),
+        "indexFiles index.html\n",
+    )?;
+    std::fs::write(conf_dir.join("vhosts/glob_ff00/b.conf"), [0xFF_u8, 0x00])?;
+    std::fs::write(
+        conf_dir.join("boundary.conf"),
+        "}\nvirtualHost B {\n  vhRoot /srv/b\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/inc_a/vhconf.conf"),
+        "vhDomain a.example.test\ninclude root.conf\n",
+    )?;
+    std::fs::write(conf_dir.join("vhosts/inc_a/root.conf"), "docRoot /srv/a\n")?;
+    std::fs::write(
+        conf_dir.join("vhosts/inc_b/vhconf.conf"),
+        "docRoot /srv/b\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/inc_glued_sub/vhconf.conf"),
+        "vhDomain a.example.test\nincludeconf/root.conf\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("vhosts/inc_glued_sub/conf/root.conf"),
+        "docRoot /srv/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("inc_glued/httpd_config.conf"),
+        "virtualHost A {\n  vhRoot /srv/a\n  configFile conf/vhosts/a/vhconf.conf\n  includeconf/boundary.conf\n  configFile conf/vhosts/b/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("inc_glued/conf/boundary.conf"),
+        "}\nvirtualHost B {\n  vhRoot /srv/b\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("inc_glued/conf/vhosts/a/vhconf.conf"),
+        "vhDomain a.example.test\nincluderoot.conf\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("inc_glued/conf/vhosts/a/root.conf"),
+        "docRoot /srv/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("inc_glued/conf/vhosts/b/vhconf.conf"),
+        "docRoot /srv/b\n",
+    )?;
+
+    // Refused cases covering every raw pre-check rule:
+    std::fs::write(
+        conf_dir.join("refuse_two_vhosts.conf"),
+        "virtualhost a {\n  vhRoot /var/www/a\n  configFile conf/vhosts/a/vhconf.conf\n}\nvirtualhost b {\n  vhRoot /var/www/b\n  configFile conf/vhosts/b/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_brace_vhost.conf"),
+        "virtualHost A {\n  docRoot /var/www/a\n  vhDomain a.example.com\n} virtualHost B {\n  docRoot /var/www/b\n  vhDomain b.example.com\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_braces_map.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\n}}map A a.example.com\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_heredoc_map.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nrewrite {\n  rules <<<END_rules\n    map foo bar\n  END_rules\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_tab_map.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n\tmap A a.example.com\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_continued.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a \\\n  extra\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_second_docroot.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\ndocRoot /var/www/b\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_second_vhdomain.conf"),
+        "vhDomain a.example.com\nVHDOMAIN b.example.com\ndocRoot /var/www/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_second_vhaliases.conf"),
+        "vhDomain a.example.com\nvhAliases www.a.example.com\nvhAliases m.a.example.com\ndocRoot /var/www/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_second_vhroot.conf"),
+        "vhRoot /var/www/a\nvhRoot /var/www/b\nvhDomain a.example.com\ndocRoot $VH_ROOT/html\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_second_docroot.conf"),
+        "virtualHost A {\n  vhRoot /var/www/a\n  docRoot /var/www/a\n  configFile conf/vhosts/bad_docroot/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_member.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nmember B {\n  vhDomain b.example.com\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_vhtemplate.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nvhTemplate centralConfigLog {\n  templateFile conf/templates/ccl.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_nul.conf"),
+        b"vhDomain a.example.com\ndocRoot /var/www/a\0\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_nul.conf"),
+        "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/bad_nul/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_include_boundary.conf"),
+        "virtualHost A {\n  vhRoot /srv/a\n  configFile conf/vhosts/inc_a/vhconf.conf\n  include boundary.conf\n  configFile conf/vhosts/inc_b/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_include_prefix.conf"),
+        "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/inc_glued_sub/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_prefix_map.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n  mapA a.example.com\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_prefix_docroot.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\ndocroot/srv/b\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_ff00.conf"),
+        "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/bad_ff00/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_glob_ff00.conf"),
+        "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/glob_ff00/*.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_invalid_utf8.conf"),
+        "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/bad_utf8/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_cfgfile_missing.conf"),
+        "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/missing/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_unicode_nbsp.conf"),
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n\u{00A0}map A a.example.com\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_unicode_em_space.conf"),
+        "vhDomain a.example.com\ndocRoot\u{2003}/var/www/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_unicode_ideographic_space.conf"),
+        "vhDomain a.example.com\ndocRoot\u{3000}/var/www/a\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_multiline_vhost_counterexample.conf"),
+        "virtual<<<END_VH\nHost B\n{\nEND_VH\n  vhRoot /srv/b\n  docRoot /srv/b\n}\nvirtualHost A {\n  vh<<<END_VHR\nRoot /srv/a\nEND_VHR\n  vhDomain a.example.test\n  doc<<<END_DOC\nRoot /srv/a\nEND_DOC\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("refuse_note_heredoc.conf"),
+        "vhDomain a.example.test\ndocRoot /srv/a\nnote <<<END\n  admin note\nEND\n",
+    )?;
+
+    // Accepted cases:
+    std::fs::write(
+        conf_dir.join("one.conf"),
+        "virtualhost a {\n  vhRoot /var/www/a\n  configFile conf/vhosts/a/vhconf.conf\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("heredoc_vhconf.conf"),
+        "vhDomain app.example.com\nvhAliases www.app.example.com\ndocRoot /var/www/app\nextprocessor phpfpm {\n  type fcgi\n  address uds://run/php/php8.3-fpm.sock\n}\nrewrite {\n  enable 1\n  rules <<<END_rules\n    RewriteEngine On\n    RewriteRule . /index.php [L]\n  END_rules\n}\n",
+    )?;
+    std::fs::write(
+        conf_dir.join("extraheaders_heredoc_vhconf.conf"),
+        "vhDomain b.example.com\ndocRoot /var/www/b\ncontext / {\n  extraHeaders <<<END_extraHeaders\n    unset X-Powered-By\n    set X-Content-Type-Options nosniff\n  END_extraHeaders\n}\n",
+    )?;
+
+    let refused_cases: &[(&str, &str, &[&str])] = &[
+        (
+            "two_vhosts",
+            "refuse_two_vhosts.conf",
+            &["more than one virtualHost", "vhconf.conf"],
+        ),
+        (
+            "brace_vhost",
+            "refuse_brace_vhost.conf",
+            &["more than one virtualHost", "vhconf.conf"],
+        ),
+        (
+            "braces_map",
+            "refuse_braces_map.conf",
+            &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+        ),
+        (
+            "heredoc_map",
+            "refuse_heredoc_map.conf",
+            &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+        ),
+        (
+            "tab_map",
+            "refuse_tab_map.conf",
+            &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+        ),
+        (
+            "continued",
+            "refuse_continued.conf",
+            &["line continuation", "vhconf.conf"],
+        ),
+        (
+            "second_docroot",
+            "refuse_second_docroot.conf",
+            &["more than one docRoot", "vhconf.conf"],
+        ),
+        (
+            "second_vhdomain",
+            "refuse_second_vhdomain.conf",
+            &["more than one vhDomain", "vhconf.conf"],
+        ),
+        (
+            "second_vhaliases",
+            "refuse_second_vhaliases.conf",
+            &["more than one vhAliases", "vhconf.conf"],
+        ),
+        (
+            "second_vhroot",
+            "refuse_second_vhroot.conf",
+            &["more than one vhRoot", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_second_docroot",
+            "refuse_cfgfile_second_docroot.conf",
+            &["more than one docRoot", "vhconf.conf"],
+        ),
+        ("member", "refuse_member.conf", &["member", "vhconf.conf"]),
+        (
+            "vhtemplate",
+            "refuse_vhtemplate.conf",
+            &["vhTemplate", "vhconf.conf"],
+        ),
+        ("nul", "refuse_nul.conf", &["NUL byte", "vhconf.conf"]),
+        (
+            "cfgfile_nul",
+            "refuse_cfgfile_nul.conf",
+            &["NUL byte", "vhconf.conf"],
+        ),
+        (
+            "include_boundary",
+            "refuse_include_boundary.conf",
+            &["include directive", "vhconf.conf"],
+        ),
+        (
+            "include_boundary_glued",
+            "inc_glued/httpd_config.conf",
+            &["include directive", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_include_prefix",
+            "refuse_cfgfile_include_prefix.conf",
+            &["include directive", "vhconf.conf"],
+        ),
+        (
+            "prefix_map",
+            "refuse_prefix_map.conf",
+            &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+        ),
+        (
+            "prefix_docroot",
+            "refuse_prefix_docroot.conf",
+            &["more than one docRoot", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_ff00",
+            "refuse_cfgfile_ff00.conf",
+            &["NUL byte", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_glob_ff00",
+            "refuse_cfgfile_glob_ff00.conf",
+            &["NUL byte", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_invalid_utf8",
+            "refuse_cfgfile_invalid_utf8.conf",
+            &["UTF-8", "vhconf.conf"],
+        ),
+        (
+            "cfgfile_missing",
+            "refuse_cfgfile_missing.conf",
+            &["unreadable configFile", "vhconf.conf"],
+        ),
+        (
+            "unicode_nbsp",
+            "refuse_unicode_nbsp.conf",
+            &["Unicode whitespace", "vhconf.conf"],
+        ),
+        (
+            "unicode_em_space",
+            "refuse_unicode_em_space.conf",
+            &["Unicode whitespace", "vhconf.conf"],
+        ),
+        (
+            "unicode_ideographic_space",
+            "refuse_unicode_ideographic_space.conf",
+            &["Unicode whitespace", "vhconf.conf"],
+        ),
+        (
+            "multiline_vhost_counterexample",
+            "refuse_multiline_vhost_counterexample.conf",
+            &["multiline heredoc", "vhconf.conf"],
+        ),
+        (
+            "note_heredoc",
+            "refuse_note_heredoc.conf",
+            &["multiline heredoc", "vhconf.conf"],
+        ),
+    ];
+
+    for (tag, input_name, expected_stderr) in refused_cases {
+        for allow_insecure in [false, true] {
+            let suffix = if allow_insecure {
+                "insecure"
+            } else {
+                "default"
+            };
+            let out_path = base.join(format!("refused-{tag}-{suffix}.kdl"));
+            let mut cmd = Command::new(miraserve_bin());
+            cmd.current_dir(&conf_dir)
+                .args(["import", "--from", "openlitespeed"]);
+            if allow_insecure {
+                cmd.arg("--allow-insecure");
+            }
+            let res = cmd.arg(input_name).arg("-o").arg(&out_path).output()?;
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{tag} ({suffix}): expected exit code 1, got {:?}; stderr: {}",
+                res.status.code(),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(
+                !out_path.exists(),
+                "{tag} ({suffix}): output file must not exist at '{}'",
+                out_path.display()
+            );
+            assert!(
+                res.stdout.is_empty(),
+                "{tag} ({suffix}): stdout must be empty on refusal"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("error: generated KDL failed validation: "),
+                "{tag} ({suffix}): stderr missing 'error: generated KDL failed validation: ': {stderr}"
+            );
+            assert!(
+                stderr.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                ),
+                "{tag} ({suffix}): stderr missing updated recovery text: {stderr}"
+            );
+            for tok in *expected_stderr {
+                assert!(
+                    stderr.contains(tok),
+                    "{tag} ({suffix}): stderr missing '{tok}': {stderr}"
+                );
+            }
+        }
+    }
+
+    for (tag, input_rel, expected_hosts, expected_root) in [
+        ("one", "one.conf", vec!["a.example.com"], "/var/www/a/html/"),
+        (
+            "standalone_vhconf",
+            "vhosts/b/vhconf.conf",
+            vec!["b.example.com"],
+            "/var/www/b",
+        ),
+        (
+            "heredoc_vhconf",
+            "heredoc_vhconf.conf",
+            vec!["app.example.com", "www.app.example.com"],
+            "/var/www/app",
+        ),
+        (
+            "extraheaders_heredoc_vhconf",
+            "extraheaders_heredoc_vhconf.conf",
+            vec!["b.example.com"],
+            "/var/www/b",
+        ),
+    ] {
+        let out_path = base.join(format!("ok-{tag}.kdl"));
+        let res = Command::new(miraserve_bin())
+            .current_dir(&conf_dir)
+            .args(["import", "--from", "openlitespeed", input_rel, "-o"])
+            .arg(&out_path)
+            .output()?;
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "{tag}: expected exit code 0, got {:?}; stderr: {}",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let kdl = std::fs::read_to_string(&out_path)?;
+        let (cfg, _) = miraserve_config::parse_kdl(format!("{tag}.kdl"), &kdl)?;
+        assert_eq!(cfg.sites.len(), 1);
+        let site = cfg.sites.first().ok_or("missing site")?;
+        assert_eq!(site.hosts, expected_hosts);
+        assert_eq!(site.root.as_deref(), Some(expected_root));
+        let check = Command::new(miraserve_bin())
+            .args(["check"])
+            .arg(&out_path)
+            .output()?;
+        assert!(
+            check.status.success(),
+            "miraserve check failed on '{}': {}",
+            out_path.display(),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
 /// Non-strict `miraserve check --fs` MUST fail with hard error `E301` (exit code != 0)
 /// when a site document root is a symlink resolving to `/etc`, instead of emitting only `W017`.
 #[test]

@@ -91,6 +91,19 @@ pub(crate) enum BoundedIncludeResult {
     Unavailable,
 }
 
+/// Failure cause returned by [`IncludeContext::expand_checked`].
+#[derive(Debug)]
+pub(crate) enum BoundedIncludeError {
+    /// Target path, glob parent directory, or glob match set did not exist.
+    NotFound,
+    /// Raw file bytes failed the caller's pre-UTF-8 check.
+    PreCheckFailed(String),
+    /// File bytes were not valid UTF-8.
+    InvalidUtf8,
+    /// Target could not be read within the confined root and configured limits.
+    Unreadable,
+}
+
 impl IncludeContext {
     /// Creates a bounded include context for `source_path`.
     ///
@@ -149,19 +162,49 @@ impl IncludeContext {
 
     /// Attempts to expand `raw_target` (single file or single-directory `*` glob) strictly
     /// within `self.root_dir`.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn expand(&mut self, raw_target: &str, optional: bool) -> BoundedIncludeResult {
+        match self.expand_inner(raw_target, optional, false, &mut |_| Ok(())) {
+            Ok(files) => BoundedIncludeResult::Expanded(files),
+            Err(_) => BoundedIncludeResult::Unavailable,
+        }
+    }
+
+    /// Attempts to expand `raw_target` strictly within `self.root_dir`, running `raw_check`
+    /// on each file's raw bytes before UTF-8 decoding and distinguishing failure causes.
+    pub(crate) fn expand_checked<F>(
+        &mut self,
+        raw_target: &str,
+        optional: bool,
+        raw_check: &mut F,
+    ) -> Result<Vec<(PathBuf, String)>, BoundedIncludeError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        self.expand_inner(raw_target, optional, true, raw_check)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn expand_inner<F>(
+        &mut self,
+        raw_target: &str,
+        optional: bool,
+        strict_dir_entries: bool,
+        raw_check: &mut F,
+    ) -> Result<Vec<(PathBuf, String)>, BoundedIncludeError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         if self.depth >= MAX_INCLUDE_DEPTH {
-            return BoundedIncludeResult::Unavailable;
+            return Err(BoundedIncludeError::Unreadable);
         }
         let clean = raw_target.trim().trim_matches('"').trim_matches('\'');
         if clean.is_empty() || clean.contains('\0') || clean.contains('\\') {
-            return BoundedIncludeResult::Unavailable;
+            return Err(BoundedIncludeError::Unreadable);
         }
         // Reject any `..` segment up front before touching the filesystem.
         for comp in Path::new(clean).components() {
             if matches!(comp, Component::ParentDir) {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::Unreadable);
             }
         }
 
@@ -191,26 +234,41 @@ impl IncludeContext {
             .and_then(|p| p.to_str())
             .is_some_and(|s| s.contains('*') || s.contains('?'));
         if parent_has_glob {
-            return BoundedIncludeResult::Unavailable;
+            return Err(BoundedIncludeError::Unreadable);
         }
 
         if has_glob_in_name {
             let Some(dir) = candidate.parent() else {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::Unreadable);
             };
-            let Ok(canon_dir) = fs::canonicalize(dir) else {
-                return BoundedIncludeResult::Unavailable;
+            let canon_dir = match fs::canonicalize(dir) {
+                Ok(d) => d,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(dir).is_ok() {
+                        return Err(BoundedIncludeError::Unreadable);
+                    }
+                    return Err(BoundedIncludeError::NotFound);
+                }
+                Err(_) => return Err(BoundedIncludeError::Unreadable),
             };
             if !canon_dir.starts_with(&self.root_dir) || !canon_dir.is_dir() {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::Unreadable);
             }
             let Ok(entries) = fs::read_dir(&canon_dir) else {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::Unreadable);
             };
             let mut matched_paths: Vec<PathBuf> = Vec::new();
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) if strict_dir_entries => return Err(BoundedIncludeError::Unreadable),
+                    Err(_) => continue,
+                };
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
+                    if strict_dir_entries {
+                        return Err(BoundedIncludeError::Unreadable);
+                    }
                     continue;
                 };
                 if wildcard_match(file_name, name_str) {
@@ -221,33 +279,38 @@ impl IncludeContext {
 
             let mut results = Vec::new();
             for path in matched_paths {
-                let Some((canon, text)) = self.read_confined_file(&path) else {
-                    return BoundedIncludeResult::Unavailable;
-                };
+                let (canon, text) = self.read_confined_file_inner(&path, raw_check)?;
                 results.push((canon, text));
             }
             if results.is_empty() && !optional {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::NotFound);
             }
-            return BoundedIncludeResult::Expanded(results);
+            return Ok(results);
         }
 
         // Single file include (or directory include in Apache where a directory means all files inside).
-        let Ok(canon) = fs::canonicalize(&candidate) else {
-            return BoundedIncludeResult::Unavailable;
+        let canon = match fs::canonicalize(&candidate) {
+            Ok(c) => c,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    return Err(BoundedIncludeError::Unreadable);
+                }
+                return Err(BoundedIncludeError::NotFound);
+            }
+            Err(_) => return Err(BoundedIncludeError::Unreadable),
         };
         if !canon.starts_with(&self.root_dir) {
-            return BoundedIncludeResult::Unavailable;
+            return Err(BoundedIncludeError::Unreadable);
         }
         if canon.is_dir() {
             let Ok(entries) = fs::read_dir(&canon) else {
-                return BoundedIncludeResult::Unavailable;
+                return Err(BoundedIncludeError::Unreadable);
             };
             // Accept a directory include only when every entry is a visible regular file.
             let mut files: Vec<PathBuf> = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
-                    return BoundedIncludeResult::Unavailable;
+                    return Err(BoundedIncludeError::Unreadable);
                 };
                 let hidden = entry
                     .file_name()
@@ -256,25 +319,24 @@ impl IncludeContext {
                 let path = entry.path();
                 let is_plain_file = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
                 if hidden || !is_plain_file {
-                    return BoundedIncludeResult::Unavailable;
+                    return Err(BoundedIncludeError::Unreadable);
                 }
                 files.push(path);
             }
             files.sort();
             let mut results = Vec::new();
             for path in files {
-                let Some((c, text)) = self.read_confined_file(&path) else {
-                    return BoundedIncludeResult::Unavailable;
-                };
+                let (c, text) = self.read_confined_file_inner(&path, raw_check)?;
                 results.push((c, text));
             }
-            return BoundedIncludeResult::Expanded(results);
+            if strict_dir_entries && results.is_empty() && !optional {
+                return Err(BoundedIncludeError::Unreadable);
+            }
+            return Ok(results);
         }
 
-        let Some((c, text)) = self.read_confined_file(&canon) else {
-            return BoundedIncludeResult::Unavailable;
-        };
-        BoundedIncludeResult::Expanded(vec![(c, text)])
+        let (c, text) = self.read_confined_file_inner(&canon, raw_check)?;
+        Ok(vec![(c, text)])
     }
 
     fn resolve_absolute_include_candidate(&self, clean: &str) -> PathBuf {
@@ -307,38 +369,50 @@ impl IncludeContext {
         PathBuf::from(clean)
     }
 
-    fn read_confined_file(&mut self, path: &Path) -> Option<(PathBuf, String)> {
-        let canon = fs::canonicalize(path).ok()?;
+    fn read_confined_file_inner<F>(
+        &mut self,
+        path: &Path,
+        raw_check: &mut F,
+    ) -> Result<(PathBuf, String), BoundedIncludeError>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let canon = fs::canonicalize(path).map_err(|_| BoundedIncludeError::Unreadable)?;
         if !canon.starts_with(&self.root_dir) {
-            return None;
+            return Err(BoundedIncludeError::Unreadable);
         }
         if self.active_stack.contains(&canon) {
-            return None;
+            return Err(BoundedIncludeError::Unreadable);
         }
         if self.files_read >= MAX_INCLUDE_FILES {
-            return None;
+            return Err(BoundedIncludeError::Unreadable);
         }
         // Open the canonical path and check that the opened handle refers to a regular file. On
         // supported Unix targets the open uses `O_NOFOLLOW` and `O_NONBLOCK`.
-        let file = open_regular_file_safe(&canon).ok()?;
-        let meta = file.metadata().ok()?;
+        let file = open_regular_file_safe(&canon).map_err(|_| BoundedIncludeError::Unreadable)?;
+        let meta = file
+            .metadata()
+            .map_err(|_| BoundedIncludeError::Unreadable)?;
         let remaining = MAX_IMPORT_FILE_BYTES.saturating_sub(self.total_bytes);
         if meta.len() > remaining {
-            return None;
+            return Err(BoundedIncludeError::Unreadable);
         }
         let mut raw = Vec::new();
         file.take(remaining.saturating_add(1))
             .read_to_end(&mut raw)
-            .ok()?;
+            .map_err(|_| BoundedIncludeError::Unreadable)?;
         let len_u64 = raw.len() as u64;
         if len_u64 > remaining {
-            return None;
+            return Err(BoundedIncludeError::Unreadable);
         }
-        let text = String::from_utf8(raw).ok()?;
+        if let Err(msg) = raw_check(&raw) {
+            return Err(BoundedIncludeError::PreCheckFailed(msg));
+        }
+        let text = String::from_utf8(raw).map_err(|_| BoundedIncludeError::InvalidUtf8)?;
         let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned();
         self.files_read = self.files_read.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(len_u64);
-        Some((canon, stripped))
+        Ok((canon, stripped))
     }
 }
 

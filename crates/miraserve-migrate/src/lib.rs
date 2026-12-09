@@ -8,6 +8,7 @@ mod includes;
 mod ir;
 mod nginx;
 mod openlitespeed;
+mod openlitespeed_precheck;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,6 +123,8 @@ pub struct MigrateOptions {
 ///
 /// # Errors
 /// Returns [`MigrateError`] if no sites remain or generated KDL fails validation.
+/// OpenLiteSpeed inputs outside the supported single-host form return
+/// [`MigrateError::ValidationFailed`] before KDL generation.
 pub fn migrate_str(input: &str, format: SourceFormat) -> Result<MigrationReport, MigrateError> {
     migrate_str_with_options(input, format, MigrateOptions::default())
 }
@@ -130,6 +133,8 @@ pub fn migrate_str(input: &str, format: SourceFormat) -> Result<MigrationReport,
 ///
 /// # Errors
 /// Returns [`MigrateError`] if no sites remain or generated KDL fails validation.
+/// OpenLiteSpeed inputs outside the supported single-host form return
+/// [`MigrateError::ValidationFailed`] before KDL generation.
 #[allow(clippy::needless_pass_by_value)]
 pub fn migrate_str_with_options(
     input: &str,
@@ -371,6 +376,11 @@ pub fn migrate_file_with_options(
         return Err(MigrateError::FileTooLarge {
             path: path_ref.to_path_buf(),
         });
+    }
+    if format == SourceFormat::OpenLiteSpeed
+        && let Err(msg) = openlitespeed_precheck::check_nul_bytes(&raw)
+    {
+        return Err(MigrateError::ValidationFailed(msg));
     }
     let content = String::from_utf8(raw).map_err(|err| MigrateError::Io {
         path: path_ref.to_path_buf(),

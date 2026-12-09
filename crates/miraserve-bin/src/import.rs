@@ -21,7 +21,9 @@ pub(crate) enum ImportFrom {
     Caddy,
     /// Apache HTTP Server `<VirtualHost>` config.
     Apache,
-    /// OpenLiteSpeed `vhconf.conf` / `httpd_config.conf`.
+    /// OpenLiteSpeed configuration for one virtual host without listener maps. Use a
+    /// self-contained `vhconf.conf` or a single-host configuration with readable `configFile`
+    /// targets.
     #[value(name = "openlitespeed", alias = "ols")]
     OpenLiteSpeed,
 }

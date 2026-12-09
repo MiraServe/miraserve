@@ -78,10 +78,14 @@ miraserve import /etc/apache2/sites-enabled/000-default.conf --from apache -o mi
 - `mod_php` (in-process PHP) is intentionally unsupported; switch to isolated `php-fpm` over a Unix socket (`fastcgi-pass "unix:/run/php/php8.3-fpm.sock"`).
 - **Default static script refusal:** Even without a `fastcgi-pass` route, MiraServe's static server refuses `.php`, `.phtml`, `.phar`, `.phps`, `.php5`, `.php7`, `.php8`, `.pht`, `.phpt`, and `.inc` (plus `.gz`/`.br`/`.zst` compressed copies and multi-hop symlinks to them) with `404`. Static routes apply this rule unconditionally.
 
-### 3.4 OpenLiteSpeed (`vhconf.conf` / `httpd_config.conf`)
+### 3.4 OpenLiteSpeed (one virtual host per import)
+
+Use a self-contained `vhconf.conf` for one virtual host. If its `docRoot` uses `$VH_ROOT`, put `vhRoot` before the `configFile` line in a single-host configuration that references the child file, or set an absolute `docRoot` in the import copy. Pass a file path when using `configFile`.
+
+The importer refuses listener `map` lines, `include`, `vhTemplate`, `member`, and a second `virtualHost`, `vhDomain`, `vhAliases`, `docRoot`, or `vhRoot` across the files it reads. It also refuses backslash continuations and unreadable `configFile` targets during file expansion. The supported multiline directives are `rules` and `extraHeaders`. These input checks also apply with `--allow-insecure`.
 
 ```bash
-miraserve import /usr/local/lsws/conf/vhosts/Example/vhconf.conf --from openlitespeed -o miraserve.kdl
+miraserve import /path/to/site/vhconf.conf --from openlitespeed -o miraserve.kdl
 ```
 
 - `docRoot`, `extprocessor` (`type proxy` / `type fcgi`), and `context` blocks map to MiraServe `root`, `reverse-proxy`, and `fastcgi-pass` routes. Unused top-level `realm` definitions (such as default `SampleProtectedArea`) are noted and skipped without blocking an otherwise clean vhost.

@@ -1347,16 +1347,73 @@ fn importers_upstream_byte_for_byte_fixtures() -> TestResult {
     assert!(ols_ex_dg.iter().any(|d| d.directive == "allowBrowse"));
 
     // 12. OpenLiteSpeed v1.9.4 `httpd_config.conf.in` (byte-for-byte unmodified!):
-    //     MUST NOT fail on `module cache`, zero `perClientConnLimit`, or stock `accessDenyDir`,
-    //     and MUST detect `extprocessor.lsapi` (`lsphp`) as a security downgrade!
+    //     Contains a listener `map` line (and `vhTemplate` blocks), so single-vhost import refuses
+    //     it in both default and `--allow-insecure` modes. Without the listener `map` and
+    //     `vhTemplate` blocks, it MUST NOT fail on `module cache`, zero `perClientConnLimit`, or
+    //     stock `accessDenyDir`, and MUST detect `extprocessor.lsapi` (`lsphp`) as a security
+    //     downgrade.
     let ols_httpd = include_str!("fixtures/ols_httpd_config.conf.in");
+    for opts in [
+        miraserve_migrate::MigrateOptions::default(),
+        miraserve_migrate::MigrateOptions {
+            allow_insecure: true,
+            ..miraserve_migrate::MigrateOptions::default()
+        },
+    ] {
+        let res = miraserve_migrate::migrate_str_with_options(
+            ols_httpd,
+            SourceFormat::OpenLiteSpeed,
+            opts,
+        );
+        let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res else {
+            return Err(
+                "byte-for-byte OLS v1.9.4 httpd_config.conf.in contains a listener map and must be refused"
+                    .into(),
+            );
+        };
+        assert!(
+            err.to_string()
+                .starts_with("generated KDL failed validation: ")
+                && msg.contains("listener map")
+                && msg.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                )
+                && msg.contains("vhDomain")
+                && msg.contains("vhAliases"),
+            "unexpected listener map refusal message: {err}"
+        );
+    }
+    let mut ols_httpd_single = String::new();
+    let mut skipping_template = false;
+    for line in ols_httpd.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("vhTemplate ") {
+            skipping_template = true;
+            continue;
+        }
+        if skipping_template {
+            if trimmed == "}" {
+                skipping_template = false;
+            }
+            continue;
+        }
+        if trimmed
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| tok.eq_ignore_ascii_case("map"))
+        {
+            continue;
+        }
+        ols_httpd_single.push_str(line);
+        ols_httpd_single.push('\n');
+    }
     let Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity {
         downgrades: ols_hd_dg,
         ..
-    }) = migrate_str(ols_httpd, SourceFormat::OpenLiteSpeed)
+    }) = migrate_str(&ols_httpd_single, SourceFormat::OpenLiteSpeed)
     else {
         return Err(
-            "byte-for-byte OLS v1.9.4 httpd_config.conf.in has lsphp LSAPI and must report extprocessor.lsapi"
+            "OLS v1.9.4 httpd_config.conf.in (without listener map and vhTemplate blocks) has lsphp LSAPI and must report extprocessor.lsapi"
                 .into(),
         );
     };
@@ -3002,8 +3059,10 @@ fn listeners_preserve_plain_http_scoping_and_emit_notes() -> TestResult {
         rep_ns.notes
     );
 
-    // 4. OpenLiteSpeed `httpd_config.conf` + `vhconf.conf` with `127.0.0.1:8088; secure 0`
-    //    must stay strictly scoped on `127.0.0.1:8088` (NO public :443 or :80) + emit note!
+    // 4. OpenLiteSpeed `httpd_config.conf` + `vhconf.conf` with a listener `map` is refused in
+    //    both default and `--allow-insecure` modes; the same scoped `127.0.0.1:8088; secure 0`
+    //    configuration without listener `map` (using `vhDomain` in `vhconf.conf`) stays strictly
+    //    scoped on `127.0.0.1:8088` (NO public :443 or :80) and emits the plain-HTTP-to-TLS note.
     let dir = std::env::temp_dir().join(format!("miraserve-mig-ols-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("conf/vhosts/InternalApp"))?;
@@ -3023,6 +3082,48 @@ listener LocalOnly {
     address 127.0.0.1:8088
     secure 0
     map InternalApp internal.example.com
+}
+",
+    )?;
+    for opts in [
+        miraserve_migrate::MigrateOptions::default(),
+        miraserve_migrate::MigrateOptions {
+            allow_insecure: true,
+            ..miraserve_migrate::MigrateOptions::default()
+        },
+    ] {
+        let res =
+            miraserve_migrate::migrate_file_with_options(&ols_httpd, SourceFormat::Auto, opts);
+        let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res else {
+            return Err("OLS httpd_config with listener map must be refused".into());
+        };
+        assert!(
+            err.to_string()
+                .starts_with("generated KDL failed validation: ")
+                && msg.contains("listener map")
+                && msg.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                )
+                && msg.contains("vhDomain")
+                && msg.contains("vhAliases"),
+            "unexpected OLS listener map refusal message: {err}"
+        );
+    }
+
+    fs::write(
+        dir.join("conf/vhosts/InternalApp/vhconf.conf"),
+        "vhDomain internal.example.com\ndocRoot $VH_ROOT/html/\n",
+    )?;
+    fs::write(
+        &ols_httpd,
+        r"
+virtualHost InternalApp {
+    vhRoot /var/www/internal
+    configFile conf/vhosts/InternalApp/vhconf.conf
+}
+listener LocalOnly {
+    address 127.0.0.1:8088
+    secure 0
 }
 ",
     )?;
@@ -3350,10 +3451,19 @@ server {
 
     // 4. Undefined OLS `$VH_ROOT` fails closed instead of guessing `/var/www`.
     let ols_undef_root = "vhDomain app.example.com\ndocRoot $VH_ROOT/html/\n";
-    assert!(matches!(
-        migrate_str(ols_undef_root, SourceFormat::OpenLiteSpeed),
-        Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
-    ));
+    let Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { downgrades, .. }) =
+        migrate_str(ols_undef_root, SourceFormat::OpenLiteSpeed)
+    else {
+        return Err("undefined OLS $VH_ROOT must fail closed".into());
+    };
+    assert!(
+        downgrades.iter().any(|d| {
+            d.directive == "docRoot"
+                && d.message
+                    == "OpenLiteSpeed `docRoot '$VH_ROOT/html/'` uses `$VH_ROOT`. Set an absolute `docRoot` in the import copy or supply `vhRoot` in a single-host configuration without listener maps."
+        }),
+        "unexpected undefined $VH_ROOT diagnostic: {downgrades:?}"
+    );
 
     // 5. OLS `virtualHost Example` does NOT emit internal name `"Example"` as a hostname.
     let ols_vhname = r"
@@ -3830,9 +3940,18 @@ fn snippet_expansion_source_roots_and_notes() -> TestResult {
     nested_snippets.push_str("expand.example.com {\n    import s7\n    file_server\n}\n");
     let t0 = std::time::Instant::now();
     let expand_res = migrate_str(&nested_snippets, SourceFormat::Caddy);
+    let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref m)) = expand_res else {
+        return Err(format!(
+            "Caddy snippet expansion must fail with expansion limit error, got: {expand_res:?}"
+        )
+        .into());
+    };
     assert!(
-        matches!(expand_res, Err(miraserve_migrate::MigrateError::ValidationFailed(ref m)) if m.contains("expansion")),
-        "Caddy snippet expansion must fail with expansion limit error, got: {expand_res:?}"
+        m.contains("expansion")
+            && err
+                .to_string()
+                .starts_with("generated KDL failed validation: "),
+        "Caddy snippet expansion must keep ValidationFailed prefix, got: {err}"
     );
     assert!(
         t0.elapsed() < std::time::Duration::from_millis(250),
@@ -3920,6 +4039,901 @@ fn snippet_expansion_source_roots_and_notes() -> TestResult {
         ),
         "Nginx `root .;` MUST fail closed"
     );
+
+    Ok(())
+}
+
+/// Every OpenLiteSpeed raw-line pre-check rule refuses in both default and `--allow-insecure`
+/// modes, across both the main input and expanded `configFile` files.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn openlitespeed_raw_precheck_refuses_all_rules_in_both_modes() -> TestResult {
+    let assert_refused_str = |label: &str, input: &str, expected_tokens: &[&str]| -> TestResult {
+        for allow_insecure in [false, true] {
+            let opts = miraserve_migrate::MigrateOptions {
+                allow_insecure,
+                ..miraserve_migrate::MigrateOptions::default()
+            };
+            let res = miraserve_migrate::migrate_str_with_options(
+                input,
+                SourceFormat::OpenLiteSpeed,
+                opts,
+            );
+            let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res
+            else {
+                return Err(format!(
+                    "{label} (allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+                )
+                .into());
+            };
+            assert!(
+                err.to_string()
+                    .starts_with("generated KDL failed validation: "),
+                "{label} (allow_insecure={allow_insecure}): unexpected error prefix: {err}"
+            );
+            assert!(
+                msg.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                ),
+                "{label} (allow_insecure={allow_insecure}): missing updated recovery text: {msg}"
+            );
+            for tok in expected_tokens {
+                assert!(
+                    msg.contains(tok),
+                    "{label} (allow_insecure={allow_insecure}): message missing '{tok}': {msg}"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Original two-vhost fixture on disk (with both Auto and OpenLiteSpeed).
+    let multi_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ols_multi_vhost/conf/httpd_config.conf");
+    for format in [SourceFormat::Auto, SourceFormat::OpenLiteSpeed] {
+        for allow_insecure in [false, true] {
+            let opts = miraserve_migrate::MigrateOptions {
+                allow_insecure,
+                ..miraserve_migrate::MigrateOptions::default()
+            };
+            let res = miraserve_migrate::migrate_file_with_options(&multi_fixture, format, opts);
+            let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res
+            else {
+                return Err(format!(
+                    "two-vhost fixture ({format:?}, allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+                )
+                .into());
+            };
+            assert!(
+                err.to_string()
+                    .starts_with("generated KDL failed validation: ")
+                    && msg.contains("more than one virtualHost")
+                    && msg.contains(
+                        "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                    ),
+                "unexpected two-vhost fixture message: {err}"
+            );
+        }
+    }
+
+    // 2. `} virtualHost B {` on a single line after closing brace.
+    assert_refused_str(
+        "closing brace followed by virtualHost",
+        "virtualHost A {\n  docRoot /var/www/a\n  vhDomain a.example.com\n} virtualHost B {\n  docRoot /var/www/b\n  vhDomain b.example.com\n}\n",
+        &["more than one virtualHost", "vhconf.conf"],
+    )?;
+
+    // 3. `map` line after `}}` (both adjacent and space-separated).
+    assert_refused_str(
+        "map after adjacent closing braces",
+        "vhDomain a.example.com\ndocRoot /var/www/a\n}}map A a.example.com\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+    assert_refused_str(
+        "map after spaced closing braces",
+        "vhDomain a.example.com\ndocRoot /var/www/a\n}} map A a.example.com\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+
+    // 4. `map` inside a heredoc (no heredoc exemption).
+    assert_refused_str(
+        "map inside rewrite heredoc",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nrewrite {\n  rules <<<END_rules\n    map foo bar\n  END_rules\n}\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+    assert_refused_str(
+        "map inside extraHeaders heredoc",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nextraHeaders <<<END_hdr\n  map foo bar\nEND_hdr\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+
+    // 5. `map` line spelled `\tmap` (including mixed case and CRLF).
+    assert_refused_str(
+        "tab-indented map",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n\tmap A a.example.com\n}\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+    assert_refused_str(
+        "tab-indented uppercase MAP with CRLF",
+        "vhDomain a.example.com\r\ndocRoot /var/www/a\r\n\tMAP A a.example.com\r\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+
+    // 6. Line continuation (trailing backslash with or without trailing whitespace/CRLF)
+    // and disallowed multiline heredocs (`<<<` on any line whose prefix is not `rules` or `extraheaders`).
+    assert_refused_str(
+        "continued line",
+        "vhDomain a.example.com\ndocRoot /var/www/a \\\n  extra\n",
+        &["line continuation", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "continued line with trailing spaces and CRLF",
+        "vhDomain a.example.com\r\ndocRoot /var/www/a \\ \t\r\n",
+        &["line continuation", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "continued line inside heredoc",
+        "vhDomain b.example.com\ndocRoot /var/www/b\nrewrite {\n    enable 1\n    rules <<<END\n    RewriteRule ^/old \\\n    RewriteEngine On\n    END\n}\n",
+        &["line continuation", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "multiline virtualHost counterexample assembled via heredoc",
+        "virtual<<<END_VH\nHost B\n{\nEND_VH\n  vhRoot /srv/b\n  docRoot /srv/b\n}\nvirtualHost A {\n  vh<<<END_VHR\nRoot /srv/a\nEND_VHR\n  vhDomain a.example.test\n  doc<<<END_DOC\nRoot /srv/a\nEND_DOC\n}\n",
+        &["multiline heredoc", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "note heredoc",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nnote <<<END\n  admin note\nEND\n",
+        &["multiline heredoc", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "first virtualHost line opening heredoc",
+        "virtualHost A <<<END\n  vhRoot /srv/a\nEND\nvhDomain a.example.com\ndocRoot /srv/a\n",
+        &["multiline heredoc", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second docRoot counted inside accepted rewrite rules heredoc",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nrewrite {\n  rules <<<END\n    docRoot /var/www/b\n  END\n}\n",
+        &["more than one docRoot", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second virtualHost counted inside accepted extraHeaders heredoc",
+        "virtualHost A {\n  vhRoot /var/www/a\n  vhDomain a.example.com\n  docRoot /var/www/a\n  extraHeaders <<<END\n    virtualHost B {\n  END\n}\n",
+        &["more than one virtualHost", "vhconf.conf"],
+    )?;
+
+    // 7. Repeated `docRoot`, `vhDomain`, `vhAliases`, and `vhRoot` (each counted separately).
+    assert_refused_str(
+        "second docRoot",
+        "vhDomain a.example.com\ndocRoot /var/www/a\ndocRoot /var/www/b\n",
+        &["more than one docRoot", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhDomain",
+        "vhDomain a.example.com\nVHDOMAIN b.example.com\ndocRoot /var/www/a\n",
+        &["more than one vhDomain", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhAliases",
+        "vhDomain a.example.com\nvhAliases www.a.example.com\nvhAliases m.a.example.com\ndocRoot /var/www/a\n",
+        &["more than one vhAliases", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhRoot",
+        "vhRoot /var/www/a\nvhRoot /var/www/b\nvhDomain a.example.com\ndocRoot $VH_ROOT/html\n",
+        &["more than one vhRoot", "vhconf.conf"],
+    )?;
+
+    // 8. `member` and `vhTemplate` lines.
+    assert_refused_str(
+        "member line",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nmember B {\n  vhDomain b.example.com\n}\n",
+        &["member", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "vhTemplate line",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nvhTemplate centralConfigLog {\n  templateFile conf/templates/ccl.conf\n}\n",
+        &["vhTemplate", "vhconf.conf"],
+    )?;
+
+    // 9. NUL byte in input.
+    assert_refused_str(
+        "NUL byte",
+        "vhDomain a.example.com\ndocRoot /var/www/a\0\n",
+        &["NUL byte", "vhconf.conf"],
+    )?;
+
+    // 10. Ordinary `include` directives, prefix-matched keyword spellings, and unsupported Unicode whitespace.
+    assert_refused_str(
+        "include directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\ninclude conf/boundary.conf\n",
+        &["include directive", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "closing-brace prefixed INCLUDE directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\n}}INCLUDE conf/boundary.conf\n",
+        &["include directive", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "glued includeconf/ prefix directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nincludeconf/boundary.conf\n",
+        &["include directive", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "closing-brace prefixed glued INCLUDEconf/ directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\n}}INCLUDEconf/boundary.conf\n",
+        &["include directive", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "mapA prefix directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n  mapA a.example.com\n}\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+    assert_refused_str(
+        "mapping over-refusal prefix directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nmapping foo bar\n",
+        &["listener map", "vhconf.conf", "vhDomain", "vhAliases"],
+    )?;
+    assert_refused_str(
+        "members over-refusal prefix directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nmembers {\n}\n",
+        &["member", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "vhTemplateA prefix directive",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nvhTemplateA {\n}\n",
+        &["vhTemplate", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second docRoot via docroot/ prefix",
+        "vhDomain a.example.com\ndocRoot /var/www/a\ndocroot/srv/b\n",
+        &["more than one docRoot", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "first docroot/ prefix followed by second docRoot",
+        "vhDomain a.example.com\ndocroot/srv/a\ndocRoot /var/www/b\n",
+        &["more than one docRoot", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second virtualHost via virtualhostB prefix",
+        "virtualHost A {\n  docRoot /var/www/a\n  vhDomain a.example.com\n}\nvirtualhostB {\n}\n",
+        &["more than one virtualHost", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhDomain via vhdomain prefix",
+        "vhDomain a.example.com\nvhdomainb.example.com\ndocRoot /var/www/a\n",
+        &["more than one vhDomain", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhAliases via vhaliases prefix",
+        "vhDomain a.example.com\nvhAliases www.a.example.com\nvhaliasesm.a.example.com\ndocRoot /var/www/a\n",
+        &["more than one vhAliases", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "second vhRoot via vhroot/ prefix",
+        "vhRoot /var/www/a\nvhroot/var/www/b\nvhDomain a.example.com\ndocRoot $VH_ROOT/html\n",
+        &["more than one vhRoot", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "U+00A0 before listener map",
+        "vhDomain a.example.com\ndocRoot /var/www/a\nlistener Default {\n\u{00A0}map A a.example.com\n}\n",
+        &["Unicode whitespace", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "U+00A0 inside vhDomain line",
+        "vhDomain\u{00A0}a.example.com\ndocRoot /var/www/a\n",
+        &["Unicode whitespace", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "U+2003 em space",
+        "vhDomain a.example.com\ndocRoot\u{2003}/var/www/a\n",
+        &["Unicode whitespace", "vhconf.conf"],
+    )?;
+    assert_refused_str(
+        "U+3000 ideographic space",
+        "vhDomain a.example.com\ndocRoot\u{3000}/var/www/a\n",
+        &["Unicode whitespace", "vhconf.conf"],
+    )?;
+
+    // 11. Pre-check also runs cumulatively on every expanded `configFile` file as it is read.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "miraserve-ols-precheck-cfg-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("conf/vhosts/sub"))?;
+
+    let main_conf = dir.join("conf/httpd_config.conf");
+    let sub_vhconf = dir.join("conf/vhosts/sub/vhconf.conf");
+
+    for (label, main_text, sub_bytes, expected_tokens) in [
+        (
+            "second virtualHost inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"docRoot $VH_ROOT/html\nvhDomain a.example.com\nvirtualHost B {\n}\n".as_slice(),
+            ["more than one virtualHost", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "second docRoot across main and expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  docRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot /var/www/b\n".as_slice(),
+            ["more than one docRoot", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "map inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\n\tmap A a.example.com\n".as_slice(),
+            ["listener map", "vhconf.conf", "vhDomain", "vhAliases"].as_slice(),
+        ),
+        (
+            "line continuation inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html \\\n".as_slice(),
+            ["line continuation", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "NUL byte inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\0\n".as_slice(),
+            ["NUL byte", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "raw FF 00 inside expanded configFile checked before UTF-8 decoding",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            [0xFF_u8, 0x00].as_slice(),
+            ["NUL byte", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "invalid UTF-8 without NUL inside expanded configFile",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            [0xFF_u8, 0xFE].as_slice(),
+            ["UTF-8", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "include inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\ninclude conf/extra.conf\n".as_slice(),
+            ["include directive", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "glued includeconf/ inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\nincludeconf/extra.conf\n".as_slice(),
+            ["include directive", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "mapA prefix inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\nmapA a.example.com\n".as_slice(),
+            ["listener map", "vhconf.conf", "vhDomain", "vhAliases"].as_slice(),
+        ),
+        (
+            "second docRoot via docroot/ prefix across main and expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  docRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocroot/var/www/b\n".as_slice(),
+            ["more than one docRoot", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "U+00A0 inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            "vhDomain a.example.com\ndocRoot\u{00A0}$VH_ROOT/html\n".as_bytes(),
+            ["Unicode whitespace", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "note heredoc inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\nnote <<<END\n  admin note\nEND\n"
+                .as_slice(),
+            ["multiline heredoc", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "multiline virtualHost heredoc inside expanded configFile",
+            "virtualHost A {\n  vhRoot /var/www/a\n  configFile conf/vhosts/sub/vhconf.conf\n}\n",
+            b"vhDomain a.example.com\ndocRoot $VH_ROOT/html\nvirtual<<<END_VH\nHost B\n{\nEND_VH\n"
+                .as_slice(),
+            ["multiline heredoc", "vhconf.conf"].as_slice(),
+        ),
+    ] {
+        fs::write(&main_conf, main_text)?;
+        fs::write(&sub_vhconf, sub_bytes)?;
+        for format in [SourceFormat::Auto, SourceFormat::OpenLiteSpeed] {
+            for allow_insecure in [false, true] {
+                let opts = miraserve_migrate::MigrateOptions {
+                    allow_insecure,
+                    ..miraserve_migrate::MigrateOptions::default()
+                };
+                let res = miraserve_migrate::migrate_file_with_options(&main_conf, format, opts);
+                let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res
+                else {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "{label} ({format:?}, allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+                    )
+                    .into());
+                };
+                assert!(
+                    err.to_string()
+                        .starts_with("generated KDL failed validation: "),
+                    "{label} ({format:?}, allow_insecure={allow_insecure}): unexpected error prefix: {err}"
+                );
+                assert!(
+                    msg.contains(
+                        "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                    ),
+                    "{label} ({format:?}, allow_insecure={allow_insecure}): missing updated recovery text: {msg}"
+                );
+                for tok in expected_tokens {
+                    assert!(
+                        msg.contains(tok),
+                        "{label} ({format:?}, allow_insecure={allow_insecure}): message missing '{tok}': {msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 12. Include-boundary trees: spaced `include` (paths relative to their containing file)
+    // and OLS glued `includeconf/...` prefix spelling. Both vhost declarations set `vhRoot`
+    // so each fixture models an OLS tree that instantiates both virtual hosts.
+    fs::create_dir_all(dir.join("inc_boundary/conf/vhosts/a"))?;
+    fs::create_dir_all(dir.join("inc_boundary/conf/vhosts/b"))?;
+    let inc_main = dir.join("inc_boundary/conf/httpd_config.conf");
+    fs::write(
+        &inc_main,
+        "virtualHost A {\n  vhRoot /srv/a\n  configFile conf/vhosts/a/vhconf.conf\n  include boundary.conf\n  configFile conf/vhosts/b/vhconf.conf\n}\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary/conf/boundary.conf"),
+        "}\nvirtualHost B {\n  vhRoot /srv/b\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary/conf/vhosts/a/vhconf.conf"),
+        "vhDomain a.example.test\ninclude root.conf\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary/conf/vhosts/a/root.conf"),
+        "docRoot /srv/a\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary/conf/vhosts/b/vhconf.conf"),
+        "docRoot /srv/b\n",
+    )?;
+
+    fs::create_dir_all(dir.join("inc_boundary_glued/conf/vhosts/a"))?;
+    fs::create_dir_all(dir.join("inc_boundary_glued/conf/vhosts/b"))?;
+    let inc_glued_main = dir.join("inc_boundary_glued/httpd_config.conf");
+    fs::write(
+        &inc_glued_main,
+        "virtualHost A {\n  vhRoot /srv/a\n  configFile conf/vhosts/a/vhconf.conf\n  includeconf/boundary.conf\n  configFile conf/vhosts/b/vhconf.conf\n}\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary_glued/conf/boundary.conf"),
+        "}\nvirtualHost B {\n  vhRoot /srv/b\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary_glued/conf/vhosts/a/vhconf.conf"),
+        "vhDomain a.example.test\nincluderoot.conf\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary_glued/conf/vhosts/a/root.conf"),
+        "docRoot /srv/a\n",
+    )?;
+    fs::write(
+        dir.join("inc_boundary_glued/conf/vhosts/b/vhconf.conf"),
+        "docRoot /srv/b\n",
+    )?;
+
+    for (label, main_path) in [
+        ("include-boundary", &inc_main),
+        ("include-boundary-glued", &inc_glued_main),
+    ] {
+        for format in [SourceFormat::Auto, SourceFormat::OpenLiteSpeed] {
+            for allow_insecure in [false, true] {
+                let opts = miraserve_migrate::MigrateOptions {
+                    allow_insecure,
+                    ..miraserve_migrate::MigrateOptions::default()
+                };
+                let res = miraserve_migrate::migrate_file_with_options(main_path, format, opts);
+                let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res
+                else {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "{label} ({format:?}, allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+                    )
+                    .into());
+                };
+                assert!(
+                    err.to_string()
+                        .starts_with("generated KDL failed validation: ")
+                        && msg.contains("include directive")
+                        && msg.contains(
+                            "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                        ),
+                    "unexpected {label} message: {err}"
+                );
+            }
+        }
+    }
+
+    // 13. Missing `configFile`, empty glob, and glob member with raw `FF 00`.
+    fs::create_dir_all(dir.join("conf/vhosts/glob_ff00"))?;
+    fs::write(
+        dir.join("conf/vhosts/glob_ff00/a.conf"),
+        "indexFiles index.html\n",
+    )?;
+    fs::write(dir.join("conf/vhosts/glob_ff00/b.conf"), [0xFF_u8, 0x00])?;
+    fs::create_dir_all(dir.join("conf/vhosts/empty_glob"))?;
+    let main_ff00 = dir.join("conf/main_ff00.conf");
+    fs::write(&main_ff00, [0xFF_u8, 0x00])?;
+
+    for (label, content, expected_tokens) in [
+        (
+            "missing configFile",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/does_not_exist/vhconf.conf\n}\n",
+            ["unreadable configFile", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "empty configFile glob",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/empty_glob/*.conf\n}\n",
+            ["unreadable configFile", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "parent-traversal configFile",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile ../outside.conf\n}\n",
+            ["unreadable configFile", "vhconf.conf"].as_slice(),
+        ),
+        (
+            "glob member with FF 00",
+            "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/glob_ff00/*.conf\n}\n",
+            ["NUL byte", "vhconf.conf"].as_slice(),
+        ),
+    ] {
+        fs::write(&main_conf, content)?;
+        for format in [SourceFormat::Auto, SourceFormat::OpenLiteSpeed] {
+            for allow_insecure in [false, true] {
+                let opts = miraserve_migrate::MigrateOptions {
+                    allow_insecure,
+                    ..miraserve_migrate::MigrateOptions::default()
+                };
+                let res = miraserve_migrate::migrate_file_with_options(&main_conf, format, opts);
+                let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res
+                else {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "{label} ({format:?}, allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+                    )
+                    .into());
+                };
+                assert!(
+                    err.to_string()
+                        .starts_with("generated KDL failed validation: "),
+                    "{label} ({format:?}, allow_insecure={allow_insecure}): unexpected error prefix: {err}"
+                );
+                assert!(
+                    msg.contains(
+                        "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                    ),
+                    "{label} ({format:?}, allow_insecure={allow_insecure}): missing updated recovery text: {msg}"
+                );
+                for tok in expected_tokens {
+                    assert!(
+                        msg.contains(tok),
+                        "{label} ({format:?}, allow_insecure={allow_insecure}): message missing '{tok}': {msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Main file with raw FF 00 under explicit OpenLiteSpeed checks NUL before UTF-8 decoding.
+    for allow_insecure in [false, true] {
+        let opts = miraserve_migrate::MigrateOptions {
+            allow_insecure,
+            ..miraserve_migrate::MigrateOptions::default()
+        };
+        let res = miraserve_migrate::migrate_file_with_options(
+            &main_ff00,
+            SourceFormat::OpenLiteSpeed,
+            opts,
+        );
+        let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res else {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!(
+                "main FF 00 (allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+            )
+            .into());
+        };
+        assert!(
+            err.to_string()
+                .starts_with("generated KDL failed validation: ")
+                && msg.contains("NUL byte")
+                && msg.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                ),
+            "unexpected main FF 00 msg: {err}"
+        );
+    }
+
+    // A `conf/`-prefixed `configFile` whose exact path exists with `FF 00` must refuse
+    // immediately rather than falling back to the `conf/`-stripped sibling path.
+    fs::create_dir_all(dir.join("shadow/conf/vhosts/a"))?;
+    fs::create_dir_all(dir.join("shadow/vhosts/a"))?;
+    let shadow_main = dir.join("shadow/httpd_config.conf");
+    fs::write(
+        &shadow_main,
+        "virtualHost A {\n  vhDomain a.example.com\n  docRoot /var/www/a\n  configFile conf/vhosts/a/vhconf.conf\n}\n",
+    )?;
+    fs::write(
+        dir.join("shadow/conf/vhosts/a/vhconf.conf"),
+        [0xFF_u8, 0x00],
+    )?;
+    fs::write(
+        dir.join("shadow/vhosts/a/vhconf.conf"),
+        "indexFiles index.html\n",
+    )?;
+    for allow_insecure in [false, true] {
+        let opts = miraserve_migrate::MigrateOptions {
+            allow_insecure,
+            ..miraserve_migrate::MigrateOptions::default()
+        };
+        let res = miraserve_migrate::migrate_file_with_options(
+            &shadow_main,
+            SourceFormat::OpenLiteSpeed,
+            opts,
+        );
+        let Err(ref err @ miraserve_migrate::MigrateError::ValidationFailed(ref msg)) = res else {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!(
+                "shadow FF 00 (allow_insecure={allow_insecure}): expected ValidationFailed, got {res:?}"
+            )
+            .into());
+        };
+        assert!(
+            err.to_string()
+                .starts_with("generated KDL failed validation: ")
+                && msg.contains("NUL byte")
+                && msg.contains(
+                    "use a self-contained vhconf.conf or a single-host configuration that supplies vhRoot"
+                ),
+            "unexpected shadow FF 00 msg: {err}"
+        );
+    }
+
+    // 14. Nginx include behaviour stays unchanged on missing/non-UTF-8 includes (not OLS fatal error).
+    fs::create_dir_all(dir.join("nginx_check"))?;
+    let nginx_main = dir.join("nginx_check/nginx.conf");
+    fs::write(dir.join("nginx_check/bad.conf"), [0xFF_u8, 0x00])?;
+    fs::write(
+        &nginx_main,
+        "server {\n  listen 443 ssl;\n  server_name n.example.com;\n  root /var/www/n;\n  include bad.conf;\n}\n",
+    )?;
+    let nginx_res = miraserve_migrate::migrate_file(&nginx_main, SourceFormat::Nginx);
+    assert!(
+        matches!(
+            nginx_res,
+            Err(miraserve_migrate::MigrateError::AllRoutesBlockedBySecurity { .. })
+        ),
+        "Nginx non-UTF-8 include must keep AllRoutesBlockedBySecurity behaviour, got {nginx_res:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Standalone `vhconf.conf` inputs with `vhDomain`, rewrite heredoc rules, and single-vhost
+/// goldens without listener maps continue to import unchanged.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn openlitespeed_raw_precheck_accepts_single_vhost_inputs_unchanged() -> TestResult {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ols_multi_vhost/conf");
+
+    let expected_one = "\
+// Generated by `miraserve import` from openlitespeed configuration
+// Review notes and validate with: miraserve check <file>
+
+server {
+    listen \":443\" protocols=\"h3,h2,h1\"
+    listen \":80\" redirect-https=#true
+
+    tls {
+        min-version \"1.3\"
+        pqc-hybrid #true
+        key-isolation \"in-process\"
+    }
+
+    sandbox {
+        landlock #true
+        seccomp \"strict\"
+    }
+}
+
+site \"a.example.com\" {
+    security-headers \"strict\"
+    root \"/var/www/a/html/\"
+}
+";
+    let expected_vhconf = "\
+// Generated by `miraserve import` from openlitespeed configuration
+// Review notes and validate with: miraserve check <file>
+
+server {
+    listen \":443\" protocols=\"h3,h2,h1\"
+    listen \":80\" redirect-https=#true
+
+    tls {
+        min-version \"1.3\"
+        pqc-hybrid #true
+        key-isolation \"in-process\"
+    }
+
+    sandbox {
+        landlock #true
+        seccomp \"strict\"
+    }
+}
+
+site \"b.example.com\" {
+    security-headers \"strict\"
+    root \"/var/www/b\"
+}
+";
+    let expected_a_html = "\
+// Generated by `miraserve import` from openlitespeed configuration
+// Review notes and validate with: miraserve check <file>
+
+server {
+    listen \":443\" protocols=\"h3,h2,h1\"
+    listen \":80\" redirect-https=#true
+
+    tls {
+        min-version \"1.3\"
+        pqc-hybrid #true
+        key-isolation \"in-process\"
+    }
+
+    sandbox {
+        landlock #true
+        seccomp \"strict\"
+    }
+}
+
+site \"a.example.com\" {
+    security-headers \"strict\"
+    root \"/var/www/a/html\"
+}
+";
+
+    // 1. Standalone vhconf fixture with `vhDomain`.
+    let rep_b = miraserve_migrate::migrate_file(
+        fixture_dir.join("vhosts/b/vhconf.conf"),
+        SourceFormat::OpenLiteSpeed,
+    )?;
+    assert!(rep_b.security_downgrades.is_empty());
+    assert!(rep_b.notes.is_empty());
+    assert_eq!(rep_b.kdl, expected_vhconf);
+    verify_parsed_report("ols-standalone-b.kdl", &rep_b)?;
+
+    // 2. Single-vhost `one.conf` expanding `conf/vhosts/a/vhconf.conf`.
+    let rep_one =
+        miraserve_migrate::migrate_file(fixture_dir.join("one.conf"), SourceFormat::OpenLiteSpeed)?;
+    assert!(rep_one.security_downgrades.is_empty());
+    assert_eq!(rep_one.kdl, expected_one);
+    assert_eq!(rep_one.notes.len(), 1);
+    let note = rep_one.notes.first().ok_or("missing configFile note")?;
+    assert_eq!(note.directive, "configFile");
+    assert_eq!(note.line, Some(3));
+    assert_eq!(
+        note.message,
+        "Expanded OpenLiteSpeed `configFile conf/vhosts/a/vhconf.conf` from local config tree (1 file(s))"
+    );
+    verify_parsed_report("ols-one.kdl", &rep_one)?;
+
+    // 3. Standalone `vhconf.conf` with `vhDomain` and rewrite heredoc rules.
+    let vhconf_heredoc_simple = "\
+vhDomain b.example.com
+docRoot /var/www/b
+rewrite {
+    enable 1
+    rules <<<END
+    RewriteEngine On
+    END
+}
+";
+    let rep_hd_simple = migrate_str(vhconf_heredoc_simple, SourceFormat::OpenLiteSpeed)?;
+    assert!(rep_hd_simple.security_downgrades.is_empty());
+    assert!(rep_hd_simple.notes.is_empty());
+    assert_eq!(rep_hd_simple.kdl, expected_vhconf);
+    verify_parsed_report("ols-single-vhconf-heredoc.kdl", &rep_hd_simple)?;
+
+    let vhconf_heredoc_php = r"
+vhDomain app.example.com
+vhAliases www.app.example.com
+docRoot /var/www/app
+
+extprocessor phpfpm {
+  type fcgi
+  address uds://run/php/php8.3-fpm.sock
+}
+
+rewrite {
+  enable 1
+  rules <<<END_rules
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule . /index.php [L]
+  END_rules
+}
+";
+    let rep_hd = migrate_str(vhconf_heredoc_php, SourceFormat::OpenLiteSpeed)?;
+    assert!(
+        rep_hd.security_downgrades.is_empty(),
+        "vhconf with rewrite heredoc must import cleanly: {:?}",
+        rep_hd.security_downgrades
+    );
+    let cfg_hd = verify_parsed_report("ols-heredoc.kdl", &rep_hd)?;
+    let site_hd = cfg_hd.sites.first().ok_or("missing heredoc site")?;
+    assert_eq!(
+        site_hd.hosts,
+        vec!["app.example.com", "www.app.example.com"]
+    );
+    assert_eq!(site_hd.root.as_deref(), Some("/var/www/app"));
+    assert!(site_hd.routes.iter().any(|r| r.pattern == "*.php"));
+    assert!(site_hd.routes.iter().any(|r| r.pattern == "/*"));
+
+    // 4. Unnamed `virtualHost {` with `name` child and `vhDomain` (no listener map).
+    let unmapped_name_child = "virtualHost {\n    name SiteA\n    vhDomain a.example.com\n    vhRoot /var/www/a\n    docRoot $VH_ROOT/html\n}\n";
+    let rep_name_child = migrate_str(unmapped_name_child, SourceFormat::OpenLiteSpeed)?;
+    assert!(rep_name_child.security_downgrades.is_empty());
+    assert_eq!(rep_name_child.kdl, expected_a_html);
+    assert_eq!(rep_name_child.notes.len(), 1);
+    let name_note = rep_name_child.notes.first().ok_or("missing name note")?;
+    assert_eq!(name_note.line, Some(2));
+    assert_eq!(name_note.directive, "name");
+    assert_eq!(
+        name_note.message,
+        "OpenLiteSpeed directive 'name' requires manual review"
+    );
+    verify_parsed_report("ols-single-unmapped-name-child.kdl", &rep_name_child)?;
+
+    // 5. Unmapped `vhconf.conf` with a `}`-prefixed non-refused line inside a heredoc body.
+    let vhconf_heredoc_brace = "\
+vhDomain b.example.com
+docRoot /var/www/b
+rewrite {
+    enable 1
+    rules <<<END
+    RewriteEngine On
+    } literal heredoc line
+    END
+}
+";
+    let rep_heredoc_brace = migrate_str(vhconf_heredoc_brace, SourceFormat::OpenLiteSpeed)?;
+    assert!(rep_heredoc_brace.security_downgrades.is_empty());
+    assert!(rep_heredoc_brace.notes.is_empty());
+    assert_eq!(rep_heredoc_brace.kdl, expected_vhconf);
+    verify_parsed_report("ols-single-vhconf-heredoc-brace.kdl", &rep_heredoc_brace)?;
+
+    // 6. Standalone `vhconf.conf` with `extraHeaders <<<` heredoc continues to import unchanged.
+    let vhconf_extra_headers = "\
+vhDomain b.example.com
+docRoot /var/www/b
+context / {
+  extraHeaders <<<END_extraHeaders
+    unset X-Powered-By
+    set X-Content-Type-Options nosniff
+  END_extraHeaders
+}
+";
+    let rep_extra_headers = migrate_str(vhconf_extra_headers, SourceFormat::OpenLiteSpeed)?;
+    assert!(rep_extra_headers.security_downgrades.is_empty());
+    assert!(rep_extra_headers.notes.is_empty());
+    assert_eq!(rep_extra_headers.kdl, expected_vhconf);
+    verify_parsed_report("ols-single-vhconf-extraheaders.kdl", &rep_extra_headers)?;
 
     Ok(())
 }

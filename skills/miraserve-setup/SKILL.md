@@ -425,10 +425,9 @@ miraserve import /etc/nginx/sites-enabled/example.conf --from nginx --output dra
 `--from` accepts `nginx`, `caddy`, `apache`, `openlitespeed` or `auto` (the default). On success the
 exit status is 0. The result is a **draft**: read the "Manual review notes" it prints, compare it with
 the old configuration, add the `user`, `read-tree` and `socket-tree` lines from section 2 to its
-`sandbox` block, and run `miraserve check` on it. The draft keeps the old server's certificate paths;
-`check --fs` fails with `E301 ... is missing or unreadable` until the certificates are where the
-`miraserve` account can read them (copy them to `/etc/miraserve/certs/` and edit the paths, or switch
-to ACME). Check every proxied route in the draft for `allow-upgrades`: the importer writes
+`sandbox` block, and run `miraserve check` on it. Check the certificate and key paths in the generated
+configuration. For OpenLiteSpeed listener-level certificates, configure the pair in MiraServe before
+cutover. Check every proxied route in the draft for `allow-upgrades`: the importer writes
 `allow-upgrades #false` on some routes and leaves the line out on others (a route without the line
 allows WebSocket upgrades). Set it to what the original server did for that route.
 
