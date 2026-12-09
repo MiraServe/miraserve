@@ -73,10 +73,10 @@ environment before starting or scheduling a switch: `--fs --strict` emits warnin
 enforced abi=<n>`, `landlock partial abi=<n>`, or `landlock unavailable` as its first line.
 
 Download into a new private working directory. Verify the exact package filename against `SHA256SUMS`
-from the same v0.1.13 release before installing:
+from the same v0.1.14 release before installing:
 
 ```sh
-V=0.1.13
+V=0.1.14
 set -e
 workdir=$(mktemp -d)
 chmod 0700 "$workdir"
@@ -91,7 +91,7 @@ Run package and filesystem discovery as separate conditional checks. Record the 
 version and status, or the explicit no-matching-package result. Inspect each path with privilege and
 distinguish a missing path from a permission or I/O error. Continue discovery after confirmed absence.
 Stop on an unexplained error. After installation, run the two service-account checks below with the
-installed 0.1.13 binary before starting the service.
+installed 0.1.14 binary before starting the service.
 
 ```sh
 if out=$(LC_ALL=C dpkg-query -W -f='${Status}\t${Version}\n' miraserve 2>&1); then
@@ -172,7 +172,7 @@ What the package sets up:
 - certificate state in `/var/lib/miraserve/acme`; also `/etc/miraserve/auth`, `/etc/miraserve/keys`,
   `/var/lib/miraserve/releases`, and `/var/log/miraserve` once the service has run.
 
-After installation, run the two service-account checks with the installed 0.1.13 binary before starting
+After installation, run the two service-account checks with the installed 0.1.14 binary before starting
 or switching:
 
 ```sh
@@ -835,8 +835,9 @@ Diagnostics: inspect diagnostics locally for the affected unit, operation and ti
 only the diagnostic code, line number (location), redacted explanation and relevant status; do not paste
 full `check` or `import` output into chat when it contains customer values. If the diagnostic cannot be
 isolated without exposing customer data, ask the owner to inspect it locally. Version and build
-features: `miraserve version` (0.1.13 prints `features: precompressed, header-rule-status,
-service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects`).
+features: `miraserve version` (0.1.14 prints `features: precompressed, header-rule-status,
+service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects,
+security-log, security-mode, allow-list, server-rate-limit, rate-limit-deny-field`).
 
 ## 10. Before you say it is done
 
