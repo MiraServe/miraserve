@@ -38,10 +38,13 @@ use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use miraserve_ai::AgentKeyRegistry;
 use miraserve_config::{Config, LimitsConfig, TimeoutsConfig};
 use miraserve_security::ConnectionFloodGuard;
-use miraserve_telemetry::TelemetryRegistry;
 use miraserve_telemetry::redact::{
     escape_log_controls_cow, redact_header_value_cow, redact_request_target_cow,
     redact_uri_query_cow,
+};
+use miraserve_telemetry::{
+    SecurityEventAction, SecurityEventKind, SecurityLogBindError, SecurityLogHandle,
+    TelemetryRegistry,
 };
 use miraserve_tls::AcmeChallengeStore;
 use thiserror::Error;
@@ -643,6 +646,7 @@ pub struct HttpEngine {
     acme_challenges: Arc<AcmeChallengeStore>,
     agent_keys: Arc<AgentKeyRegistry>,
     telemetry: Arc<TelemetryRegistry>,
+    security_log: Option<Arc<SecurityLogHandle>>,
     /// Process-wide byte budget shared across all sites, worker loops, and reload generations.
     file_cache_budget: Arc<miraserve_static::FileCacheBudget>,
     /// Monotonic clock source for the opt-in file cache (`System` in production; `Manual` in tests).
@@ -774,6 +778,7 @@ impl HttpEngine {
             acme_challenges,
             agent_keys,
             telemetry,
+            security_log: None,
             file_cache_budget,
             file_cache_clock,
             credentials,
@@ -782,6 +787,34 @@ impl HttpEngine {
             #[cfg(test)]
             test_panic_path: Mutex::new(None),
         })
+    }
+
+    /// Attaches a dedicated [`SecurityLogHandle`] for `--security-log`, binding it to this
+    /// engine's [`TelemetryRegistry`] so event and drop counters are reported on `/metrics`.
+    ///
+    /// # Errors
+    /// Returns [`SecurityLogBindError`] if `log` is already bound to a different
+    /// [`TelemetryRegistry`], leaving this engine and its registry unchanged.
+    pub fn set_security_log(
+        &mut self,
+        log: Arc<SecurityLogHandle>,
+    ) -> Result<(), SecurityLogBindError> {
+        log.bind_telemetry(Arc::clone(&self.telemetry))?;
+        self.security_log = Some(log);
+        Ok(())
+    }
+
+    /// Builder counterpart to [`Self::set_security_log`].
+    ///
+    /// # Errors
+    /// Returns [`SecurityLogBindError`] if `log` is already bound to a different
+    /// [`TelemetryRegistry`].
+    pub fn with_security_log(
+        mut self,
+        log: Arc<SecurityLogHandle>,
+    ) -> Result<Self, SecurityLogBindError> {
+        self.set_security_log(log)?;
+        Ok(self)
     }
 
     /// Evaluates and records the HTTP/2 stream execution mode for the currently live configuration,
@@ -1065,7 +1098,7 @@ impl HttpEngine {
                     client_ip: IpText::from_opt(ctx.client_ip),
                     peer_ip: IpText::from_opt(ctx.client_ip),
                     redacted: settings.redact_logs,
-                    deny: None,
+                    outcome_tag: None,
                     log_tag: None,
                 };
                 let mut resp = Response::new(AccessLogBody {
@@ -1140,7 +1173,7 @@ impl HttpEngine {
             (proto, log_method, log_strings, effective_client_ip)
         };
         let request_id = pages::generate_request_id_inline();
-        let (resp, log_tag, deny_outcome) = router
+        let (resp, log_tag, access_outcome) = router
             .dispatch_with_request_id(
                 req_slot,
                 ctx,
@@ -1148,6 +1181,7 @@ impl HttpEngine {
                 &self.acme_challenges,
                 settings.alt_svc_header.as_ref(),
                 &self.telemetry,
+                self.security_log.as_deref(),
                 request_id.as_str(),
                 &settings.sandbox_state,
             )
@@ -1166,15 +1200,20 @@ impl HttpEngine {
         let status_u16 = resp.status().as_u16();
         let stream_eof = http_body::Body::is_end_stream(resp.body());
         let record_telemetry = conn_writer.is_none().then(|| Arc::clone(&self.telemetry));
-        // A6: every deny record carries the strict policy address from the deciding router
-        // snapshot; non-deny lines keep the resolved effective address unchanged.
+        // A6: deny-list, access, and rewrite deny records carry the strict policy address from
+        // the deciding router snapshot; rate-limit, preset, detect, and non-deny lines keep the
+        // resolved effective address unchanged.
         // Finding #12: Welcome denials carry the validated host (empty for hostless HTTP/1.0).
-        let (deny_reason, logged_client_ip) = match deny_outcome {
+        let (outcome_tag, logged_client_ip) = match access_outcome {
             Some(outcome) => {
                 if let Some(validated_host) = outcome.validated_host.as_deref() {
                     log_strings = log_strings.with_validated_host(validated_host);
                 }
-                (Some(outcome.cause), outcome.policy_ip)
+                let ip = match outcome.client_ip_override {
+                    router::AccessClientIpOverride::KeepEffective => effective_client_ip,
+                    router::AccessClientIpOverride::Policy(policy_ip) => policy_ip,
+                };
+                (Some(outcome.tag), ip)
             }
             None => (None, effective_client_ip),
         };
@@ -1197,7 +1236,7 @@ impl HttpEngine {
             client_ip,
             peer_ip,
             redacted: settings.redact_logs,
-            deny: deny_reason,
+            outcome_tag,
             log_tag,
         };
         // The outcome is allocated here, after dispatch and inside the measured interval, where
@@ -1247,36 +1286,43 @@ impl HttpEngine {
             .headers()
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok());
-        let (validated_host, client_ip, redact_logs, deny, log_tag, record_http_metrics, telemetry) =
-            match log_info {
-                router::RedirectLogInfo::Deny {
-                    cause,
-                    policy_ip,
-                    validated_host,
-                } => (
-                    validated_host,
-                    policy_ip,
-                    deny_redact_logs,
-                    Some(cause),
-                    None,
-                    true,
-                    telemetry,
-                ),
-                router::RedirectLogInfo::Ordinary {
-                    client_ip,
-                    validated_host,
-                    log_tag,
-                    redact_logs,
-                } => (
-                    validated_host,
-                    client_ip,
-                    redact_logs,
-                    None,
-                    log_tag,
-                    false,
-                    None,
-                ),
-            };
+        let (
+            validated_host,
+            client_ip,
+            redact_logs,
+            outcome_tag,
+            log_tag,
+            record_http_metrics,
+            telemetry,
+        ) = match log_info {
+            router::RedirectLogInfo::Deny {
+                cause,
+                policy_ip,
+                validated_host,
+            } => (
+                validated_host,
+                policy_ip,
+                deny_redact_logs,
+                Some(router::AccessLogOutcomeTag::Deny(cause)),
+                None,
+                true,
+                telemetry,
+            ),
+            router::RedirectLogInfo::Ordinary {
+                client_ip,
+                validated_host,
+                log_tag,
+                redact_logs,
+            } => (
+                validated_host,
+                client_ip,
+                redact_logs,
+                None,
+                log_tag,
+                false,
+                None,
+            ),
+        };
         let strings = AccessLogStrings::from_raw_parts(
             Some(validated_host.as_str()),
             raw_target,
@@ -1297,7 +1343,7 @@ impl HttpEngine {
             client_ip: IpText::from_opt(client_ip),
             peer_ip: IpText::from_opt(peer_ip),
             redacted: redact_logs,
-            deny,
+            outcome_tag,
             log_tag,
         }
     }
@@ -1307,13 +1353,14 @@ impl HttpEngine {
     pub fn handle_redirect(&self, req: &Request<HttpBody>) -> Response<HttpBody> {
         let router = self.router.load();
         let settings = self.settings.load();
-        router::serve_https_redirect_with_telemetry(
+        router::serve_https_redirect_with_telemetry_and_security_log(
             req,
             settings.https_redirect_port,
             &settings.limits,
             &router,
             &self.acme_challenges,
             &self.telemetry,
+            self.security_log.as_deref(),
         )
     }
 
@@ -1347,6 +1394,7 @@ impl HttpEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_redirect_listener_request_with_upgrade(
         &self,
         req: Request<PipeReqBody>,
@@ -1401,6 +1449,33 @@ impl HttpEngine {
             .await;
             if let Some(log_info) = log_info {
                 let status_u16 = resp.status().as_u16();
+                if let (
+                    Some(sec_log),
+                    router::RedirectLogInfo::Deny {
+                        cause, policy_ip, ..
+                    },
+                ) = (self.security_log.as_deref(), &log_info)
+                {
+                    let raw_path = req_ref
+                        .uri()
+                        .path_and_query()
+                        .map_or_else(|| req_ref.uri().path(), http::uri::PathAndQuery::as_str);
+                    router::emit_security_event(
+                        sec_log,
+                        request_id.as_str(),
+                        SecurityEventKind::DenyList,
+                        SecurityEventAction::Blocked,
+                        cause.as_str(),
+                        "client-ip",
+                        "",
+                        None,
+                        *policy_ip,
+                        ctx.client_ip,
+                        req_ref.method(),
+                        raw_path,
+                        status_u16,
+                    );
+                }
                 let stream_eof = http_body::Body::is_end_stream(resp.body());
                 let record_telemetry = (matches!(log_info, router::RedirectLogInfo::Deny { .. })
                     && conn_writer.is_none())
@@ -2098,7 +2173,7 @@ impl offload_queue::OffloadLogItem for OffloadAccessLogItem {
             Self::TracingRecord { record, .. } => record
                 .strings
                 .len()
-                .saturating_add(record.deny.as_ref().map_or(0, |d| d.as_str().len()))
+                .saturating_add(record.outcome_tag.as_ref().map_or(0, |t| t.as_str().len()))
                 .saturating_add(record.log_tag.as_deref().map_or(0, str::len))
                 .saturating_add(256),
         }
@@ -2709,7 +2784,7 @@ struct AccessLogRecord {
     client_ip: IpText,
     peer_ip: IpText,
     redacted: bool,
-    deny: Option<router::DenyCause>,
+    outcome_tag: Option<router::AccessLogOutcomeTag>,
     log_tag: Option<Arc<str>>,
 }
 
@@ -2783,9 +2858,16 @@ impl AccessLogRecord {
         push_quoted(out, self.strings.referer());
         out.push_str(" redacted=");
         out.push_str(flag(self.redacted));
-        if let Some(deny) = self.deny.as_ref() {
-            out.push_str(" deny=");
-            push_quoted(out, deny.as_str());
+        match self.outcome_tag.as_ref() {
+            Some(router::AccessLogOutcomeTag::Deny(cause)) => {
+                out.push_str(" deny=");
+                push_quoted(out, cause.as_str());
+            }
+            Some(router::AccessLogOutcomeTag::Detect(cause)) => {
+                out.push_str(" detect=");
+                push_quoted(out, cause.as_str());
+            }
+            None => {}
         }
         // Keep HTTPS lines byte-for-byte identical to v0.1.2; emit `scheme="http"` on plain HTTP.
         if self.scheme != "https" {
@@ -2939,7 +3021,7 @@ impl AccessLogRecord {
             };
         }
         match (
-            self.deny.as_ref().map(router::DenyCause::as_str),
+            self.outcome_tag.as_ref(),
             self.scheme == "https",
             self.log_tag.as_deref(),
         ) {
@@ -2947,11 +3029,29 @@ impl AccessLogRecord {
             (None, false, None) => emit_access_event!(scheme = self.scheme,),
             (None, true, Some(tag)) => emit_access_event!(log_tag = tag,),
             (None, false, Some(tag)) => emit_access_event!(scheme = self.scheme, log_tag = tag,),
-            (Some(deny), true, None) => emit_access_event!(deny = deny,),
-            (Some(deny), false, None) => emit_access_event!(deny = deny, scheme = self.scheme,),
-            (Some(deny), true, Some(tag)) => emit_access_event!(deny = deny, log_tag = tag,),
-            (Some(deny), false, Some(tag)) => {
-                emit_access_event!(deny = deny, scheme = self.scheme, log_tag = tag,);
+            (Some(router::AccessLogOutcomeTag::Deny(cause)), true, None) => {
+                emit_access_event!(deny = cause.as_str(),);
+            }
+            (Some(router::AccessLogOutcomeTag::Deny(cause)), false, None) => {
+                emit_access_event!(deny = cause.as_str(), scheme = self.scheme,);
+            }
+            (Some(router::AccessLogOutcomeTag::Deny(cause)), true, Some(tag)) => {
+                emit_access_event!(deny = cause.as_str(), log_tag = tag,);
+            }
+            (Some(router::AccessLogOutcomeTag::Deny(cause)), false, Some(tag)) => {
+                emit_access_event!(deny = cause.as_str(), scheme = self.scheme, log_tag = tag,);
+            }
+            (Some(router::AccessLogOutcomeTag::Detect(cause)), true, None) => {
+                emit_access_event!(detect = cause.as_str(),);
+            }
+            (Some(router::AccessLogOutcomeTag::Detect(cause)), false, None) => {
+                emit_access_event!(detect = cause.as_str(), scheme = self.scheme,);
+            }
+            (Some(router::AccessLogOutcomeTag::Detect(cause)), true, Some(tag)) => {
+                emit_access_event!(detect = cause.as_str(), log_tag = tag,);
+            }
+            (Some(router::AccessLogOutcomeTag::Detect(cause)), false, Some(tag)) => {
+                emit_access_event!(detect = cause.as_str(), scheme = self.scheme, log_tag = tag,);
             }
         }
     }
@@ -4432,7 +4532,7 @@ mod access_line_tests {
             client_ip: IpText::from_opt(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
             peer_ip: IpText::from_opt(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
             redacted,
-            deny: None,
+            outcome_tag: None,
             log_tag: None,
         }
     }
@@ -4921,7 +5021,11 @@ mod access_line_tests {
                     403,
                     tag,
                 );
-                rec.deny = deny_val.map(|s| crate::router::DenyCause::Shared(Arc::from(s)));
+                rec.outcome_tag = deny_val.map(|s| {
+                    crate::router::AccessLogOutcomeTag::Deny(crate::router::DenyCause::Shared(
+                        Arc::from(s),
+                    ))
+                });
                 rec
             };
             let capture = Capture::default();
@@ -4985,6 +5089,315 @@ mod access_line_tests {
                 direct.ends_with(&expected_tail),
                 "expected tail {expected_tail:?}, got {direct:?}"
             );
+        }
+    }
+
+    /// Parses a released-format MiraServe access-log line into `(key, raw_value)` pairs in order,
+    /// preserving quoted string values such as a non-empty `referer`.
+    fn parse_released_access_kv_tail(line: &str) -> Result<Vec<(String, String)>, String> {
+        let trimmed = line.trim_end_matches('\n');
+        let (_, rest) = trimmed
+            .split_once("request_id=")
+            .ok_or_else(|| format!("missing request_id= in {line:?}"))?;
+        let body = format!("request_id={rest}");
+        let bytes = body.as_bytes();
+        let mut idx = 0_usize;
+        let mut pairs = Vec::new();
+        while idx < bytes.len() {
+            while idx < bytes.len() && bytes.get(idx) == Some(&b' ') {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let key_start = idx;
+            while idx < bytes.len() && bytes.get(idx) != Some(&b'=') {
+                idx += 1;
+            }
+            let key = body
+                .get(key_start..idx)
+                .ok_or_else(|| format!("bad key slice in {line:?}"))?
+                .to_owned();
+            if bytes.get(idx) != Some(&b'=') {
+                return Err(format!("missing '=' after key {key:?} in {line:?}"));
+            }
+            idx += 1;
+            let val = if bytes.get(idx) == Some(&b'"') {
+                idx += 1;
+                let mut out = String::new();
+                let mut closed = false;
+                while idx < bytes.len() {
+                    let b = *bytes
+                        .get(idx)
+                        .ok_or_else(|| "eof in quoted value".to_owned())?;
+                    idx += 1;
+                    if b == b'\\' {
+                        let next = *bytes
+                            .get(idx)
+                            .ok_or_else(|| "trailing escape in quoted value".to_owned())?;
+                        idx += 1;
+                        out.push('\\');
+                        out.push(char::from(next));
+                    } else if b == b'"' {
+                        closed = true;
+                        break;
+                    } else {
+                        out.push(char::from(b));
+                    }
+                }
+                if !closed {
+                    return Err(format!("unclosed quote for {key:?} in {line:?}"));
+                }
+                out
+            } else {
+                let val_start = idx;
+                while idx < bytes.len() && bytes.get(idx) != Some(&b' ') {
+                    idx += 1;
+                }
+                body.get(val_start..idx)
+                    .ok_or_else(|| format!("bad value slice for {key:?} in {line:?}"))?
+                    .to_owned()
+            };
+            pairs.push((key, val));
+        }
+        Ok(pairs)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn access_log_emitters_released_reader_non_empty_referer_fixtures() {
+        type FixtureCase<'a> = (
+            Option<(&'a str, &'a str)>,
+            &'static str,
+            Option<&'a str>,
+            u16,
+        );
+        let _tracing_serial = crate::test_tracing_lock().blocking_lock();
+        let fixed_now = UNIX_EPOCH + Duration::from_micros(1_795_322_791_112_840);
+        let non_empty_referer = "https://ref.example/from?page=2&token=secret";
+        let expected_redacted_referer = "https://ref.example/from?page=2&token=[REDACTED]";
+
+        // Baseline (no new features) golden bytes with a non-empty referer stay byte-identical
+        // to the released format.
+        let baseline_expected = format!(
+            "2026-11-22T04:46:31.112840Z  INFO http request completed request_id=01M80S7H68T38Y3SXC6EWWT8NA proto=\"h1\" host=\"example.com\" method=\"GET\" target=\"/page?q=1\" status=200 bytes_sent=1024 body_complete=true transport_delivery=\"confirmed\" completed=true latency_us=42 client_ip=127.0.0.1 peer_ip=::1 user_agent=\"curl/8.5.0\" referer=\"{expected_redacted_referer}\" redacted=true\n"
+        );
+        let mut baseline_out = String::new();
+        record_full(
+            "example.com",
+            "/page?q=1",
+            Some("curl/8.5.0"),
+            Some(non_empty_referer),
+            true,
+            "https",
+        )
+        .format_line(
+            &mut baseline_out,
+            fixed_now,
+            "http request completed",
+            golden_fields(1024, true),
+        );
+        assert_eq!(baseline_out.as_bytes(), baseline_expected.as_bytes());
+
+        // Exercise every closed `deny` value and `detect` value on BOTH text emitters
+        // (`format_line` and `emit_tracing_event`) with a non-empty referer.
+        let cases: &[FixtureCase<'_>] = &[
+            (None, "https", None, 200),
+            (None, "http", None, 200),
+            (None, "https", Some("site42"), 200),
+            (None, "http", Some("site42"), 200),
+            (Some(("deny", "deny-list:feed-a")), "https", None, 403),
+            (
+                Some(("deny", "deny-list-unknown-client")),
+                "http",
+                None,
+                403,
+            ),
+            (
+                Some(("deny", "allow-list:cloudflare")),
+                "https",
+                Some("site42"),
+                403,
+            ),
+            (Some(("deny", "access")), "https", None, 403),
+            (
+                Some(("deny", "access-unknown-client")),
+                "https",
+                Some("site42"),
+                403,
+            ),
+            (
+                Some(("deny", "rewrite:badbot")),
+                "https",
+                Some("site42"),
+                403,
+            ),
+            (Some(("deny", "rewrite:#1")), "http", None, 403),
+            (
+                Some(("deny", "rewrite-unknown-client:badbot")),
+                "https",
+                None,
+                403,
+            ),
+            (
+                Some(("deny", "rewrite-unknown-client:#2")),
+                "http",
+                Some("site42"),
+                403,
+            ),
+            (Some(("deny", "preset:WP_BLOCK_XMLRPC")), "https", None, 403),
+            (
+                Some(("deny", "preset:WP_BLOCK_XMLRPC")),
+                "http",
+                Some("site42"),
+                403,
+            ),
+            (Some(("deny", "rate-limit:server")), "https", None, 429),
+            (
+                Some(("deny", "rate-limit:site")),
+                "https",
+                Some("site42"),
+                429,
+            ),
+            (
+                Some(("deny", "rate-limit:route")),
+                "http",
+                Some("site42"),
+                429,
+            ),
+            (
+                Some(("detect", "preset:WP_BLOCK_XMLRPC")),
+                "https",
+                None,
+                200,
+            ),
+            (Some(("detect", "rewrite:badbot")), "http", None, 200),
+            (
+                Some(("detect", "preset:WP_DENY_DOTFILES")),
+                "https",
+                Some("site42"),
+                200,
+            ),
+            (
+                Some(("detect", "rewrite:badbot")),
+                "http",
+                Some("site42"),
+                200,
+            ),
+        ];
+
+        for &(outcome, scheme, tag, status) in cases {
+            let make_rec = || {
+                let mut rec = record_full(
+                    "example.com",
+                    "/wp-login.php?q=1",
+                    Some("BadBot/1.0"),
+                    Some(non_empty_referer),
+                    true,
+                    scheme,
+                );
+                rec.status = status;
+                rec.log_tag = tag.map(Arc::<str>::from);
+                rec.outcome_tag = outcome.map(|(kind, val)| match kind {
+                    "detect" => crate::router::AccessLogOutcomeTag::Detect(
+                        crate::router::DenyCause::Shared(Arc::from(val)),
+                    ),
+                    _ => crate::router::AccessLogOutcomeTag::Deny(
+                        crate::router::DenyCause::Shared(Arc::from(val)),
+                    ),
+                });
+                rec
+            };
+
+            let capture = Capture::default();
+            let writer_clone = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer_clone.clone())
+                .with_ansi(false)
+                .with_target(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                make_rec().emit(None, 320, true, TransportDelivery::Confirmed);
+            });
+            let traced = String::from_utf8(capture.0.lock().map(|b| b.clone()).unwrap_or_default())
+                .unwrap_or_default();
+            let latency = traced
+                .split(" latency_us=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let fields = AccessLineFields {
+                bytes_sent: 320,
+                body_complete: true,
+                delivery: TransportDelivery::Confirmed.as_str(),
+                completed: true,
+                latency_us: latency,
+            };
+            let mut direct = String::new();
+            make_rec().format_line(
+                &mut direct,
+                std::time::SystemTime::now(),
+                "http request completed",
+                fields,
+            );
+
+            let after = |line: &str| line.split_once("Z ").map(|(_, r)| r.to_owned());
+            assert_eq!(
+                after(&direct),
+                after(&traced),
+                "emitter mismatch for outcome={outcome:?} scheme={scheme} tag={tag:?}"
+            );
+
+            for (emitter_name, line) in [("direct", &direct), ("tracing", &traced)] {
+                let pairs = parse_released_access_kv_tail(line).unwrap_or_else(|e| {
+                    assert_eq!(e, "", "{emitter_name} line failed parse: {line:?}");
+                    Vec::new()
+                });
+                let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+                let referer_val = pairs
+                    .iter()
+                    .find(|(k, _)| k == "referer")
+                    .map(|(_, v)| v.as_str());
+                assert_eq!(
+                    referer_val,
+                    Some(expected_redacted_referer),
+                    "{emitter_name} referer mismatch in {line:?}"
+                );
+                let has_deny = keys.contains(&"deny");
+                let has_detect = keys.contains(&"detect");
+                assert!(
+                    !(has_deny && has_detect),
+                    "{emitter_name} emitted both deny and detect: {line:?}"
+                );
+                let redacted_pos = keys.iter().position(|&k| k == "redacted");
+                let mut expected_tail_keys: Vec<&str> = vec!["redacted"];
+                if let Some((kind, expected_val)) = outcome {
+                    expected_tail_keys.push(kind);
+                    let got_val = pairs
+                        .iter()
+                        .find(|(k, _)| k == kind)
+                        .map(|(_, v)| v.as_str());
+                    assert_eq!(
+                        got_val,
+                        Some(expected_val),
+                        "{emitter_name} {kind} value mismatch in {line:?}"
+                    );
+                }
+                if scheme != "https" {
+                    expected_tail_keys.push("scheme");
+                }
+                if tag.is_some() {
+                    expected_tail_keys.push("log_tag");
+                }
+                let actual_tail_keys = redacted_pos.and_then(|pos| keys.get(pos..)).unwrap_or(&[]);
+                assert_eq!(
+                    actual_tail_keys,
+                    expected_tail_keys.as_slice(),
+                    "{emitter_name} tail key order mismatch in {line:?}"
+                );
+            }
         }
     }
 

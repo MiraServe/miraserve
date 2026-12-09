@@ -2937,3 +2937,38 @@ fn enforced_downgraded_pin_grants_read_only() -> TestResult {
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[test]
+fn pinned_open_read_write_regular_supports_read_seek_truncate_and_rejects_symlinks() -> TestResult {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let base = sandbox_temp_base("pinned-rw-trunc")?;
+    let logs = base.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let pinned = miraserve_sandbox::PinnedWritableDir::open_validated(&logs)?;
+
+    let mut file = pinned.open_read_write_regular(std::ffi::OsStr::new("events.log"))?;
+    file.write_all(b"{\"ok\":1}\n{\"partial\":")?;
+    file.set_len(9)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    assert_eq!(contents, "{\"ok\":1}\n");
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        let target = base.join("target.log");
+        std::fs::write(&target, b"outside")?;
+        std::os::unix::fs::symlink(&target, logs.join("link.log"))?;
+        assert!(
+            pinned
+                .open_read_write_regular(std::ffi::OsStr::new("link.log"))
+                .is_err(),
+            "open_read_write_regular must refuse symbolic links"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}

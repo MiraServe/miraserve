@@ -80,7 +80,8 @@ pub(crate) struct CheckArgs {
     /// Opt-in Linux-only check (requires `--fs`) that walks `server.sandbox` `socket-tree` roots,
     /// exact `fastcgi-pass` Unix sockets, `server.tls.keyd-socket` (Unix endpoint), the ACME
     /// directory when `--acme-dir` or `server.tls.acme` is configured (default `.miraserve-acme`),
-    /// rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`),
+    /// rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`,
+    /// and `--security-log` when set),
     /// and each site's configured `ai-publish.storage` directory (stopping at the store directory
     /// itself). Reports `W034`
     /// for the first trust or inspection problem encountered on a path (including a missing
@@ -118,10 +119,20 @@ pub(crate) struct CheckArgs {
     #[arg(long, value_name = "FILE")]
     pub(crate) access_log: Option<PathBuf>,
 
+    /// Security event log file path matching `miraserve run --security-log` (used with
+    /// `--writable-set` and `--fs` to include its validated rotating-log directory grant, even
+    /// when `--log-max-bytes` is `0`).
+    #[arg(long, value_name = "FILE")]
+    pub(crate) security_log: Option<PathBuf>,
+
     /// Maximum log file size in bytes before built-in rotation, matching
     /// `miraserve run --log-max-bytes` (`0` disables built-in rotation).
     #[arg(long, default_value_t = 0)]
     pub(crate) log_max_bytes: u64,
+
+    /// Number of rotated log backups (`.1` .. `.N`) to keep, matching `miraserve run --log-keep`.
+    #[arg(long, default_value_t = 5)]
+    pub(crate) log_keep: u32,
 
     /// Match `miraserve run --no-sandbox` when inspecting `--writable-set` (reports Landlock as
     /// disabled on Linux / unavailable on non-Linux with zero writable Landlock grants).
@@ -135,7 +146,8 @@ pub(crate) struct CheckArgs {
     /// unopenable candidate, or candidate of a quarantined tenant site) per path `run` would ask
     /// Landlock to make writable. Pass the same grant-affecting flags, working directory, and user
     /// as the service's `ExecStart` (`--acme-dir`, `--log-file`, `--access-log`,
-    /// `--log-max-bytes`, `--keyd-auth-secret-file`, `--no-sandbox`).
+    /// `--security-log`, `--log-max-bytes`, `--log-keep`, `--keyd-auth-secret-file`,
+    /// `--no-sandbox`).
     #[arg(long, conflicts_with = "dump_normalized")]
     pub(crate) writable_set: bool,
 }
@@ -336,6 +348,7 @@ fn validate_writable_set_cli_inputs(args: &CheckArgs) -> Result<(), String> {
         (&args.acme_dir, "--acme-dir"),
         (&args.log_file, "--log-file"),
         (&args.access_log, "--access-log"),
+        (&args.security_log, "--security-log"),
         (&args.keyd_auth_secret_file, "--keyd-auth-secret-file"),
     ] {
         if let Some(path) = opt {
@@ -589,18 +602,24 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
         let check_landlock_grants =
             cfg!(target_os = "linux") && loaded.config.server.sandbox.landlock && !args.no_sandbox;
         let mut extra_writable_dirs = Vec::new();
+        let mut rotating_log_paths: Vec<&Path> = Vec::new();
         if args.log_max_bytes > 0 {
-            for log_path in [args.log_file.as_deref(), args.access_log.as_deref()]
-                .into_iter()
-                .flatten()
+            rotating_log_paths.extend(
+                [args.log_file.as_deref(), args.access_log.as_deref()]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if let Some(sec_log) = args.security_log.as_deref() {
+            rotating_log_paths.push(sec_log);
+        }
+        for log_path in rotating_log_paths {
+            if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                extra_writable_dirs.push(parent.to_path_buf());
+            } else if !log_path.is_absolute()
+                && let Ok(cwd) = std::env::current_dir()
             {
-                if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    extra_writable_dirs.push(parent.to_path_buf());
-                } else if !log_path.is_absolute()
-                    && let Ok(cwd) = std::env::current_dir()
-                {
-                    extra_writable_dirs.push(cwd);
-                }
+                extra_writable_dirs.push(cwd);
             }
         }
         let (issues, _, classified, sock_notes, dl_report, dl_w036) =
@@ -898,7 +917,11 @@ fn handle_valid(loaded: &LoadedConfig, args: &CheckArgs) -> ExitCode {
                     acme_dir: args.acme_dir.as_deref(),
                     log_file: args.log_file.as_deref(),
                     access_log: args.access_log.as_deref(),
+                    security_log: args.security_log.as_deref(),
+                    pid_file: None,
+                    check_stdio_aliases: false,
                     log_max_bytes: args.log_max_bytes,
+                    log_keep: args.log_keep,
                     keyd_auth_secret_file: args.keyd_auth_secret_file.as_deref(),
                     no_sandbox: args.no_sandbox,
                 };

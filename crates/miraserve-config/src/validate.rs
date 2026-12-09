@@ -18,8 +18,8 @@ use crate::schema::{
     FastCgiTarget, KeyIsolation, MAX_SERVER_DENY_LISTS, MAX_SITE_DENY_LISTS,
     MAX_TRUSTED_SOCKET_PRODUCERS, McpGatewayConfig, PreflightCheck, PublishAuthMode,
     RateLimitConfig, ReverseProxyConfig, RouteHandler, SeccompMode, SecurityHeadersPolicy,
-    ServerConfig, SiteConfig, SiteHttpMode, TelemetryConfig, TlsVersion, WasmPluginConfig,
-    deny_list_path_key, is_valid_deny_list_label,
+    ServerConfig, SiteConfig, SiteHttpMode, SiteSecurityMode, TelemetryConfig, TlsVersion,
+    WasmPluginConfig, deny_list_path_key, is_valid_deny_list_label,
 };
 use crate::units::{ByteSize, Protocol};
 
@@ -1683,6 +1683,15 @@ impl ValidatorCtx<'_> {
                 format!("default security headers are disabled for site '{primary_host}'"),
                 &format!("{prefix}.security-headers"),
                 Some("Use \"strict\" or \"standard\" unless an upstream sets equivalent headers."),
+            );
+        }
+
+        if site.security_mode == Some(SiteSecurityMode::Off) {
+            self.warn(
+                "W037",
+                format!("site {site_idx} security-mode off"),
+                &format!("{prefix}.security-mode"),
+                Some("Use \"on\" or \"detect\", or pass `--allow-warning W037` with `--strict`."),
             );
         }
 

@@ -1296,7 +1296,7 @@ impl ReverseProxy {
                 Ok(uri) => uri,
                 Err(err) => {
                     warn!(error = %err, "rejected unsafe or invalid upstream URI");
-                    return plain_error_response_concrete(
+                    return local_refusal_response_concrete(
                         StatusCode::BAD_REQUEST,
                         "400 Bad Request\n",
                     );
@@ -1495,7 +1495,7 @@ impl ReverseProxy {
                                 client_status,
                                 "client request body exceeded max_body_bytes during reverse-proxy upload (backend remains healthy)"
                             );
-                            return plain_error_response_concrete(
+                            return local_refusal_response_concrete(
                                 StatusCode::PAYLOAD_TOO_LARGE,
                                 "413 Payload Too Large\n",
                             );
@@ -1506,7 +1506,7 @@ impl ReverseProxy {
                             error = %err,
                             "closing slow client request body upload on reverse-proxy route (408)"
                         );
-                        return plain_error_response_concrete(
+                        return local_refusal_response_concrete(
                             StatusCode::REQUEST_TIMEOUT,
                             "408 Request Timeout\n",
                         );
@@ -2586,18 +2586,28 @@ pub fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
         .boxed()
 }
 
-/// Response extension marker attached ONLY when [`ReverseProxy`] itself synthesizes a
-/// gateway error response (`502`, `503`, `504`, `413`, `408`) — never on responses returned
-/// by an upstream backend — so `miraserve-http` can render MiraServe's built-in error pages
-/// without overwriting application error bodies.
+/// Response extension marker attached ONLY when [`ReverseProxy`] itself synthesizes an
+/// upstream gateway error response (`502`, `503`, `504`) — never on responses returned by an
+/// upstream backend — so `miraserve-http` can render MiraServe's built-in error pages without
+/// overwriting application error bodies.
 #[derive(Debug, Clone, Copy)]
 pub struct ProxyGeneratedError;
 
-fn plain_error_response_concrete(
+/// Response extension marker attached INSTEAD of [`ProxyGeneratedError`] when [`ReverseProxy`]
+/// itself synthesizes a locally enforced client refusal (`400` invalid upstream URI, `408` upload
+/// timeout, or `413` upload body limit).
+///
+/// Inserting this zero-sized marker instead of [`ProxyGeneratedError`] keeps the response to
+/// exactly one extension insertion while letting `miraserve-http` both render built-in error
+/// pages and treat the response as an enforced refusal.
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyLocalRefusal;
+
+fn build_plain_error_response(
     status: StatusCode,
     msg: &'static str,
 ) -> Response<ProxyResponseBody> {
-    let mut resp = Response::builder()
+    Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(ProxyResponseBody::full(Bytes::from_static(msg.as_bytes())))
@@ -2605,8 +2615,24 @@ fn plain_error_response_concrete(
             let mut r = Response::new(ProxyResponseBody::empty());
             *r.status_mut() = status;
             r
-        });
+        })
+}
+
+fn plain_error_response_concrete(
+    status: StatusCode,
+    msg: &'static str,
+) -> Response<ProxyResponseBody> {
+    let mut resp = build_plain_error_response(status, msg);
     resp.extensions_mut().insert(ProxyGeneratedError);
+    resp
+}
+
+fn local_refusal_response_concrete(
+    status: StatusCode,
+    msg: &'static str,
+) -> Response<ProxyResponseBody> {
+    let mut resp = build_plain_error_response(status, msg);
+    resp.extensions_mut().insert(ProxyLocalRefusal);
     resp
 }
 
@@ -4775,6 +4801,62 @@ mod boxed_contract_and_error_tests {
             ext_dropped.load(Ordering::Acquire),
             "request extension lease should drop when forward_parts returns"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_proxy_refusals_insert_single_zero_sized_marker() -> TestResult {
+        assert_eq!(std::mem::size_of::<ProxyGeneratedError>(), 0);
+        assert_eq!(std::mem::size_of::<ProxyLocalRefusal>(), 0);
+
+        let gw = plain_error_response_concrete(StatusCode::BAD_GATEWAY, "502 Bad Gateway\n");
+        assert_eq!(gw.extensions().len(), 1);
+        assert!(gw.extensions().get::<ProxyGeneratedError>().is_some());
+        assert!(gw.extensions().get::<ProxyLocalRefusal>().is_none());
+
+        let refusal = local_refusal_response_concrete(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "413 Payload Too Large\n",
+        );
+        assert_eq!(refusal.extensions().len(), 1);
+        assert!(refusal.extensions().get::<ProxyLocalRefusal>().is_some());
+        assert!(refusal.extensions().get::<ProxyGeneratedError>().is_none());
+        let refusal_body = refusal.into_body().collect().await?.to_bytes();
+        assert_eq!(&refusal_body[..], b"413 Payload Too Large\n");
+
+        // End-to-end invalid upstream URI (400) through ReverseProxy::forward_concrete.
+        let proxy = ReverseProxy::new(&ReverseProxyConfig {
+            upstreams: vec![miraserve_config::UpstreamConfig {
+                url: "http://127.0.0.1:9".to_owned(),
+                weight: 1,
+            }],
+            streaming_flush: StreamingFlushMode::Buffered,
+            lb_policy: miraserve_config::LoadBalancePolicy::RoundRobin,
+            health_check: None,
+            upstream_tls: None,
+            upstream_connect_timeout: None,
+            upstream_response_timeout: None,
+            upstream_body_idle_timeout: None,
+            preserve_host: false,
+            allow_upgrades: false,
+            strip_prefix: false,
+        })?;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/base/../outside")
+            .body(ProxyRequestBody::Empty)?;
+        let resp = proxy.forward_concrete(req, None, "https", None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.extensions().len(),
+            1,
+            "local proxy refusal must insert exactly one extension"
+        );
+        assert!(resp.extensions().get::<ProxyLocalRefusal>().is_some());
+        assert!(resp.extensions().get::<ProxyGeneratedError>().is_none());
+        let body = resp.into_body().collect().await?.to_bytes();
+        assert_eq!(&body[..], b"400 Bad Request\n");
+
         Ok(())
     }
 }

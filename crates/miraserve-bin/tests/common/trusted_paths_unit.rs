@@ -1103,7 +1103,9 @@ fn ai_publish_storage_check_is_metadata_only_and_makes_no_writes() -> TestResult
             keyd_auth_secret_file: None,
             log_file: None,
             access_log: None,
+            security_log: None,
             log_max_bytes: 0,
+            log_keep: 5,
             no_sandbox: false,
             writable_set: false,
         };

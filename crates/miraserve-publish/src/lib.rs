@@ -18,7 +18,10 @@ pub use crypto::{
     Ed25519SigningKey, Ed25519VerifyingKey, SignedBundle, SiteBundle,
     canonical_mcp_request_signing_input, sha256_hex,
 };
-pub use mcp::{McpPublishAuthContext, handle_mcp_publish_http, precheck_mcp_publish_auth};
+pub use mcp::{
+    McpPublishAuthContext, McpPublishOutcome, handle_mcp_publish_http,
+    handle_mcp_publish_http_with_outcome, precheck_mcp_publish_auth,
+};
 pub use preflight::{PreflightViolation, run_preflight_checks};
 pub use store::{
     DiskSyncGuard, ReleaseMetadata, ReleaseStore, ResignOptions, bundle_from_directory,

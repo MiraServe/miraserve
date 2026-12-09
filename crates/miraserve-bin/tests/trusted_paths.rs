@@ -112,7 +112,7 @@ fn check_help_describes_trusted_paths_flag() -> TestResult {
         "Opt-in Linux-only check (requires `--fs`) that walks `server.sandbox` `socket-tree` roots, ",
         "exact `fastcgi-pass` Unix sockets, `server.tls.keyd-socket` (Unix endpoint), ",
         "the ACME directory when `--acme-dir` or `server.tls.acme` is configured (default `.miraserve-acme`), ",
-        "rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`), ",
+        "rotating log parent directories (`--log-file` / `--access-log` when `--log-max-bytes > 0`, and `--security-log` when set), ",
         "and each site's configured `ai-publish.storage` directory (stopping at the store directory itself). ",
         "Reports `W034` for the first trust or inspection problem encountered on a path ",
         "(including a missing publish-store directory), with component, owner, and mode when supplied; ",

@@ -1764,7 +1764,7 @@ site "rl.test" {{
         "basic-auth 401 must not emit deny=: {lines:?}"
     );
 
-    // Trigger rate limit 429 on second request
+    // Trigger configured site GCRA rate limit 429 on second request (0.1.14: emits deny="rate-limit:site").
     for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
         let req = Request::builder()
             .uri("/ok.txt")
@@ -1778,10 +1778,19 @@ site "rl.test" {{
         )
         .await?;
         assert_eq!(status, expected);
-        assert!(
-            lines.first().is_some_and(|l| !l.contains(" deny=")),
-            "429 must not emit deny=: {lines:?}"
-        );
+        if expected == StatusCode::TOO_MANY_REQUESTS {
+            assert!(
+                lines
+                    .first()
+                    .is_some_and(|l| l.contains(r#" deny="rate-limit:site""#)),
+                "site GCRA 429 must emit deny=\"rate-limit:site\": {lines:?}"
+            );
+        } else {
+            assert!(
+                lines.first().is_some_and(|l| !l.contains(" deny=")),
+                "200 must not emit deny=: {lines:?}"
+            );
+        }
     }
 
     // 8. Reload changing BOTH `trusted-proxies` and deny lists in one reload (§8):
@@ -2891,7 +2900,12 @@ site "rl-cached.test" {{
             1,
             "host={host}: allowed control must select the tenant 429 page once (P3-2)"
         );
-        assert!(lines_ok2.first().is_some_and(|l| !l.contains(" deny=")));
+        assert!(
+            lines_ok2
+                .first()
+                .is_some_and(|l| l.contains(r#" deny="rate-limit:route""#)),
+            "host={host}: route GCRA 429 must emit deny=\"rate-limit:route\": {lines_ok2:?}"
+        );
         assert_eq!(deny_list_metric_count(&engine), dl_before_ok);
         assert_eq!(
             security_block_metric_count(&engine, "rate_limit"),

@@ -820,7 +820,7 @@ fn log_redirects_true_dump_normalized_and_version_token() -> TestResult {
     let ver_stdout = String::from_utf8(ver.stdout)?;
     assert!(
         ver_stdout.lines().any(|l| {
-            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects"
+            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field"
         }),
         "unexpected version output: {ver_stdout}"
     );

@@ -19,7 +19,8 @@ mod pinned;
 
 use pinned::validate_tenant_file;
 pub use pinned::{
-    LogDirBinding, PinnedLogDir, PinnedReadOnlyPath, PinnedWritableDir, bind_log_file_dir,
+    LogDirBinding, PinnedEntryIdentity, PinnedLogDir, PinnedReadOnlyPath, PinnedWritableDir,
+    bind_log_file_dir, file_identity, path_identity,
 };
 #[cfg(not(target_os = "linux"))]
 use tracing::info;
@@ -3391,7 +3392,8 @@ pub fn log_path_platform_rejection(log_path: &Path) -> Option<String> {
 /// On Unix, applies the full Linux Landlock deny list (`sandbox_tree_rejection`). On Windows,
 /// blocks drive roots, OS system directories (`\Windows`, `\Program Files`, etc.) and network
 /// shares using native path semantics so normal drive-qualified log directories are allowed.
-fn platform_log_dir_rejection(candidate: &Path) -> Option<String> {
+#[must_use]
+pub fn platform_log_dir_rejection(candidate: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         let candidate_str = candidate.to_string_lossy();

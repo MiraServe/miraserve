@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -56,6 +56,132 @@ pub enum SecurityBlockReason {
     WasmSandbox,
     /// Server or site IP/CIDR deny list refused the request (matched list or unknown client).
     DenyList,
+}
+
+/// Closed event kind for `--security-log` records and `miraserve_security_events_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecurityEventKind {
+    /// Server or site IP/CIDR deny list refusal.
+    DenyList,
+    /// Site allow-only list refusal.
+    AllowList,
+    /// `site.access` rule refusal.
+    Access,
+    /// `site.basic-auth` invalid credentials refusal.
+    BasicAuth,
+    /// Explicit `rewrite` `deny` rule (or unknown-client fail-closed rewrite refusal).
+    Rewrite,
+    /// Deterministic site preset rule.
+    Preset,
+    /// Configured GCRA rate limit (server, site, or route).
+    RateLimit,
+}
+
+impl SecurityEventKind {
+    /// All closed security event kinds in canonical exposition order.
+    pub const ALL: [Self; 7] = [
+        Self::DenyList,
+        Self::AllowList,
+        Self::Access,
+        Self::BasicAuth,
+        Self::Rewrite,
+        Self::Preset,
+        Self::RateLimit,
+    ];
+
+    /// Wire and metric label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DenyList => "deny-list",
+            Self::AllowList => "allow-list",
+            Self::Access => "access",
+            Self::BasicAuth => "basic-auth",
+            Self::Rewrite => "rewrite",
+            Self::Preset => "preset",
+            Self::RateLimit => "rate-limit",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::DenyList => 0,
+            Self::AllowList => 1,
+            Self::Access => 2,
+            Self::BasicAuth => 3,
+            Self::Rewrite => 4,
+            Self::Preset => 5,
+            Self::RateLimit => 6,
+        }
+    }
+}
+
+/// Action label for `--security-log` records and `miraserve_security_events_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecurityEventAction {
+    /// Request was refused by the rule.
+    Blocked,
+    /// Rule matched in detect mode without refusing the request.
+    Detected,
+}
+
+impl SecurityEventAction {
+    /// All closed security event actions in canonical exposition order.
+    pub const ALL: [Self; 2] = [Self::Blocked, Self::Detected];
+
+    /// Wire and metric label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Detected => "detected",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Blocked => 0,
+            Self::Detected => 1,
+        }
+    }
+}
+
+/// Drop reason label for `miraserve_security_log_dropped_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecurityLogDropReason {
+    /// Dedicated security-log queue was full (record count or byte limit reached).
+    Queue,
+    /// Encoded JSON line exceeded the 8 KiB line limit after string truncation.
+    Oversized,
+    /// Retry buffer was full while writes were failing.
+    Retry,
+    /// Next record would exceed the rotation cap and rotation or permission verification failed.
+    Rotation,
+}
+
+impl SecurityLogDropReason {
+    /// All closed drop reasons in canonical exposition order.
+    pub const ALL: [Self; 4] = [Self::Queue, Self::Oversized, Self::Retry, Self::Rotation];
+
+    /// Metric label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Oversized => "oversized",
+            Self::Retry => "retry",
+            Self::Rotation => "rotation",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Queue => 0,
+            Self::Oversized => 1,
+            Self::Retry => 2,
+            Self::Rotation => 3,
+        }
+    }
 }
 
 /// Outcome label for `miraserve_file_cache_events_total`.
@@ -113,6 +239,11 @@ pub struct TelemetryRegistry {
     sec_mcp_rbac: AtomicU64,
     sec_wasm_sandbox: AtomicU64,
     sec_deny_list: AtomicU64,
+
+    // Security log events (7 kinds x 2 actions), drop counters (4 reasons), and opt-in exposition gate
+    security_events: [AtomicU64; 14],
+    security_log_dropped: [AtomicU64; 4],
+    security_log_attached: AtomicBool,
 
     // WASM plugin invocations & fuel
     wasm_ok: AtomicU64,
@@ -201,6 +332,62 @@ impl TelemetryRegistry {
             SecurityBlockReason::DenyList => &self.sec_deny_list,
         };
         ctr.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks `--security-log` as attached on this registry so Prometheus exposition includes
+    /// `miraserve_security_events_total` and `miraserve_security_log_dropped_total`.
+    pub fn enable_security_log_metrics(&self) {
+        self.security_log_attached.store(true, Ordering::Release);
+    }
+
+    /// Returns whether `--security-log` metric families are enabled for Prometheus exposition.
+    #[must_use]
+    pub fn security_log_metrics_enabled(&self) -> bool {
+        self.security_log_attached.load(Ordering::Acquire)
+    }
+
+    /// Records a structured security event emitted for `--security-log`.
+    pub fn record_security_event(&self, kind: SecurityEventKind, action: SecurityEventAction) {
+        let slot = kind.index() * SecurityEventAction::ALL.len() + action.index();
+        if let Some(ctr) = self.security_events.get(slot) {
+            ctr.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the count recorded for `miraserve_security_events_total{kind,action}`.
+    #[must_use]
+    pub fn security_event_count(
+        &self,
+        kind: SecurityEventKind,
+        action: SecurityEventAction,
+    ) -> u64 {
+        let slot = kind.index() * SecurityEventAction::ALL.len() + action.index();
+        self.security_events
+            .get(slot)
+            .map_or(0, |ctr| ctr.load(Ordering::Relaxed))
+    }
+
+    /// Records a dropped security-log record for `miraserve_security_log_dropped_total`.
+    pub fn record_security_log_dropped(&self, reason: SecurityLogDropReason) {
+        self.record_security_log_dropped_n(reason, 1);
+    }
+
+    /// Records `count` dropped security-log records for `miraserve_security_log_dropped_total`.
+    pub fn record_security_log_dropped_n(&self, reason: SecurityLogDropReason, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(ctr) = self.security_log_dropped.get(reason.index()) {
+            ctr.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the count recorded for `miraserve_security_log_dropped_total{reason}`.
+    #[must_use]
+    pub fn security_log_dropped_count(&self, reason: SecurityLogDropReason) -> u64 {
+        self.security_log_dropped
+            .get(reason.index())
+            .map_or(0, |ctr| ctr.load(Ordering::Relaxed))
     }
 
     /// Records a sandboxed WASM plugin invocation outcome and deterministic CPU fuel consumed.
@@ -385,6 +572,39 @@ impl TelemetryRegistry {
                 "miraserve_security_blocks_total{{reason=\"{reason}\"}} {}",
                 ctr.load(Ordering::Relaxed)
             );
+        }
+
+        if self.security_log_attached.load(Ordering::Acquire) {
+            let _ = writeln!(
+                out,
+                "# HELP miraserve_security_events_total Security events recorded by kind and action."
+            );
+            let _ = writeln!(out, "# TYPE miraserve_security_events_total counter");
+            for kind in SecurityEventKind::ALL {
+                for action in SecurityEventAction::ALL {
+                    let val = self.security_event_count(kind, action);
+                    let _ = writeln!(
+                        out,
+                        "miraserve_security_events_total{{kind=\"{}\",action=\"{}\"}} {val}",
+                        kind.as_str(),
+                        action.as_str()
+                    );
+                }
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP miraserve_security_log_dropped_total Security log records dropped by reason."
+            );
+            let _ = writeln!(out, "# TYPE miraserve_security_log_dropped_total counter");
+            for reason in SecurityLogDropReason::ALL {
+                let val = self.security_log_dropped_count(reason);
+                let _ = writeln!(
+                    out,
+                    "miraserve_security_log_dropped_total{{reason=\"{}\"}} {val}",
+                    reason.as_str()
+                );
+            }
         }
 
         let _ = writeln!(

@@ -48,12 +48,12 @@ use miraserve_http::{
 pub use miraserve_sandbox::probe_landlock_availability;
 pub use miraserve_sandbox::{
     DENY_LIST_DIR, DenyListGrantFailure, DenyListGrantValidator, LANDLOCK_TARGET_ABI_VERSION,
-    LandlockEnforcement, LogDirBinding, Openat2AdvisoryLevel, PinnedLogDir, PinnedWritableDir,
-    RequiredDenyListGrant, SandboxPolicy, WritableGrant, apply_landlock_current_thread,
-    apply_seccomp_current_thread, bind_log_file_dir, check_docroot_classification_resources,
-    classify_landlock_enforcement, config_has_static_work, detect_seccomp_filter_active,
-    find_docroot_acme_overlaps, find_docroot_log_overlaps, find_docroot_pinned_log_overlaps,
-    find_unsafe_docroots, find_unsafe_docroots_with_secret_files,
+    LandlockEnforcement, LogDirBinding, Openat2AdvisoryLevel, PinnedEntryIdentity, PinnedLogDir,
+    PinnedWritableDir, RequiredDenyListGrant, SandboxPolicy, WritableGrant,
+    apply_landlock_current_thread, apply_seccomp_current_thread, bind_log_file_dir,
+    check_docroot_classification_resources, classify_landlock_enforcement, config_has_static_work,
+    detect_seccomp_filter_active, find_docroot_acme_overlaps, find_docroot_log_overlaps,
+    find_docroot_pinned_log_overlaps, find_unsafe_docroots, find_unsafe_docroots_with_secret_files,
     is_quarantined_publish_storage_candidate, is_quarantined_socket_candidate,
     is_resource_io_error, log_path_platform_rejection, openat2_refusal_advisory_level,
     openat2_refused_advisory, openat2_refused_advisory_for_runtime,
@@ -61,11 +61,18 @@ pub use miraserve_sandbox::{
     probe_openat2_refused, rotating_log_parent_dirs, setid_filtered_syscalls_for_mode,
     validate_writable_candidates_for_inspection, warm_kernel_release,
 };
-pub use miraserve_sandbox::{LANDLOCK_MIN_REQUIRED_ABI_VERSION, LandlockProbe};
-use miraserve_sandbox::{SandboxError, SandboxReport, apply_sandbox};
-use miraserve_telemetry::{
-    MetricsServer, OtlpExporter, RunningMetricsServer, TelemetryError, TelemetryRegistry,
+pub use miraserve_sandbox::{
+    LANDLOCK_MIN_REQUIRED_ABI_VERSION, LandlockProbe, file_identity, path_identity,
+    platform_log_dir_rejection,
 };
+use miraserve_sandbox::{SandboxError, SandboxReport, apply_sandbox};
+pub use miraserve_telemetry::{
+    DEFAULT_SECURITY_LOG_MAX_BYTES, SecurityEvent, SecurityEventAction, SecurityEventKind,
+    SecurityLogBindError, SecurityLogDropReason, SecurityLogHandle, SecurityLogQueueConfig,
+    SecurityLogShutdownReport, SecurityLogStartError, SecurityLogTarget, SecurityLogWriteOutcome,
+    TelemetryRegistry,
+};
+use miraserve_telemetry::{MetricsServer, OtlpExporter, RunningMetricsServer, TelemetryError};
 use miraserve_tls::{
     AcmeChallengeStore, AcmeManager, DynamicCertResolver, EchRotationManager, GeneratedCertPem,
     TlsConfigSet, TlsError, build_crypto_provider, populate_resolver_from_config_with_keyd_secret,
@@ -178,6 +185,8 @@ pub struct ServerOptions {
     /// Startup association between each configured CLI log path and its pinned directory handle
     /// used during reload checks.
     pub pinned_log_dirs: Vec<PinnedLogDir>,
+    /// Optional dedicated security-log handle (`--security-log`).
+    pub security_log: Option<Arc<SecurityLogHandle>>,
 }
 
 impl std::fmt::Debug for ServerOptions {
@@ -207,6 +216,7 @@ impl std::fmt::Debug for ServerOptions {
                 &self.startup_sandbox_policy.is_some(),
             )
             .field("pinned_log_dirs", &self.pinned_log_dirs.len())
+            .field("security_log", &self.security_log.is_some())
             .finish()
     }
 }
@@ -875,13 +885,19 @@ impl MiraServeServer {
             files: options.secret_file_paths.clone(),
             dirs: Vec::new(),
         };
-        let engine = Arc::new(HttpEngine::from_config_with_credentials(
+        let mut engine = HttpEngine::from_config_with_credentials(
             &initial_config,
             Arc::clone(&acme_store),
             h3_port,
             https_port,
             credentials,
-        )?);
+        )?;
+        if let Some(sec_log) = options.security_log.clone() {
+            engine
+                .set_security_log(sec_log)
+                .map_err(|err| CoreError::Http(HttpError::Router(err.to_string())))?;
+        }
+        let engine = Arc::new(engine);
 
         // Initialize RFC 9849 ECH key-ring & rotation manager if enabled.
         let ech_manager = if initial_config.server.tls.ech {

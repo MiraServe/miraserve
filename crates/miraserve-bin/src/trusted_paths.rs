@@ -185,8 +185,12 @@ pub(crate) fn check(out: &mut Vec<ConfigIssue>, l: &LoadedConfig, a: &CheckArgs)
         let (ac, loc) = (a.acme_dir.as_deref().unwrap_or(def), a.acme_dir.is_none());
         chk(ak, "ACME directory", ac, loc, Ok(2));
     }
-    for (o, k) in [(&a.log_file, "log-file"), (&a.access_log, "access-log")] {
-        if let Some(p) = o.as_ref().filter(|_| a.log_max_bytes > 0) {
+    for (o, k, rotating) in [
+        (&a.log_file, "log-file", a.log_max_bytes > 0),
+        (&a.access_log, "access-log", a.log_max_bytes > 0),
+        (&a.security_log, "security-log", true),
+    ] {
+        if let Some(p) = o.as_ref().filter(|_| rotating) {
             let key = format!("server.{k}");
             let lb = format!("rotating --{k} parent directory");
             let dir = p.parent().filter(|x| !x.as_os_str().is_empty());

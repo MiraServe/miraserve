@@ -19,6 +19,7 @@ use miraserve_config::PublishAuthMode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::PublishError;
 use crate::crypto::{SignedBundle, SiteBundle, canonical_mcp_request_signing_input};
 use crate::store::ReleaseStore;
 
@@ -173,6 +174,40 @@ pub fn precheck_mcp_publish_auth(
     }
 }
 
+/// Typed outcome returned by [`handle_mcp_publish_http_with_outcome`].
+#[derive(Debug)]
+pub enum McpPublishOutcome {
+    /// Request was refused by publish authentication, replay protection, or tool authorization.
+    Refused(Response<Vec<u8>>),
+    /// Request passed publish authorization and produced a JSON-RPC HTTP response.
+    Handled(Response<Vec<u8>>),
+}
+
+impl McpPublishOutcome {
+    /// Consumes the outcome and returns the underlying HTTP response.
+    #[must_use]
+    pub fn into_response(self) -> Response<Vec<u8>> {
+        match self {
+            Self::Refused(resp) | Self::Handled(resp) => resp,
+        }
+    }
+
+    /// Returns `true` when publish authentication, replay protection, or tool authorization
+    /// refused the request.
+    #[must_use]
+    pub const fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+enum ToolCallOutcome {
+    Response(Value),
+    Forbidden(Value),
+    /// Local verification refusal (such as bundle signature rejection) that keeps the HTTP 200
+    /// JSON-RPC error response body while marking the request as refused.
+    Refused(Value),
+}
+
 /// Processes an incoming HTTP POST JSON-RPC 2.0 request to the MCP publishing endpoint.
 #[must_use]
 pub fn handle_mcp_publish_http(
@@ -182,108 +217,89 @@ pub fn handle_mcp_publish_http(
     body: &[u8],
     ctx: &McpPublishAuthContext<'_>,
 ) -> Response<Vec<u8>> {
+    handle_mcp_publish_http_with_outcome(store, auth_mode, headers, body, ctx).into_response()
+}
+
+/// Processes an incoming HTTP POST JSON-RPC 2.0 request to the MCP publishing endpoint and
+/// returns whether publish authentication, replay protection, or tool authorization refused the
+/// request.
+#[must_use]
+pub fn handle_mcp_publish_http_with_outcome(
+    store: &ReleaseStore,
+    auth_mode: PublishAuthMode,
+    headers: &HeaderMap,
+    body: &[u8],
+    ctx: &McpPublishAuthContext<'_>,
+) -> McpPublishOutcome {
     // 1. Cryptographically enforce TLS + configured authentication mode for ALL methods (Threat Model T6).
     let verified_scopes = match verify_endpoint_auth(store, auth_mode, headers, body, ctx) {
         Ok(scopes) => scopes,
-        Err(unauth_resp) => return *unauth_resp,
+        Err(unauth_resp) => return McpPublishOutcome::Refused(*unauth_resp),
     };
 
     // 2. Parse single JSON-RPC 2.0 object (rejecting batch arrays or invalid JSON).
     let parsed_val: Value = match serde_json::from_slice::<Value>(body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return json_response(
+            return McpPublishOutcome::Handled(json_response(
                 StatusCode::BAD_REQUEST,
                 &jsonrpc_error(&Value::Null, -32700, "invalid JSON-RPC 2.0 request"),
-            );
+            ));
         }
     };
     let rpc = match serde_json::from_value::<JsonRpcRequest>(parsed_val) {
         Ok(r) if r.jsonrpc == "2.0" => r,
         _ => {
-            return json_response(
+            return McpPublishOutcome::Handled(json_response(
                 StatusCode::BAD_REQUEST,
                 &jsonrpc_error(&Value::Null, -32700, "invalid JSON-RPC 2.0 request"),
-            );
+            ));
         }
     };
 
-    let reply = match rpc.method.as_str() {
-        "initialize" => jsonrpc_ok(
-            &rpc.id,
-            &json!({
-                "protocolVersion": "2025-03-26",
-                "serverInfo": {
-                    "name": "miraserve-publish",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                }
-            }),
-        ),
-        "tools/list" => jsonrpc_ok(
-            &rpc.id,
-            &json!({
-                "tools": [
-                    {
-                        "name": "site_publish",
-                        "description": "Verify Ed25519 signature, run pre-flight secret/CSP checks, and atomically publish a new immutable site release.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["files"],
-                            "properties": {
-                                "files": { "type": "object" },
-                                "encoding": { "type": "string", "enum": ["utf8", "base64"] },
-                                "note": { "type": "string" },
-                                "created_at_unix": { "type": "integer" },
-                                "signature_b64": { "type": "string" },
-                                "site_id": { "type": "string" }
-                            }
-                        }
+    match rpc.method.as_str() {
+        "initialize" => McpPublishOutcome::Handled(json_response(
+            StatusCode::OK,
+            &jsonrpc_ok(
+                &rpc.id,
+                &json!({
+                    "protocolVersion": "2025-03-26",
+                    "serverInfo": {
+                        "name": "miraserve-publish",
+                        "version": env!("CARGO_PKG_VERSION"),
                     },
-                    {
-                        "name": "site_rollback",
-                        "description": "Atomically roll back the live site to the previous or specified immutable release.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "release_id": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "site_list_releases",
-                        "description": "List retained immutable releases and the currently active release.",
-                        "inputSchema": { "type": "object" }
-                    },
-                    {
-                        "name": "site_status",
-                        "description": "Return metadata for the currently active release.",
-                        "inputSchema": { "type": "object" }
+                    "capabilities": {
+                        "tools": { "listChanged": false }
                     }
-                ]
-            }),
-        ),
-        "tools/call" => dispatch_tool_call(store, &rpc.id, rpc.params, verified_scopes.as_ref()),
-        other => jsonrpc_error(
-            &rpc.id,
-            -32601,
-            &format!("unsupported MCP method '{other}'"),
-        ),
-    };
-
-    let status = if reply
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_i64)
-        == Some(-32003)
-    {
-        StatusCode::FORBIDDEN
-    } else {
-        StatusCode::OK
-    };
-    json_response(status, &reply)
+                }),
+            ),
+        )),
+        "tools/list" => McpPublishOutcome::Handled(json_response(
+            StatusCode::OK,
+            &mcp_tools_list_response(&rpc.id),
+        )),
+        "tools/call" => {
+            match dispatch_tool_call(store, &rpc.id, rpc.params, verified_scopes.as_ref()) {
+                ToolCallOutcome::Forbidden(reply) => {
+                    McpPublishOutcome::Refused(json_response(StatusCode::FORBIDDEN, &reply))
+                }
+                ToolCallOutcome::Refused(reply) => {
+                    McpPublishOutcome::Refused(json_response(StatusCode::OK, &reply))
+                }
+                ToolCallOutcome::Response(reply) => {
+                    McpPublishOutcome::Handled(json_response(StatusCode::OK, &reply))
+                }
+            }
+        }
+        other => McpPublishOutcome::Handled(json_response(
+            StatusCode::OK,
+            &jsonrpc_error(
+                &rpc.id,
+                -32601,
+                &format!("unsupported MCP method '{other}'"),
+            ),
+        )),
+    }
 }
 
 fn verify_endpoint_auth(
@@ -766,28 +782,38 @@ fn dispatch_tool_call(
     id: &Value,
     params: Value,
     verified_scopes: Option<&VerifiedScopes>,
-) -> Value {
+) -> ToolCallOutcome {
     let call: ToolCallParams = match serde_json::from_value(params) {
         Ok(c) => c,
-        Err(err) => return jsonrpc_error(id, -32602, &format!("invalid tools/call params: {err}")),
+        Err(err) => {
+            return ToolCallOutcome::Response(jsonrpc_error(
+                id,
+                -32602,
+                &format!("invalid tools/call params: {err}"),
+            ));
+        }
     };
 
     if let Some(scopes) = verified_scopes
         && !scopes.allows_tool(&call.name)
     {
-        return jsonrpc_error(
+        return ToolCallOutcome::Forbidden(jsonrpc_error(
             id,
             -32003,
             &format!("JWT scope does not authorize publish tool '{}'", call.name),
-        );
+        ));
     }
 
-    match call.name.as_str() {
+    let reply = match call.name.as_str() {
         "site_publish" => {
             let args: PublishToolArgs = match serde_json::from_value(call.arguments) {
                 Ok(a) => a,
                 Err(err) => {
-                    return jsonrpc_error(id, -32602, &format!("invalid site_publish args: {err}"));
+                    return ToolCallOutcome::Response(jsonrpc_error(
+                        id,
+                        -32602,
+                        &format!("invalid site_publish args: {err}"),
+                    ));
                 }
             };
             let is_b64 = args
@@ -800,11 +826,11 @@ fn dispatch_tool_call(
                     match BASE64.decode(content.trim()) {
                         Ok(b) => b,
                         Err(err) => {
-                            return jsonrpc_error(
+                            return ToolCallOutcome::Response(jsonrpc_error(
                                 id,
                                 -32602,
                                 &format!("invalid base64 for '{path}': {err}"),
-                            );
+                            ));
                         }
                     }
                 } else {
@@ -830,22 +856,29 @@ fn dispatch_tool_call(
                     id,
                     &json!({ "status": "published", "release": meta.redacted_for_listing() }),
                 ),
+                Err(err @ (PublishError::MissingSignature | PublishError::InvalidSignature(_))) => {
+                    return ToolCallOutcome::Refused(jsonrpc_error(id, -32001, &err.to_string()));
+                }
                 Err(err) => jsonrpc_error(id, -32001, &err.to_string()),
             }
         }
         "site_rollback" => {
             // Never swallow malformed `site_rollback` arguments.
             if !call.arguments.is_object() {
-                return jsonrpc_error(id, -32602, "site_rollback arguments must be a JSON object");
+                return ToolCallOutcome::Response(jsonrpc_error(
+                    id,
+                    -32602,
+                    "site_rollback arguments must be a JSON object",
+                ));
             }
             let args: RollbackToolArgs = match serde_json::from_value(call.arguments) {
                 Ok(a) => a,
                 Err(err) => {
-                    return jsonrpc_error(
+                    return ToolCallOutcome::Response(jsonrpc_error(
                         id,
                         -32602,
                         &format!("invalid site_rollback args: {err}"),
-                    );
+                    ));
                 }
             };
             match store.rollback(args.release_id.as_deref()) {
@@ -853,6 +886,9 @@ fn dispatch_tool_call(
                     id,
                     &json!({ "status": "rolled_back", "release": meta.redacted_for_listing() }),
                 ),
+                Err(err @ (PublishError::MissingSignature | PublishError::InvalidSignature(_))) => {
+                    return ToolCallOutcome::Refused(jsonrpc_error(id, -32002, &err.to_string()));
+                }
                 Err(err) => jsonrpc_error(id, -32002, &err.to_string()),
             }
         }
@@ -878,7 +914,54 @@ fn dispatch_tool_call(
             mcp_tool_ok(id, &json!({ "active": active }))
         }
         other => jsonrpc_error(id, -32601, &format!("unknown publish tool '{other}'")),
-    }
+    };
+    ToolCallOutcome::Response(reply)
+}
+
+fn mcp_tools_list_response(id: &Value) -> Value {
+    jsonrpc_ok(
+        id,
+        &json!({
+            "tools": [
+                {
+                    "name": "site_publish",
+                    "description": "Verify Ed25519 signature, run pre-flight secret/CSP checks, and atomically publish a new immutable site release.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["files"],
+                        "properties": {
+                            "files": { "type": "object" },
+                            "encoding": { "type": "string", "enum": ["utf8", "base64"] },
+                            "note": { "type": "string" },
+                            "created_at_unix": { "type": "integer" },
+                            "signature_b64": { "type": "string" },
+                            "site_id": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "site_rollback",
+                    "description": "Atomically roll back the live site to the previous or specified immutable release.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "release_id": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "site_list_releases",
+                    "description": "List retained immutable releases and the currently active release.",
+                    "inputSchema": { "type": "object" }
+                },
+                {
+                    "name": "site_status",
+                    "description": "Return metadata for the currently active release.",
+                    "inputSchema": { "type": "object" }
+                }
+            ]
+        }),
+    )
 }
 
 fn mcp_tool_ok(id: &Value, payload: &Value) -> Value {

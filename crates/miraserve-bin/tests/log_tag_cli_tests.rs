@@ -117,7 +117,7 @@ fn assert_untagged_cli_invariants(label: &str, out: &Output) -> TestResult {
             let s = String::from_utf8_lossy(&out.stdout);
             assert!(
                 s.lines().any(|l| {
-                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects"
+                    l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field"
                 }),
                 "features line changed: {s}"
             );
@@ -148,7 +148,7 @@ fn assert_untagged_cli_invariants(label: &str, out: &Output) -> TestResult {
                     .pointer("/errors/0/help")
                     .and_then(serde_json::Value::as_str),
                 Some(
-                    "allowed directives in 'site' are: preset, security-headers, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"
+                    "allowed directives in 'site' are: preset, security-headers, security-mode, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"
                 )
             );
         }

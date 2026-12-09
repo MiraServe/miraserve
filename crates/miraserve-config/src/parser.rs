@@ -19,10 +19,11 @@ use crate::schema::{
     PreflightCheck, PublishAuthMode, RateLimitConfig, RateLimitKey, RedirectConfig,
     ReverseProxyConfig, RewriteAction, RewriteCondition, RewriteConditionKind, RewriteRule,
     RouteConfig, RouteHandler, SandboxConfig, SeccompMode, SecurityHeadersPolicy, ServerConfig,
-    SignatureAlgorithm, SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset, SiteTlsConfig,
-    StaticConfig, StreamingFlushMode, TelemetryConfig, TimeoutsConfig, TlsConfig, TlsVersion,
-    TrustedSocketProducer, TryFilesConfig, UnverifiedBotAction, UpstreamConfig, UpstreamTlsConfig,
-    WasmPluginConfig, header_rule_rejection, parse_header_status_list,
+    SignatureAlgorithm, SignatureRequirement, SiteConfig, SiteHttpMode, SitePreset,
+    SiteSecurityMode, SiteTlsConfig, StaticConfig, StreamingFlushMode, TelemetryConfig,
+    TimeoutsConfig, TlsConfig, TlsVersion, TrustedSocketProducer, TryFilesConfig,
+    UnverifiedBotAction, UpstreamConfig, UpstreamTlsConfig, WasmPluginConfig,
+    header_rule_rejection, parse_header_status_list,
 };
 use crate::units::{BindAddr, ByteSize, IpCidr, Protocol, parse_duration};
 
@@ -1514,6 +1515,7 @@ impl<'a> ParserCtx<'a> {
 
         let mut preset: Option<SitePreset> = None;
         let mut security_headers = SecurityHeadersPolicy::Strict;
+        let mut security_mode: Option<SiteSecurityMode> = None;
         let mut http = SiteHttpMode::Redirect;
         let mut http_credentials = false;
         let mut rate_limit: Option<RateLimitConfig> = None;
@@ -1573,6 +1575,24 @@ impl<'a> ParserCtx<'a> {
                     self.record_span(format!("{prefix}.security-headers"), child.span());
                     if let Some(policy) = self.parse_security_headers(child) {
                         security_headers = policy;
+                    }
+                }
+                "security-mode" => {
+                    self.record_span(format!("{prefix}.security-mode"), child.span());
+                    if let Some(val) = self.expect_single_string_node(child) {
+                        match val {
+                            "on" => security_mode = Some(SiteSecurityMode::On),
+                            "detect" => security_mode = Some(SiteSecurityMode::Detect),
+                            "off" => security_mode = Some(SiteSecurityMode::Off),
+                            other => {
+                                self.push_error(
+                                    "E004",
+                                    format!("invalid security-mode '{other}'"),
+                                    Some(child.span()),
+                                    Some("allowed values are: \"on\", \"detect\", \"off\""),
+                                );
+                            }
+                        }
                     }
                 }
                 "http" => {
@@ -1731,7 +1751,7 @@ impl<'a> ParserCtx<'a> {
                         "E002",
                         format!("unknown directive '{other}' inside 'site'"),
                         Some(child.span()),
-                        Some("allowed directives in 'site' are: preset, security-headers, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"),
+                        Some("allowed directives in 'site' are: preset, security-headers, security-mode, http, rate-limit, tls, root, owner-dir, index, precompressed, file-cache, bot-auth, ai-publish, error-pages, access, basic-auth, headers, rewrite, deny-list, route"),
                     );
                 }
             }
@@ -1767,6 +1787,7 @@ impl<'a> ParserCtx<'a> {
             file_cache,
             log_tag,
             deny_lists,
+            security_mode,
             quarantine: None,
             quarantine_field: None,
         })

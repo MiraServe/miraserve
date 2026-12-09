@@ -11,9 +11,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use miraserve_config::{
-    IpCidr, RewriteAction, RewriteConditionKind, RewriteRule, compile_rewrite_regex,
+    IpCidr, RewriteAction, RewriteConditionKind, RewriteRule, SiteSecurityMode,
+    compile_rewrite_regex,
 };
 use miraserve_static::StaticServer;
+use miraserve_telemetry::format_header_variable;
 use regex::{Captures, Regex};
 
 use crate::HttpError;
@@ -66,6 +68,16 @@ struct CompiledRule {
     /// Preformatted access-log `deny` value when a `client-ip` condition fires on an unknown address
     /// (`rewrite-unknown-client:<id>`).
     unknown_client_deny_value: Arc<str>,
+    /// Precompiled security-log variable name for this rule (`client-ip`, `path`, `query`,
+    /// `host`, `method`, or `header:<lower-case name>`).
+    variable: RewriteVariable,
+}
+
+/// Precompiled security-log variable name for a rewrite rule (zero allocation on request path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RewriteVariable {
+    Static(&'static str),
+    Shared(Arc<str>),
 }
 
 /// A site's compiled rewrite rules.
@@ -79,6 +91,27 @@ pub(crate) struct CompiledRewrites {
     /// Some rule tests filesystem existence (`if-file`, `if-not-file`, `if-regular-file`,
     /// `if-not-regular-file`).
     uses_filesystem: bool,
+}
+
+/// First explicit rewrite `deny` rule skipped while evaluating in `security-mode "detect"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DetectedRewrite {
+    pub(crate) status: StatusCode,
+    pub(crate) cause: Arc<str>,
+    pub(crate) variable: RewriteVariable,
+}
+
+/// Outcome of rechecking a destination path against a site's rewrite rules.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeniedStatusOutcome {
+    /// An enforced deny (`On` mode explicit `deny` or any-mode `rewrite-unknown-client`).
+    Enforced {
+        status: StatusCode,
+        cause: Arc<str>,
+        variable: RewriteVariable,
+    },
+    /// No enforced deny fired; carries the first skipped `deny` rule in `detect` mode, if any.
+    Allowed { detected: Option<DetectedRewrite> },
 }
 
 /// Result of applying a site's rewrite rules to one request.
@@ -98,6 +131,7 @@ pub(crate) enum RewriteOutcome {
     Deny {
         status: StatusCode,
         cause: Option<Arc<str>>,
+        variable: Option<RewriteVariable>,
     },
 }
 
@@ -211,6 +245,13 @@ impl CompiledRewrites {
                 ),
                 None => None,
             };
+            let variable = rewrite_rule_variable(
+                header.as_ref().map(|(n, _)| n.as_str()),
+                &conditions,
+                rule.query.is_some(),
+                rule.host.is_some(),
+                method.is_some(),
+            );
             compiled.push(CompiledRule {
                 pattern: regex(&rule.pattern)?,
                 action,
@@ -225,6 +266,7 @@ impl CompiledRewrites {
                 conditions,
                 deny_value,
                 unknown_client_deny_value,
+                variable,
             });
         }
         let uses_client_ip = rules.iter().any(|rule| {
@@ -251,9 +293,10 @@ impl CompiledRewrites {
         self.rules.is_empty()
     }
 
-    /// Finds the first rule that matches a request whose normalised path is `canonical_path`.
+    /// Evaluates rules in order, honoring `mode` for explicit `deny` actions while always
+    /// enforcing `ip_unknown` fail-closed decisions.
     #[allow(clippy::too_many_arguments)]
-    async fn first_match<'r, 'p>(
+    async fn first_effective_match<'r, 'p>(
         &'r self,
         canonical_path: &'p str,
         query: &str,
@@ -262,10 +305,15 @@ impl CompiledRewrites {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         site_root: Option<&StaticServer>,
-    ) -> Option<(&'r CompiledRule, Captures<'p>, bool)> {
+        mode: SiteSecurityMode,
+    ) -> (
+        Option<(&'r CompiledRule, Captures<'p>, bool)>,
+        Option<DetectedRewrite>,
+    ) {
         // The two file lookups are the same for every rule of one request; ask at most once.
         let mut is_regular_file: Option<bool> = None;
         let mut path_exists: Option<bool> = None;
+        let mut first_detected: Option<DetectedRewrite> = None;
         for rule in &self.rules {
             if rule
                 .host
@@ -339,12 +387,28 @@ impl CompiledRewrites {
                     continue;
                 }
             }
-            return Some((rule, caps, ip_unknown));
+            // Under `detect` or `off`, an explicit `deny` action (not `ip_unknown`) is skipped
+            // and evaluation continues to the next applicable rule as if this rule had not matched.
+            if !ip_unknown
+                && let CompiledAction::Deny(status) = rule.action
+                && mode != SiteSecurityMode::On
+            {
+                if mode == SiteSecurityMode::Detect && first_detected.is_none() {
+                    first_detected = Some(DetectedRewrite {
+                        status,
+                        cause: Arc::clone(&rule.deny_value),
+                        variable: rule.variable.clone(),
+                    });
+                }
+                continue;
+            }
+            return (Some((rule, caps, ip_unknown)), first_detected);
         }
-        None
+        (None, first_detected)
     }
 
-    /// Applies the first matching rule to a request whose normalised path is `canonical_path`.
+    /// Applies the first effective matching rule to a request whose normalised path is
+    /// `canonical_path`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply(
         &self,
@@ -355,10 +419,11 @@ impl CompiledRewrites {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         site_root: Option<&StaticServer>,
-    ) -> RewriteOutcome {
+        mode: SiteSecurityMode,
+    ) -> (RewriteOutcome, Option<DetectedRewrite>) {
         let query = query.unwrap_or("");
-        let Some((rule, caps, ip_unknown)) = self
-            .first_match(
+        let (matched, detected) = self
+            .first_effective_match(
                 canonical_path,
                 query,
                 host,
@@ -366,24 +431,34 @@ impl CompiledRewrites {
                 headers,
                 client_ip,
                 site_root,
+                mode,
             )
-            .await
-        else {
-            return RewriteOutcome::Unchanged;
+            .await;
+        let Some((rule, caps, ip_unknown)) = matched else {
+            return (RewriteOutcome::Unchanged, detected);
         };
         if ip_unknown && !matches!(rule.action, CompiledAction::Deny(_)) {
-            return RewriteOutcome::Deny {
-                status: StatusCode::FORBIDDEN,
-                cause: Some(Arc::clone(&rule.unknown_client_deny_value)),
-            };
+            return (
+                RewriteOutcome::Deny {
+                    status: StatusCode::FORBIDDEN,
+                    cause: Some(Arc::clone(&rule.unknown_client_deny_value)),
+                    variable: Some(RewriteVariable::Static("client-ip")),
+                },
+                detected,
+            );
         }
-        match &rule.action {
+        let outcome = match &rule.action {
             CompiledAction::Deny(status) => RewriteOutcome::Deny {
                 status: *status,
                 cause: Some(if ip_unknown {
                     Arc::clone(&rule.unknown_client_deny_value)
                 } else {
                     Arc::clone(&rule.deny_value)
+                }),
+                variable: Some(if ip_unknown {
+                    RewriteVariable::Static("client-ip")
+                } else {
+                    rule.variable.clone()
                 }),
             },
             CompiledAction::Pass => RewriteOutcome::Unchanged,
@@ -393,6 +468,7 @@ impl CompiledRewrites {
                     None => RewriteOutcome::Deny {
                         status: StatusCode::URI_TOO_LONG,
                         cause: None,
+                        variable: None,
                     },
                 }
             }
@@ -404,6 +480,7 @@ impl CompiledRewrites {
                 Some(location) if redirect_has_dot_segment(&location) => RewriteOutcome::Deny {
                     status: StatusCode::BAD_REQUEST,
                     cause: None,
+                    variable: None,
                 },
                 Some(location) => RewriteOutcome::Redirect {
                     status: *status,
@@ -412,18 +489,19 @@ impl CompiledRewrites {
                 None => RewriteOutcome::Deny {
                     status: StatusCode::URI_TOO_LONG,
                     cause: None,
+                    variable: None,
                 },
             },
-        }
+        };
+        (outcome, detected)
     }
 
-    /// Returns the status and typed access-log `deny` cause of the `deny` rule a **direct**
-    /// request for `canonical_path` would hit, if any.
+    /// Evaluates whether a **direct** request for `canonical_path` would hit a `deny` rule (or an
+    /// unknown-client fail-closed decision), honoring `mode`.
     ///
-    /// Used on the result of an internal rewrite: a `deny` rule protects a path, not one of its
-    /// names, so a public alias must not serve what a direct request is refused. Only `deny`
-    /// counts here; if the first matching rule is anything else the request goes on unchanged
-    /// (a second transformation is never applied).
+    /// Used on the result of an internal rewrite and on FastCGI `PATH_INFO` scripts: a `deny` rule
+    /// applies to a path under every name, and under `detect`/`off` explicit `deny` actions are
+    /// skipped so evaluation continues to the next applicable rule.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn denied_status(
         &self,
@@ -434,10 +512,11 @@ impl CompiledRewrites {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         site_root: Option<&StaticServer>,
-    ) -> Option<(StatusCode, Arc<str>)> {
+        mode: SiteSecurityMode,
+    ) -> DeniedStatusOutcome {
         let query = query.unwrap_or("");
-        match self
-            .first_match(
+        let (matched, detected) = self
+            .first_effective_match(
                 canonical_path,
                 query,
                 host,
@@ -445,27 +524,75 @@ impl CompiledRewrites {
                 headers,
                 client_ip,
                 site_root,
+                mode,
             )
-            .await
-        {
+            .await;
+        match matched {
             Some((rule, _, ip_unknown)) => match &rule.action {
-                CompiledAction::Deny(status) => Some((
-                    *status,
-                    if ip_unknown {
+                CompiledAction::Deny(status) => DeniedStatusOutcome::Enforced {
+                    status: *status,
+                    cause: if ip_unknown {
                         Arc::clone(&rule.unknown_client_deny_value)
                     } else {
                         Arc::clone(&rule.deny_value)
                     },
-                )),
-                _ if ip_unknown => Some((
-                    StatusCode::FORBIDDEN,
-                    Arc::clone(&rule.unknown_client_deny_value),
-                )),
-                _ => None,
+                    variable: if ip_unknown {
+                        RewriteVariable::Static("client-ip")
+                    } else {
+                        rule.variable.clone()
+                    },
+                },
+                _ if ip_unknown => DeniedStatusOutcome::Enforced {
+                    status: StatusCode::FORBIDDEN,
+                    cause: Arc::clone(&rule.unknown_client_deny_value),
+                    variable: RewriteVariable::Static("client-ip"),
+                },
+                _ => DeniedStatusOutcome::Allowed { detected },
             },
-            None => None,
+            None => DeniedStatusOutcome::Allowed { detected },
         }
     }
+}
+
+fn rewrite_rule_variable(
+    inline_header: Option<&str>,
+    conditions: &[CompiledCondition],
+    has_query: bool,
+    has_host: bool,
+    has_method: bool,
+) -> RewriteVariable {
+    if let Some(name) = inline_header {
+        return RewriteVariable::Shared(Arc::from(format_header_variable(name)));
+    }
+    for cond in conditions {
+        if let ConditionSubject::Header(name, _) = &cond.subject {
+            return RewriteVariable::Shared(Arc::from(format_header_variable(name.as_str())));
+        }
+    }
+    if conditions
+        .iter()
+        .any(|c| matches!(c.subject, ConditionSubject::ClientIp(_)))
+    {
+        return RewriteVariable::Static("client-ip");
+    }
+    if has_query
+        || conditions
+            .iter()
+            .any(|c| matches!(c.subject, ConditionSubject::Query(_)))
+    {
+        return RewriteVariable::Static("query");
+    }
+    if has_host
+        || conditions
+            .iter()
+            .any(|c| matches!(c.subject, ConditionSubject::Host(_)))
+    {
+        return RewriteVariable::Static("host");
+    }
+    if has_method {
+        return RewriteVariable::Static("method");
+    }
+    RewriteVariable::Static("path")
 }
 
 /// A header value as text for matching. A value with bytes that are not UTF-8 (allowed in HTTP

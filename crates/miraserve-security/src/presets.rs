@@ -66,7 +66,25 @@ impl SitePresetGuard {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> PresetVerdict {
-        self.evaluate_inner(method, raw_path, headers, client_ip, true)
+        self.evaluate_inner(method, raw_path, headers, client_ip, true, true)
+    }
+
+    /// Evaluates an incoming request against the active site preset, controlling whether
+    /// deterministic block rules short-circuit before the `wp-login.php` login throttle.
+    ///
+    /// When `enforce_blocks` is `false` (`security-mode "detect"` or `"off"`), the
+    /// `wp-login.php` throttle still runs and returns [`PresetVerdict::RateLimited`] when
+    /// exceeded, even if an earlier deterministic rule also matched the path.
+    #[must_use]
+    pub fn evaluate_for_mode(
+        &self,
+        method: &Method,
+        raw_path: &str,
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+        enforce_blocks: bool,
+    ) -> PresetVerdict {
+        self.evaluate_inner(method, raw_path, headers, client_ip, true, enforce_blocks)
     }
 
     /// [`Self::evaluate`] for another path of a request that has been evaluated already (a
@@ -80,7 +98,7 @@ impl SitePresetGuard {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> PresetVerdict {
-        self.evaluate_inner(method, raw_path, headers, client_ip, false)
+        self.evaluate_inner(method, raw_path, headers, client_ip, false, true)
     }
 
     fn evaluate_inner(
@@ -90,10 +108,11 @@ impl SitePresetGuard {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         count: bool,
+        enforce_blocks: bool,
     ) -> PresetVerdict {
         match self.preset {
             SitePreset::WordpressHardened => {
-                self.eval_wordpress_hardened(raw_path, headers, client_ip, count)
+                self.eval_wordpress_hardened(raw_path, headers, client_ip, count, enforce_blocks)
             }
             SitePreset::StaticStrict => eval_static_strict(method, raw_path),
             SitePreset::ApiGateway => eval_api_gateway(raw_path),
@@ -106,44 +125,63 @@ impl SitePresetGuard {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         count: bool,
+        enforce_blocks: bool,
     ) -> PresetVerdict {
         let decoded = decode_slash_lower(raw_path);
+        let mut first_block: Option<PresetVerdict> = None;
+
         // 1. Block traversal / dot-segments / NUL bytes anywhere before collapsing.
         if has_traversal_or_nul(&decoded) {
-            return PresetVerdict::Block {
+            let block = PresetVerdict::Block {
                 status: StatusCode::BAD_REQUEST,
                 rule: "WP_PATH_TRAVERSAL",
                 reason: "path traversal rejected",
             };
+            if enforce_blocks {
+                return block;
+            }
+            first_block = Some(block);
         }
         let segments = canonical_segments(&decoded);
 
         // 2. Deny dotfiles (.env, .git, .htaccess, .DS_Store, /.well-known/.env, etc.).
-        if has_dotfile_segment(&segments) {
-            return PresetVerdict::Block {
+        if first_block.is_none() && has_dotfile_segment(&segments) {
+            let block = PresetVerdict::Block {
                 status: StatusCode::NOT_FOUND,
                 rule: "WP_DENY_DOTFILES",
                 reason: "dotfile access denied",
             };
+            if enforce_blocks {
+                return block;
+            }
+            first_block = Some(block);
         }
 
         // 3. Block xmlrpc.php on ANY segment (blocking /xmlrpc.php, /xmlrpc.php/, /xmlrpc.php/a.php).
-        if segments.contains(&"xmlrpc.php") {
-            return PresetVerdict::Block {
+        if first_block.is_none() && segments.contains(&"xmlrpc.php") {
+            let block = PresetVerdict::Block {
                 status: StatusCode::FORBIDDEN,
                 rule: "WP_BLOCK_XMLRPC",
                 reason: "xmlrpc.php is blocked by wordpress-hardened preset",
             };
+            if enforce_blocks {
+                return block;
+            }
+            first_block = Some(block);
         }
 
         // 4. Block sensitive WordPress config/backup/disclosure files on ANY path segment
         //    (including trailing-slash and PATH_INFO forms such as /wp-config.php/ or /dump.sql/).
-        if segments.iter().any(|seg| is_sensitive_wp_segment(seg)) {
-            return PresetVerdict::Block {
+        if first_block.is_none() && segments.iter().any(|seg| is_sensitive_wp_segment(seg)) {
+            let block = PresetVerdict::Block {
                 status: StatusCode::NOT_FOUND,
                 rule: "WP_BLOCK_SENSITIVE_FILES",
                 reason: "sensitive WordPress file blocked",
             };
+            if enforce_blocks {
+                return block;
+            }
+            first_block = Some(block);
         }
 
         // 5. Block PHP execution inside upload & includes directories,
@@ -153,16 +191,23 @@ impl SitePresetGuard {
             .windows(2)
             .any(|pair| pair == ["wp-content", "uploads"])
             || segments.contains(&"wp-includes");
-        if in_uploads_or_includes && segments.iter().any(|seg| is_php_script(seg)) {
-            return PresetVerdict::Block {
+        if first_block.is_none()
+            && in_uploads_or_includes
+            && segments.iter().any(|seg| is_php_script(seg))
+        {
+            let block = PresetVerdict::Block {
                 status: StatusCode::FORBIDDEN,
                 rule: "WP_BLOCK_UPLOADS_PHP",
                 reason: "PHP execution in uploads/includes is forbidden",
             };
+            if enforce_blocks {
+                return block;
+            }
+            first_block = Some(block);
         }
 
-        // 6. Apply GCRA brute-force rate limit to wp-login.php on ANY segment
-        //    (blocking /wp-login.php/, /wp-login.php/a.php, //wp-login.php).
+        // 6. Apply GCRA login rate limit to wp-login.php on ANY segment. Always enforced
+        //    regardless of `enforce_blocks`.
         if count
             && segments.contains(&"wp-login.php")
             && let Some(limiter) = &self.wp_login_limiter
@@ -176,7 +221,17 @@ impl SitePresetGuard {
             }
         }
 
-        PresetVerdict::Allow
+        first_block.unwrap_or(PresetVerdict::Allow)
+    }
+}
+
+/// Returns the security-log variable name for a deterministic preset rule identifier.
+#[must_use]
+pub fn preset_rule_variable(rule: &str) -> &'static str {
+    if rule == "STATIC_READ_ONLY_METHODS" {
+        "method"
+    } else {
+        "path"
     }
 }
 

@@ -62,7 +62,21 @@ const DEFAULT_MAX_ACTIVE_HEADER_KEYS_PER_IP: usize = 64;
 /// Maximum IP entries retained per shard in the active-header-key tracker.
 const MAX_IP_KEY_TRACKERS_PER_SHARD: usize = 1_024;
 
-/// Decision returned by [`GcraRateLimiter::check_key`].
+/// Which bucket key governed a [`RateLimitDecision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitDecisionKey {
+    /// Per-client IP bucket (configured `client-ip`, absent-header per-IP fallback, or
+    /// unverified-agent per-IP fallback).
+    ClientIp,
+    /// Verified RFC 9421 `AgentId` bucket (`header:signature-agent`).
+    AgentId,
+    /// Configured request-header bucket (`header:<lower-case name>`).
+    Header,
+    /// Shared per-IP ceiling or per-IP new-key admission bucket protecting a header-keyed limiter.
+    IpCeiling,
+}
+
+/// Decision returned by [`GcraRateLimiter::check_key`] and [`GcraRateLimiter::check_request`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitDecision {
     /// Whether the request is allowed.
@@ -73,6 +87,9 @@ pub struct RateLimitDecision {
     pub remaining: u32,
     /// Seconds the client should wait before retrying (`0` if allowed).
     pub retry_after_secs: u64,
+    /// Deciding key bucket for this evaluation (header bucket, per-IP fallback, IP ceiling, or
+    /// verified agent ID).
+    pub key: RateLimitDecisionKey,
 }
 
 #[derive(Debug, Default)]
@@ -290,6 +307,7 @@ impl GcraRateLimiter {
                                     limit: self.params.limit,
                                     remaining: 0,
                                     retry_after_secs: wait_ns.div_ceil(1_000_000_000).max(1),
+                                    key: RateLimitDecisionKey::IpCeiling,
                                 };
                             }
                             CeilingStatus::Uncongested | CeilingStatus::Congested => {}
@@ -324,6 +342,7 @@ impl GcraRateLimiter {
                             ip_digest,
                             now,
                             self.ceiling_params,
+                            RateLimitDecisionKey::IpCeiling,
                         );
                         if !ceil_dec.allowed {
                             return ceil_dec;
@@ -358,17 +377,23 @@ impl GcraRateLimiter {
             // Header absent: use isolated per-IP fallback table (`self.shards`), never competing
             // with header-key admission or active header users.
             return self
-                .check_digest_in_table_with_params(&self.shards, ip_digest, now, self.params)
+                .check_digest_in_table_with_params(
+                    &self.shards,
+                    ip_digest,
+                    now,
+                    self.params,
+                    RateLimitDecisionKey::ClientIp,
+                )
                 .0;
         }
         let (is_agent_table, digest) =
             self.hash_request_key(client_ip, headers, verified_agent_id, now);
-        let table = if is_agent_table {
-            &self.agent_shards
+        let (table, key) = if is_agent_table {
+            (&self.agent_shards, RateLimitDecisionKey::AgentId)
         } else {
-            &self.shards
+            (&self.shards, RateLimitDecisionKey::ClientIp)
         };
-        self.check_digest_in_table_with_params(table, digest, now, self.params)
+        self.check_digest_in_table_with_params(table, digest, now, self.params, key)
             .0
     }
 
@@ -382,8 +407,14 @@ impl GcraRateLimiter {
     #[must_use]
     pub fn check_key_at(&self, key: &str, now: Instant) -> RateLimitDecision {
         let digest = self.hash_slices(&[b"raw", key.as_bytes()]);
-        self.check_digest_in_table_with_params(&self.shards, digest, now, self.params)
-            .0
+        self.check_digest_in_table_with_params(
+            &self.shards,
+            digest,
+            now,
+            self.params,
+            RateLimitDecisionKey::ClientIp,
+        )
+        .0
     }
 
     /// Returns the number of currently active (unexpired) tracked header keys for `client_ip`
@@ -429,8 +460,13 @@ impl GcraRateLimiter {
     ) -> RateLimitDecision {
         // 1. Check per-IP new-key admission before charging the shared IP ceiling or updating
         //    `ip_active_keys`.
-        let (admission_decision, _) =
-            self.check_digest_in_table_with_params(admission_table, ip_digest, now, self.params);
+        let (admission_decision, _) = self.check_digest_in_table_with_params(
+            admission_table,
+            ip_digest,
+            now,
+            self.params,
+            RateLimitDecisionKey::IpCeiling,
+        );
         if !admission_decision.allowed {
             return admission_decision;
         }
@@ -440,6 +476,7 @@ impl GcraRateLimiter {
             ip_digest,
             now,
             self.ceiling_params,
+            RateLimitDecisionKey::IpCeiling,
         );
         if !ceil_decision.allowed {
             return ceil_decision;
@@ -497,6 +534,7 @@ impl GcraRateLimiter {
                 limit: self.ceiling_params.limit,
                 remaining: 0,
                 retry_after_secs,
+                key: RateLimitDecisionKey::IpCeiling,
             });
         }
         let soft_tol_ns = (self.ceiling_params.delay_tolerance_ns / 4).saturating_mul(3);
@@ -674,6 +712,7 @@ impl GcraRateLimiter {
                 limit: self.params.limit,
                 remaining: 0,
                 retry_after_secs,
+                key: RateLimitDecisionKey::Header,
             });
         }
         if entry.idle_expires_ns <= now_ns {
@@ -718,6 +757,7 @@ impl GcraRateLimiter {
                 limit: self.params.limit,
                 remaining: 0,
                 retry_after_secs,
+                key: RateLimitDecisionKey::Header,
             });
         }
 
@@ -750,6 +790,7 @@ impl GcraRateLimiter {
             limit: self.params.limit,
             remaining,
             retry_after_secs: 0,
+            key: RateLimitDecisionKey::Header,
         })
     }
 
@@ -769,6 +810,7 @@ impl GcraRateLimiter {
                 limit: self.params.limit,
                 remaining: 0,
                 retry_after_secs: 1,
+                key: RateLimitDecisionKey::Header,
             };
         };
         let mut shard = match shard_lock.lock() {
@@ -819,6 +861,7 @@ impl GcraRateLimiter {
                 limit: self.params.limit,
                 remaining: 0,
                 retry_after_secs,
+                key: RateLimitDecisionKey::Header,
             };
         }
 
@@ -856,6 +899,7 @@ impl GcraRateLimiter {
             limit: self.params.limit,
             remaining,
             retry_after_secs: 0,
+            key: RateLimitDecisionKey::Header,
         }
     }
 
@@ -865,6 +909,7 @@ impl GcraRateLimiter {
         digest: u128,
         now: Instant,
         params: GcraParams,
+        key: RateLimitDecisionKey,
     ) -> (RateLimitDecision, Option<u64>) {
         let now_ns =
             u64::try_from(now.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX);
@@ -876,6 +921,7 @@ impl GcraRateLimiter {
                     limit: params.limit,
                     remaining: 0,
                     retry_after_secs: 1,
+                    key,
                 },
                 None,
             );
@@ -934,6 +980,7 @@ impl GcraRateLimiter {
                     limit: params.limit,
                     remaining: 0,
                     retry_after_secs,
+                    key,
                 },
                 None,
             );
@@ -955,6 +1002,7 @@ impl GcraRateLimiter {
                 limit: params.limit,
                 remaining,
                 retry_after_secs: 0,
+                key,
             },
             Some(new_tat),
         )
@@ -1115,4 +1163,53 @@ fn feed_part<H: std::hash::Hasher>(h_lo: &mut H, h_hi: &mut H, bytes: &[u8]) {
     h_lo.write(bytes);
     h_hi.write(bytes);
     h_hi.write(&len_le);
+}
+
+#[cfg(test)]
+mod decision_key_tests {
+    use super::*;
+    use http::HeaderValue;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn header_limiter_reports_deciding_key_for_header_fallback_and_ip_ceiling() {
+        let cfg = RateLimitConfig {
+            requests: 1,
+            per: Duration::from_secs(60),
+            burst: 1,
+            key: RateLimitKey::Header("X-Api-Key".to_owned()),
+            ip_ceiling_multiplier: Some(2),
+            max_keys_per_ip: Some(4),
+        };
+        let limiter = GcraRateLimiter::from_config(&cfg);
+        let base = Instant::now();
+        let ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
+
+        // 1. Header present: 1st request allowed, 2nd request refused by header bucket.
+        let mut with_hdr = HeaderMap::new();
+        with_hdr.insert("x-api-key", HeaderValue::from_static("tenant-a"));
+        let d1 = limiter.check_request_at(ip, &with_hdr, None, base);
+        assert!(d1.allowed);
+        assert_eq!(d1.key, RateLimitDecisionKey::Header);
+        let d2 = limiter.check_request_at(ip, &with_hdr, None, base);
+        assert!(!d2.allowed);
+        assert_eq!(d2.key, RateLimitDecisionKey::Header);
+
+        // 2. Header absent: isolated per-IP fallback bucket decides with ClientIp.
+        let empty = HeaderMap::new();
+        let f1 = limiter.check_request_at(ip, &empty, None, base);
+        assert!(f1.allowed);
+        assert_eq!(f1.key, RateLimitDecisionKey::ClientIp);
+        let f2 = limiter.check_request_at(ip, &empty, None, base);
+        assert!(!f2.allowed);
+        assert_eq!(f2.key, RateLimitDecisionKey::ClientIp);
+
+        // 3. Brand-new distinct header key from the same IP exhausts per-IP admission/ceiling
+        //    and reports IpCeiling.
+        let mut hdr_b = HeaderMap::new();
+        hdr_b.insert("x-api-key", HeaderValue::from_static("tenant-b"));
+        let c1 = limiter.check_request_at(ip, &hdr_b, None, base);
+        assert!(!c1.allowed);
+        assert_eq!(c1.key, RateLimitDecisionKey::IpCeiling);
+    }
 }

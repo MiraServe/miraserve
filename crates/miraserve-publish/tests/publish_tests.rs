@@ -18,8 +18,8 @@ use miraserve_config::{
     SignatureAlgorithm, SignatureRequirement,
 };
 use miraserve_publish::{
-    Ed25519SigningKey, McpPublishAuthContext, PublishError, ReleaseStore, SignedBundle, SiteBundle,
-    handle_mcp_publish_http,
+    Ed25519SigningKey, McpPublishAuthContext, McpPublishOutcome, PublishError, ReleaseStore,
+    SignedBundle, SiteBundle, handle_mcp_publish_http, handle_mcp_publish_http_with_outcome,
 };
 use serde_json::{Value, json};
 
@@ -4524,5 +4524,218 @@ fn replay_cache_clamps_distant_expiry_caps_size_and_returns_503_on_faults() -> T
     );
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_publish_outcome_classifies_refusals_without_status_matching() -> TestResult {
+    let dir = TempDir::new("outcome-typed")?;
+    let storage = dir.path.join("store");
+    let pub_key_path = dir.path.join("ed.pub");
+    let jwt_key_path = dir.path.join("jwt.pub");
+    let signing_key = Ed25519SigningKey::generate()?;
+    let jwt_key = Ed25519SigningKey::generate()?;
+    fs::write(&pub_key_path, signing_key.verifying_key().to_encoded())?;
+    fs::write(&jwt_key_path, jwt_key.verifying_key().to_encoded())?;
+
+    let cfg = AiPublishConfig {
+        storage: storage.to_string_lossy().into_owned(),
+        site_id: Some("typed.example".to_owned()),
+        keep_versions: 3,
+        require_signature: Some(SignatureRequirement {
+            algorithm: SignatureAlgorithm::Ed25519,
+            public_key_path: pub_key_path.to_string_lossy().into_owned(),
+        }),
+        jwt_public_key: Some(format!("ed25519:{}", jwt_key_path.display())),
+        jwt_issuer: None,
+        allowed_subjects: Vec::new(),
+        preflight_checks: vec![PreflightCheck::NoSecrets],
+        mcp_endpoint: Some(McpPublishEndpoint {
+            path: "/_miraserve/publish".to_owned(),
+            auth: PublishAuthMode::Ed25519,
+        }),
+    };
+    let store = ReleaseStore::open_for_site(cfg, Some("typed.example".to_owned()))?;
+    let ctx = McpPublishAuthContext {
+        endpoint_path: "/_miraserve/publish",
+        site_host: "typed.example",
+        is_https: true,
+        verified_client_cert_dn: None,
+    };
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let sign_headers = |payload: &[u8], nonce: &str| -> HeaderMap {
+        let sig_b64 = signing_key.sign_mcp_request(
+            "typed.example",
+            "/_miraserve/publish",
+            now_unix,
+            Some(nonce),
+            payload,
+        );
+        let mut hdrs = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&now_unix.to_string()) {
+            hdrs.insert("x-miraserve-timestamp", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(nonce) {
+            hdrs.insert("x-miraserve-nonce", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&sig_b64) {
+            hdrs.insert("x-miraserve-signature", v);
+        }
+        hdrs
+    };
+
+    // 1. Valid Ed25519 request -> Handled(200).
+    let ok_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &sign_headers(body, "n-ok"),
+        body,
+        &ctx,
+    );
+    assert!(!ok_outcome.is_refused());
+    assert!(matches!(ok_outcome, McpPublishOutcome::Handled(ref r) if r.status() == 200));
+
+    // 2. Post-auth malformed JSON-RPC body -> Handled(400).
+    let bad_json = b"not-json";
+    let bad_json_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &sign_headers(bad_json, "n-bad-json"),
+        bad_json,
+        &ctx,
+    );
+    assert!(!bad_json_outcome.is_refused());
+    assert!(matches!(bad_json_outcome, McpPublishOutcome::Handled(ref r) if r.status() == 400));
+
+    // 3. Invalid Ed25519 signature -> Refused(401).
+    let mut bad_sig_hdrs = sign_headers(body, "n-bad-sig");
+    let zero_sig = signing_key.sign_mcp_request(
+        "other.example",
+        "/_miraserve/publish",
+        now_unix,
+        Some("n-bad-sig"),
+        body,
+    );
+    bad_sig_hdrs.insert("x-miraserve-signature", HeaderValue::from_str(&zero_sig)?);
+    let bad_sig_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &bad_sig_hdrs,
+        body,
+        &ctx,
+    );
+    assert!(bad_sig_outcome.is_refused());
+    assert!(matches!(bad_sig_outcome, McpPublishOutcome::Refused(ref r) if r.status() == 401));
+
+    // 4. JWT scope refusal -> Refused(403).
+    let read_only_jwt = jwt_key.sign_oauth_jwt_with_audience(
+        "bot",
+        Some("typed.example"),
+        now_unix + 300,
+        Some("publish:read"),
+    );
+    let mut jwt_hdrs = HeaderMap::new();
+    jwt_hdrs.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {read_only_jwt}"))?,
+    );
+    let write_call = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"site_publish","arguments":{"files":{}}}}"#;
+    let scope_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::OAuthJwt,
+        &jwt_hdrs,
+        write_call,
+        &ctx,
+    );
+    assert!(scope_outcome.is_refused());
+    assert!(matches!(scope_outcome, McpPublishOutcome::Refused(ref r) if r.status() == 403));
+
+    // 5. Authenticated `site_publish` with missing or invalid bundle signature -> Refused(200)
+    //    preserving the released HTTP 200 and JSON-RPC -32001 error body.
+    let missing_sig_call = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "site_publish",
+            "arguments": {
+                "site_id": "typed.example",
+                "files": { "index.html": "<h1>hi</h1>" }
+            }
+        }
+    }))?;
+    let missing_sig_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &sign_headers(&missing_sig_call, "n-missing-bundle-sig"),
+        &missing_sig_call,
+        &ctx,
+    );
+    assert!(missing_sig_outcome.is_refused());
+    assert!(
+        matches!(missing_sig_outcome, McpPublishOutcome::Refused(ref r) if r.status() == 200),
+        "missing bundle signature must return Refused with HTTP 200"
+    );
+    let missing_resp = missing_sig_outcome.into_response();
+    let missing_json: serde_json::Value = serde_json::from_slice(missing_resp.body())?;
+    assert_eq!(
+        missing_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64),
+        Some(-32001)
+    );
+
+    let bad_bundle_sig =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0_u8; 64]);
+    let invalid_sig_call = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "site_publish",
+            "arguments": {
+                "site_id": "typed.example",
+                "files": { "index.html": "<h1>hi</h1>" },
+                "signature_b64": bad_bundle_sig
+            }
+        }
+    }))?;
+    let invalid_sig_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &sign_headers(&invalid_sig_call, "n-invalid-bundle-sig"),
+        &invalid_sig_call,
+        &ctx,
+    );
+    assert!(invalid_sig_outcome.is_refused());
+    assert!(
+        matches!(invalid_sig_outcome, McpPublishOutcome::Refused(ref r) if r.status() == 200),
+        "invalid bundle signature must return Refused with HTTP 200"
+    );
+    let invalid_resp = invalid_sig_outcome.into_response();
+    let invalid_json: serde_json::Value = serde_json::from_slice(invalid_resp.body())?;
+    assert_eq!(
+        invalid_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_i64),
+        Some(-32001)
+    );
+
+    // 6. Replay-cache fault -> Refused(503).
+    fs::write(storage.join("replay-cache.json"), b"{corrupt")?;
+    let fault_outcome = handle_mcp_publish_http_with_outcome(
+        &store,
+        PublishAuthMode::Ed25519,
+        &sign_headers(body, "n-fault"),
+        body,
+        &ctx,
+    );
+    assert!(fault_outcome.is_refused());
+    assert!(matches!(fault_outcome, McpPublishOutcome::Refused(ref r) if r.status() == 503));
+
     Ok(())
 }

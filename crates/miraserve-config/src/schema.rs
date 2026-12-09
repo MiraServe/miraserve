@@ -1080,6 +1080,15 @@ pub struct SiteConfig {
     /// Per-site IP/CIDR deny lists (`deny-list "<path>" label="<label>"`), checked after server lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_lists: Vec<DenyListConfig>,
+    /// Optional per-site enforcement mode for deterministic preset blocks and explicit rewrite
+    /// `deny` actions (`security-mode "on" | "detect" | "off"`).
+    ///
+    /// When omitted (`None`), the effective mode is [`SiteSecurityMode::On`] and the field is
+    /// omitted from `--dump-normalized`. An explicitly configured `"on"` is stored as
+    /// `Some(SiteSecurityMode::On)` and preserved in normalized output because its presence opts
+    /// the site into `preset:<rule-id>` refusal labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_mode: Option<SiteSecurityMode>,
     /// Set by the server, never by the configuration: why this site is unavailable (an unsafe
     /// document root found when loading). The site then answers 503 and its roots are ignored.
     #[serde(skip)]
@@ -1109,7 +1118,32 @@ impl SiteHttpMode {
     }
 }
 
+/// Per-site enforcement mode for deterministic preset blocks and explicit rewrite `deny` actions
+/// (`site { security-mode "on" | "detect" | "off" }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SiteSecurityMode {
+    /// Enforce deterministic preset blocks and explicit rewrite `deny` actions (default).
+    #[default]
+    On,
+    /// Skip deterministic preset blocks and explicit rewrite `deny` actions while recording the
+    /// first would-block cause in `detect="..."` and emitting `detected` security events.
+    Detect,
+    /// Skip deterministic preset blocks and explicit rewrite `deny` actions without `detect`
+    /// tagging or `detected` security events.
+    Off,
+}
+
 impl SiteConfig {
+    /// Returns the effective [`SiteSecurityMode`] (`On` when omitted).
+    #[must_use]
+    pub const fn effective_security_mode(&self) -> SiteSecurityMode {
+        match self.security_mode {
+            Some(mode) => mode,
+            None => SiteSecurityMode::On,
+        }
+    }
+
     /// Returns the first route in [`Self::routes`] matching `canonical_path` using the exact
     /// same first-match semantics as `miraserve-http`'s `CompiledRouter`.
     #[must_use]

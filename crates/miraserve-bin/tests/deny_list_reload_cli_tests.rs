@@ -194,7 +194,7 @@ fn start_refused_on_missing_list_features_line_and_packaging_pins() -> TestResul
     let ver_stdout = String::from_utf8(ver_out.stdout)?;
     assert!(
         ver_stdout.lines().any(|l| {
-            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects"
+            l == "features: precompressed, header-rule-status, service-allow-openat2, writable-set, try-files-extensionless, deny-list, log-redirects, security-log, security-mode, rate-limit-deny-field"
         }),
         "missing expected features line: {ver_stdout}"
     );

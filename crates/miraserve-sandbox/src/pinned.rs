@@ -20,6 +20,16 @@ use crate::{
     normalized_paths_overlap,
 };
 
+/// OS file identity and symbolic-link status for one directory entry inspected without following
+/// symbolic links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedEntryIdentity {
+    /// OS file identity (`(st_dev, st_ino)` on Unix, `(volume, index)` on Windows).
+    pub id: (u64, u64),
+    /// `true` when the entry itself is a symbolic link (or Windows reparse point).
+    pub is_symlink: bool,
+}
+
 /// Validated directory handle pinned during policy construction so Landlock rule installation,
 /// log file opens and reload checks all bind to the exact same validated directory rather than
 /// reopening it by pathname.
@@ -155,6 +165,191 @@ impl PinnedWritableDir {
         (self.dev, self.ino)
     }
 
+    /// Returns the OS directory identity (`(st_dev, st_ino)` on Unix, `(volume, index)` on
+    /// Windows) of this pinned directory.
+    #[must_use]
+    pub const fn directory_identity(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            Some((self.dev, self.ino))
+        }
+        #[cfg(windows)]
+        {
+            Some((self.volume, self.index))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    /// Returns `true` when `self` and `other` refer to the same pinned directory identity
+    /// (`(st_dev, st_ino)` on Unix, `(volume, index)` on Windows).
+    #[must_use]
+    pub fn same_directory(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.volume == other.volume && self.index == other.index
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            normalized_paths_equal(&self.path, &other.path)
+        }
+    }
+
+    /// Iterates entry names (excluding `.` and `..`) currently present inside this pinned
+    /// directory without retaining unrelated names, invoking `visit` for each entry name.
+    ///
+    /// On Unix this opens the pinned directory descriptor itself via `openat(dirfd, ".")` without
+    /// traversing pathnames; on Windows it verifies the locked directory chain before reading.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the directory cannot be opened or read, or returns the first error
+    /// produced by `visit`.
+    pub fn for_each_entry_name<F>(&self, mut visit: F) -> std::io::Result<()>
+    where
+        F: FnMut(&OsStr) -> std::io::Result<()>,
+    {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Dir, Mode, OFlags, openat};
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let fd = openat(
+                &*self.file,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            let mut dir = Dir::new(fd).map_err(std::io::Error::from)?;
+            for entry_res in &mut dir {
+                let entry = entry_res.map_err(std::io::Error::from)?;
+                let raw = entry.file_name().to_bytes();
+                if raw == b"." || raw == b".." {
+                    continue;
+                }
+                visit(OsStr::from_bytes(raw))?;
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            self.verify_identity().map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+            })?;
+            for entry in std::fs::read_dir(&self.path)? {
+                let name = entry?.file_name();
+                visit(name.as_os_str())?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            for entry in std::fs::read_dir(&self.path)? {
+                let name = entry?.file_name();
+                visit(name.as_os_str())?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Returns the OS file identity and symbolic-link flag for `file_name` inside this pinned
+    /// directory without following symlinks, or `Ok(None)` if the entry does not exist.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `file_name` is invalid or inspecting the entry fails with an error
+    /// other than "not found".
+    pub fn entry_identity_info(
+        &self,
+        file_name: &OsStr,
+    ) -> std::io::Result<Option<PinnedEntryIdentity>> {
+        validate_single_file_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat};
+
+            match statat(&*self.file, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+                    let dev = st.st_dev as u64;
+                    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+                    let ino = st.st_ino as u64;
+                    let is_symlink = FileType::from_raw_mode(st.st_mode) == FileType::Symlink;
+                    Ok(Some(PinnedEntryIdentity {
+                        id: (dev, ino),
+                        is_symlink,
+                    }))
+                }
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(err) => Err(std::io::Error::from(err)),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+            self.verify_identity().map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+            })?;
+            let full = self.path.join(file_name);
+            match std::fs::OpenOptions::new()
+                .access_mode(win::FILE_READ_ATTRIBUTES)
+                .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE | win::FILE_SHARE_DELETE)
+                .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT | win::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&full)
+            {
+                Ok(file) => {
+                    let info = winapi_util::file::information(&file)?;
+                    let is_symlink = (u64::from(file.metadata()?.file_attributes())
+                        & win::FILE_ATTRIBUTE_REPARSE_POINT)
+                        != 0;
+                    Ok(Some(PinnedEntryIdentity {
+                        id: (info.volume_serial_number(), info.file_index()),
+                        is_symlink,
+                    }))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            match std::fs::symlink_metadata(self.path.join(file_name)) {
+                Ok(md) if md.file_type().is_symlink() => Ok(Some(PinnedEntryIdentity {
+                    id: (0, 0),
+                    is_symlink: true,
+                })),
+                Ok(_) => Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// Returns the OS file identity (`(st_dev, st_ino)` on Unix, `(volume, index)` on Windows)
+    /// for `file_name` inside this pinned directory without following symlinks, or `Ok(None)` if
+    /// the entry does not exist.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `file_name` is invalid or inspecting the entry fails with an error
+    /// other than "not found".
+    pub fn entry_identity(&self, file_name: &OsStr) -> std::io::Result<Option<(u64, u64)>> {
+        #[cfg(any(unix, windows))]
+        {
+            Ok(self.entry_identity_info(file_name)?.map(|info| info.id))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            validate_single_file_name(file_name)?;
+            Ok(None)
+        }
+    }
+
     /// Opens or creates a regular file `file_name` directly inside this pinned directory in append
     /// mode WITHOUT following symlinks and validates the opened handle is a regular file.
     ///
@@ -260,6 +455,206 @@ impl PinnedWritableDir {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .open(&full)
+        }
+    }
+
+    /// Opens or creates a regular file `file_name` directly inside this pinned directory with
+    /// read and write access (not append-only) WITHOUT following symlinks and validates the
+    /// opened handle is a regular file.
+    ///
+    /// Used by the dedicated security-log writer (which is the sole writer of its active file) so
+    /// the writer can track its own end-of-file position, inspect trailing bytes, and call
+    /// [`std::fs::File::set_len`] to truncate trailing fragments on every platform including
+    /// Windows.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `file_name` is invalid, is a symbolic link / reparse point / FIFO /
+    /// directory, or cannot be opened with read+write access.
+    pub fn open_read_write_regular(&self, file_name: &OsStr) -> std::io::Result<std::fs::File> {
+        validate_single_file_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+
+            let flags = OFlags::RDWR
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK;
+            let mode = Mode::from_raw_mode(0o640);
+            let fd = openat(&*self.file, file_name, flags, mode).map_err(|err| {
+                std::io::Error::new(
+                    std::io::Error::from(err).kind(),
+                    format!(
+                        "refusing to open log '{}' inside pinned directory '{}': {err}",
+                        file_name.to_string_lossy(),
+                        self.path.display()
+                    ),
+                )
+            })?;
+            let file = std::fs::File::from(fd);
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write logs to non-regular file '{}' inside '{}'",
+                        file_name.to_string_lossy(),
+                        self.path.display()
+                    ),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+            self.verify_identity().map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+            })?;
+            // Every component of `self.path` is held open without `FILE_SHARE_DELETE`, so this
+            // pathname resolves through the locked, validated directory chain. Opening with
+            // `read(true).write(true)` (without `append(true)`) grants `FILE_WRITE_DATA` so
+            // `File::set_len` succeeds on Windows. Withholding `FILE_SHARE_WRITE` (sharing only
+            // read and delete) ensures no other writer can open this active security log while
+            // MiraServe holds it, while still permitting rotation renames.
+            let full = self.path.join(file_name);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_DELETE)
+                .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&full)?;
+            let meta = file.metadata()?;
+            if (u64::from(meta.file_attributes()) & win::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_file()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write logs to reparse-point/non-regular path '{}'",
+                        full.display()
+                    ),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let full = self.path.join(file_name);
+            if let Ok(md) = std::fs::symlink_metadata(&full)
+                && (md.file_type().is_symlink() || !md.file_type().is_file())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to write logs to non-regular/symlink path '{}'",
+                        full.display()
+                    ),
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&full)
+        }
+    }
+
+    /// Opens or creates a regular ownership lock file `file_name` directly inside this pinned
+    /// directory with read and write access WITHOUT following symlinks (mode `0640` on Unix,
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` on Windows so a second instance
+    /// reaches [`std::fs::File::try_lock`] and receives a deterministic lock contention error).
+    ///
+    /// # Errors
+    /// Returns an I/O error if `file_name` is invalid, is a symbolic link / reparse point /
+    /// non-regular file, or cannot be opened with read+write access.
+    pub fn open_lock_file_regular(&self, file_name: &OsStr) -> std::io::Result<std::fs::File> {
+        validate_single_file_name(file_name)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+
+            let flags = OFlags::RDWR
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK;
+            let mode = Mode::from_raw_mode(0o640);
+            let fd = openat(&*self.file, file_name, flags, mode).map_err(|err| {
+                std::io::Error::new(
+                    std::io::Error::from(err).kind(),
+                    format!(
+                        "refusing to open lock file '{}' inside pinned directory '{}': {err}",
+                        file_name.to_string_lossy(),
+                        self.path.display()
+                    ),
+                )
+            })?;
+            let file = std::fs::File::from(fd);
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to lock non-regular file '{}' inside '{}'",
+                        file_name.to_string_lossy(),
+                        self.path.display()
+                    ),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+            self.verify_identity().map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+            })?;
+            let full = self.path.join(file_name);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE | win::FILE_SHARE_DELETE)
+                .custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&full)?;
+            let meta = file.metadata()?;
+            if (u64::from(meta.file_attributes()) & win::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !meta.is_file()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to lock reparse-point/non-regular path '{}'",
+                        full.display()
+                    ),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let full = self.path.join(file_name);
+            if let Ok(md) = std::fs::symlink_metadata(&full)
+                && (md.file_type().is_symlink() || !md.file_type().is_file())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to lock non-regular/symlink path '{}'",
+                        full.display()
+                    ),
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
                 .open(&full)
         }
     }
@@ -578,6 +973,62 @@ pub struct LogDirBinding {
     pub real_parent: PathBuf,
     /// Pinned handle for [`Self::real_parent`] (`None` while the directory does not exist yet).
     pub pinned: Option<PinnedWritableDir>,
+}
+
+/// Returns the OS file identity (`(st_dev, st_ino)` on Unix, `(volume, index)` on Windows)
+/// for an already-opened file handle.
+///
+/// # Errors
+/// Returns an I/O error if the handle metadata cannot be queried.
+pub fn file_identity(file: &std::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = file.metadata()?;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        Ok(Some((info.volume_serial_number(), info.file_index())))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// Returns the OS file identity (`(st_dev, st_ino)` on Unix, `(volume, index)` on Windows) for
+/// `path` (following symlinks to the target entry), or `Ok(None)` if the path does not exist.
+///
+/// # Errors
+/// Returns an I/O error if querying `path` fails with an error other than "not found".
+pub fn path_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(windows)]
+    {
+        match windows_probe_identity(path, true) {
+            Ok(id) => Ok(Some((id.volume, id.index))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// Validates a NON-rotating log destination and pins its parent directory when it exists.

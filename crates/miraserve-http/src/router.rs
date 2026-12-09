@@ -23,26 +23,31 @@ use miraserve_ai::{
 };
 use miraserve_config::{
     Config, IpCidr, LimitsConfig, PrecompressedPolicy, PublishAuthMode, RouteHandler,
-    SecurityHeadersPolicy, SiteConfig, SiteHttpMode, StaticConfig, TlsVersion, normalize_site_host,
-    split_extension_path_info,
+    SecurityHeadersPolicy, SiteConfig, SiteHttpMode, SiteSecurityMode, StaticConfig, TlsVersion,
+    normalize_site_host, split_extension_path_info,
 };
 use miraserve_fastcgi::{AnswerTail, FastCgiAnswer, FastCgiClient, FastCgiError, FastCgiRequest};
-use miraserve_proxy::{ProxyBody, ProxyError, ProxyGeneratedError, ReverseProxy};
+use miraserve_proxy::{
+    ProxyBody, ProxyError, ProxyGeneratedError, ProxyLocalRefusal, ReverseProxy,
+};
 use miraserve_publish::{
-    McpPublishAuthContext, ReleaseStore, handle_mcp_publish_http, precheck_mcp_publish_auth,
-    try_claim_disk_sync,
+    McpPublishAuthContext, ReleaseStore, handle_mcp_publish_http_with_outcome,
+    precheck_mcp_publish_auth, try_claim_disk_sync,
 };
 use miraserve_security::{
-    GcraRateLimiter, PresetVerdict, SitePresetGuard, contains_overlong_or_surrogate_utf8,
-    is_valid_rfc3986_host_port, validate_host_consistency, validate_request_framing,
-    validate_request_target,
+    GcraRateLimiter, PresetVerdict, RateLimitDecisionKey, SitePresetGuard,
+    contains_overlong_or_surrogate_utf8, is_valid_rfc3986_host_port, preset_rule_variable,
+    validate_host_consistency, validate_request_framing, validate_request_target,
 };
 use miraserve_static::compress::{
     ContentEncoding, MAX_ONTHEFLY_COMPRESS_BYTES, MIN_COMPRESS_BYTES, StreamCompressor,
     accepted_encodings, compress_bytes, is_compressible_mime,
 };
 use miraserve_static::{StaticServer, TryFilesOutcome};
-use miraserve_telemetry::{SecurityBlockReason, TelemetryRegistry};
+use miraserve_telemetry::{
+    SecurityBlockReason, SecurityEvent, SecurityEventAction, SecurityEventKind, SecurityLogHandle,
+    TelemetryRegistry,
+};
 use miraserve_tls::{AcmeChallengeStore, ClientCertTrust};
 use miraserve_wasm::WasmPluginRuntime;
 use tokio::sync::Semaphore;
@@ -393,6 +398,8 @@ struct CompiledSite {
     hosts: Vec<String>,
     allows_tls_1_2: bool,
     security_headers: SecurityHeadersPolicy,
+    security_mode: SiteSecurityMode,
+    security_mode_explicit: bool,
     http_mode: SiteHttpMode,
     http_credentials: bool,
     precompressed: PrecompressedPolicy,
@@ -462,6 +469,17 @@ struct CompiledSite {
 }
 
 impl CompiledSite {
+    /// Returns the configured primary hostname for security-log `site` attribution.
+    fn primary_host(&self) -> &str {
+        self.hosts.first().map_or("", String::as_str)
+    }
+
+    /// Returns `true` when deterministic preset blocks should emit `deny="preset:<rule-id>"`
+    /// in the access log (§0 opt-in rule).
+    const fn emit_preset_deny_label(&self, security_log_enabled: bool) -> bool {
+        self.security_mode_explicit || security_log_enabled
+    }
+
     /// Evaluates the server and site deny lists in configuration order, honoring the server
     /// exempt file and the unknown-client rule (§3.5). Caller checks `self.lists_active` first.
     fn evaluate_deny_lists(&self, policy_ip: Option<IpAddr>) -> Option<DenyCause> {
@@ -574,6 +592,8 @@ struct ErrorMeta<'a> {
     host: Option<Cow<'a, str>>,
     accept_headers: AcceptHeaders,
     request_id: &'a str,
+    security_log_enabled: bool,
+    detection_active: bool,
 }
 
 impl<'a> ErrorMeta<'a> {
@@ -589,7 +609,22 @@ impl<'a> ErrorMeta<'a> {
             host,
             accept_headers: AcceptHeaders::from_headers(req.headers()),
             request_id,
+            security_log_enabled: false,
+            detection_active: false,
         }
+    }
+
+    /// Marks `resp` with [`EnforcedRefusal`] only when this site can record a detection
+    /// (`--security-log` attached or `site.security-mode "detect"`). Otherwise leaves response
+    /// extensions untouched so unconfigured paths do not allocate an extension map.
+    #[inline]
+    fn mark_enforced_refusal(&self, resp: &mut Response<PipeRespBody>) {
+        if !self.detection_active {
+            return;
+        }
+        #[cfg(test)]
+        TEST_ENFORCED_REFUSAL_INSERTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        resp.extensions_mut().insert(EnforcedRefusal);
     }
 
     fn render_error(
@@ -620,7 +655,7 @@ impl<'a> ErrorMeta<'a> {
         resp
     }
 
-    fn rate_limit_error(
+    fn build_rate_limit_response(
         &self,
         retry_after_secs: u64,
         limit: u32,
@@ -629,7 +664,6 @@ impl<'a> ErrorMeta<'a> {
     ) -> Response<PipeRespBody> {
         let secs = retry_after_secs.max(1);
         let mut resp = self.render_error(StatusCode::TOO_MANY_REQUESTS, Some(secs), site_pages);
-        resp.extensions_mut().insert(ServerThrottle);
         if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-ratelimit-limit"), v);
@@ -637,6 +671,66 @@ impl<'a> ErrorMeta<'a> {
         if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-ratelimit-remaining"), v);
+        }
+        resp
+    }
+
+    fn rate_limit_error(
+        &self,
+        retry_after_secs: u64,
+        limit: u32,
+        remaining: u32,
+        site_pages: Option<&SiteErrorPages>,
+    ) -> Response<PipeRespBody> {
+        let mut resp =
+            self.build_rate_limit_response(retry_after_secs, limit, remaining, site_pages);
+        resp.extensions_mut().insert(ServerThrottle);
+        resp
+    }
+
+    /// Builds a configured GCRA `429 Too Many Requests` response using a zero-sized scope marker
+    /// (`RateLimitSiteRefusal` / `RateLimitRouteRefusal` / `RateLimitServerRefusal`) in place of
+    /// `ServerThrottle`, avoiding any heap-sized [`DenyOutcome`] insertion when `--security-log`
+    /// is not attached while still emitting `deny="rate-limit:<level>"` and suppressing earlier
+    /// detections.
+    fn gcra_rate_limit_error(
+        &self,
+        level: RateLimitLevel,
+        limiter: &Limiter,
+        decision: &miraserve_security::RateLimitDecision,
+        policy_ip: Option<IpAddr>,
+        site_pages: Option<&SiteErrorPages>,
+    ) -> Response<PipeRespBody> {
+        let mut resp = self.build_rate_limit_response(
+            decision.retry_after_secs,
+            decision.limit,
+            decision.remaining,
+            site_pages,
+        );
+        match level {
+            RateLimitLevel::Server => {
+                resp.extensions_mut().insert(RateLimitServerRefusal);
+            }
+            RateLimitLevel::Site => {
+                resp.extensions_mut().insert(RateLimitSiteRefusal);
+            }
+            RateLimitLevel::Route => {
+                resp.extensions_mut().insert(RateLimitRouteRefusal);
+            }
+        }
+        if self.security_log_enabled {
+            #[cfg(test)]
+            TEST_GCRA_DENY_OUTCOME_INSERTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            resp.extensions_mut().insert(DenyOutcome {
+                cause: DenyCause::RateLimit(level),
+                event_meta: build_security_event_meta(true, SecurityEventKind::RateLimit, || {
+                    limiter.security_variable(decision.key)
+                }),
+                policy_ip,
+                override_access_client_ip: false,
+                emit_access_deny: true,
+                validated_host: None,
+            });
         }
         resp
     }
@@ -699,13 +793,22 @@ struct CompiledAiPublish {
 struct Limiter {
     config: miraserve_config::RateLimitConfig,
     inner: Arc<GcraRateLimiter>,
+    /// Precomputed `header:<lower-case name>` bounded to 64 bytes when keyed on a request header.
+    header_variable: Option<Arc<str>>,
 }
 
 impl Limiter {
     fn from_config(config: &miraserve_config::RateLimitConfig) -> Self {
+        let header_variable = match &config.key {
+            miraserve_config::RateLimitKey::Header(name) => {
+                Some(Arc::from(miraserve_telemetry::format_header_variable(name)))
+            }
+            _ => None,
+        };
         Self {
             config: config.clone(),
             inner: Arc::new(GcraRateLimiter::from_config(config)),
+            header_variable,
         }
     }
 
@@ -715,6 +818,25 @@ impl Limiter {
             && limit.config == previous.config
         {
             limit.inner = Arc::clone(&previous.inner);
+        }
+    }
+
+    /// Returns the precomputed security-log variable name for the bucket key that decided a
+    /// refusal (`client-ip`, `header:signature-agent`, or `header:<lower-case name>`).
+    fn security_variable(&self, deciding_key: RateLimitDecisionKey) -> SecurityVariable {
+        #[cfg(test)]
+        TEST_LIMITER_SECURITY_VARIABLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match deciding_key {
+            RateLimitDecisionKey::ClientIp | RateLimitDecisionKey::IpCeiling => {
+                SecurityVariable::Static("client-ip")
+            }
+            RateLimitDecisionKey::AgentId => SecurityVariable::Static("header:signature-agent"),
+            RateLimitDecisionKey::Header => self
+                .header_variable
+                .as_ref()
+                .map_or(SecurityVariable::Static("client-ip"), |v| {
+                    SecurityVariable::Shared(Arc::clone(v))
+                }),
         }
     }
 }
@@ -778,9 +900,11 @@ async fn basic_auth_refusal<B>(
         );
         resp.extensions_mut().insert(ProtectedResponse);
         resp.extensions_mut().insert(StripWwwAuthenticate);
+        err_meta.mark_enforced_refusal(&mut resp);
         return Some(resp);
     }
     let credentials = credentials_of(req);
+    let had_credentials = !credentials.is_empty();
     let status = match auth.check(&credentials, client_ip).await {
         AuthDecision::Allowed => return None,
         AuthDecision::Denied => StatusCode::UNAUTHORIZED,
@@ -794,23 +918,51 @@ async fn basic_auth_refusal<B>(
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut()
             .insert(http::header::WWW_AUTHENTICATE, auth.challenge());
+        if err_meta.security_log_enabled && had_credentials {
+            #[cfg(test)]
+            TEST_SECURITY_EVENT_META_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            resp.extensions_mut().insert(BasicAuthBadCredentials {
+                policy_ip: client_ip,
+            });
+        }
     }
     resp.headers_mut().insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-store"),
     );
     resp.extensions_mut().insert(ProtectedResponse);
+    err_meta.mark_enforced_refusal(&mut resp);
     if status == StatusCode::TOO_MANY_REQUESTS {
         resp.extensions_mut().insert(ServerThrottle);
     }
     Some(resp)
 }
 
-/// Marks a 429 produced by MiraServe's own throttles (login attempts, rate limits): its
+/// Marks a 429 produced by MiraServe's own throttles (login attempts, preset/bot throttles): its
 /// `Retry-After` is the server's and survives configured header rules. Upstream responses
 /// never carry it, so operator rules keep controlling theirs.
 #[derive(Debug, Clone, Copy)]
 struct ServerThrottle;
+
+/// Zero-sized marker for a server-level configured GCRA 429 refusal (reserved for phase B).
+#[derive(Debug, Clone, Copy)]
+struct RateLimitServerRefusal;
+
+/// Zero-sized marker for a site-level configured GCRA 429 refusal (`deny="rate-limit:site"`).
+#[derive(Debug, Clone, Copy)]
+struct RateLimitSiteRefusal;
+
+/// Zero-sized marker for a route-level configured GCRA 429 refusal (`deny="rate-limit:route"`).
+#[derive(Debug, Clone, Copy)]
+struct RateLimitRouteRefusal;
+
+#[inline]
+fn is_server_throttle(extensions: &http::Extensions) -> bool {
+    extensions.get::<ServerThrottle>().is_some()
+        || extensions.get::<RateLimitSiteRefusal>().is_some()
+        || extensions.get::<RateLimitRouteRefusal>().is_some()
+        || extensions.get::<RateLimitServerRefusal>().is_some()
+}
 
 /// The `Authorization` values MiraServe checked for a `basic-auth` area, kept here after the
 /// header itself is removed so the password never reaches PHP, a proxied application or a
@@ -928,13 +1080,38 @@ fn compile_access(rules: &[miraserve_config::AccessRule]) -> Result<Arc<[AccessL
     Ok(Arc::from(compiled))
 }
 
-/// Typed access-log `deny` field value (§4.1).
+/// Scope level for a configured GCRA rate-limit refusal (`deny="rate-limit:<level>"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RateLimitLevel {
+    /// Server-wide GCRA limiter (reserved for phase B).
+    #[allow(dead_code)]
+    Server,
+    /// Site-level GCRA limiter.
+    Site,
+    /// Route-level GCRA limiter.
+    Route,
+}
+
+impl RateLimitLevel {
+    pub(crate) const fn deny_value(self) -> &'static str {
+        match self {
+            Self::Server => "rate-limit:server",
+            Self::Site => "rate-limit:site",
+            Self::Route => "rate-limit:route",
+        }
+    }
+}
+
+/// Typed access-log `deny` / `detect` field value (§0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DenyCause {
-    /// Static reason string (`access`, `access-unknown-client`, `deny-list-unknown-client`).
+    /// Static reason string (`access`, `access-unknown-client`, `deny-list-unknown-client`,
+    /// `preset:<rule-id>`).
     Static(&'static str),
-    /// Preformatted shared reason string (`deny-list:<label>`, `rewrite:<id>`,
-    /// `rewrite-unknown-client:<id>`).
+    /// Configured GCRA rate-limit refusal (`rate-limit:server|site|route`).
+    RateLimit(RateLimitLevel),
+    /// Preformatted shared reason string (`deny-list:<label>`, `allow-list:<label>`,
+    /// `rewrite:<id>`, `rewrite-unknown-client:<id>`, or dynamic `preset:<rule-id>`).
     Shared(Arc<str>),
 }
 
@@ -942,20 +1119,218 @@ impl DenyCause {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Static(s) => s,
+            Self::RateLimit(level) => level.deny_value(),
             Self::Shared(s) => s,
         }
     }
 }
 
-/// Typed refusal cause paired with the strict policy IP from the deciding router snapshot
-/// (§4.1, §4.2, A6).
+/// Occupies the single `[deny|detect]` slot of an access-log record (§0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccessLogOutcomeTag {
+    Deny(DenyCause),
+    Detect(DenyCause),
+}
+
+impl AccessLogOutcomeTag {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Deny(c) | Self::Detect(c) => c.as_str(),
+        }
+    }
+}
+
+/// How an access-log record selects its `client_ip` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessClientIpOverride {
+    /// Preserve the resolved `effective_client_ip` (`rate-limit`, `preset`, `detect`).
+    KeepEffective,
+    /// Override with the strict policy IP from the deciding router snapshot (A6: `deny-list`,
+    /// `access`, `rewrite`).
+    Policy(Option<IpAddr>),
+}
+
+/// Access-log tail outcome returned from router dispatch to `HttpEngine`.
 #[derive(Debug, Clone)]
-pub(crate) struct DenyOutcome {
-    pub(crate) cause: DenyCause,
-    pub(crate) policy_ip: Option<IpAddr>,
+pub(crate) struct AccessLogOutcome {
+    pub(crate) tag: AccessLogOutcomeTag,
+    /// Strict policy IP override for A6 deny lines (`deny-list`, `access`, `rewrite`).
+    pub(crate) client_ip_override: AccessClientIpOverride,
     /// Validated host override carried by Welcome denials so `Host: example.test:8443` logs
     /// `example.test` and hostless HTTP/1.0 logs `""` (finding #12).
     pub(crate) validated_host: Option<String>,
+}
+
+/// Precomputed or static variable name carried for `--security-log` emission without allocating
+/// on the request path.
+#[derive(Debug, Clone)]
+enum SecurityVariable {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl SecurityVariable {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    fn from_rewrite(var: crate::rewrite::RewriteVariable) -> Self {
+        match var {
+            crate::rewrite::RewriteVariable::Static(s) => Self::Static(s),
+            crate::rewrite::RewriteVariable::Shared(s) => Self::Shared(s),
+        }
+    }
+}
+
+/// Lazily constructed `--security-log` event metadata, built only when `--security-log` is active.
+#[derive(Debug, Clone)]
+struct SecurityEventMeta {
+    kind: SecurityEventKind,
+    variable: SecurityVariable,
+}
+
+#[cfg(test)]
+static TEST_SECURITY_EVENT_META_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_LIMITER_SECURITY_VARIABLE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_ENFORCED_REFUSAL_INSERTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_GCRA_DENY_OUTCOME_INSERTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn build_security_event_meta(
+    security_log_enabled: bool,
+    kind: SecurityEventKind,
+    variable: impl FnOnce() -> SecurityVariable,
+) -> Option<SecurityEventMeta> {
+    if !security_log_enabled {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_SECURITY_EVENT_META_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(SecurityEventMeta {
+        kind,
+        variable: variable(),
+    })
+}
+
+/// Internal per-response extension attached by an enforced refusal that carries a typed cause
+/// and/or emits a `--security-log` event.
+#[derive(Debug, Clone)]
+struct DenyOutcome {
+    cause: DenyCause,
+    event_meta: Option<SecurityEventMeta>,
+    policy_ip: Option<IpAddr>,
+    override_access_client_ip: bool,
+    emit_access_deny: bool,
+    validated_host: Option<String>,
+}
+
+/// Marker placed on responses produced by an enforced refusal without a [`DenyOutcome`]
+/// (`wp-login.php` throttle, `bot-auth`, `basic-auth`, publish auth/framing, rewrite expansion
+/// 400/414, strict-fs 400, MCP RBAC, WASM trap) so enforced refusals always suppress any earlier
+/// `detect`.
+#[derive(Debug, Clone, Copy)]
+struct EnforcedRefusal;
+
+/// Marker placed on `401 Unauthorized` responses from `basic-auth` when wrong credentials were
+/// supplied (`basic-auth:bad-credentials` security event only; no access-log `deny` field).
+#[derive(Debug, Clone, Copy)]
+struct BasicAuthBadCredentials {
+    policy_ip: Option<IpAddr>,
+}
+
+/// First would-block cause recorded during `security-mode "detect"`.
+#[derive(Debug, Clone)]
+struct DetectedCause {
+    cause: DenyCause,
+    event_meta: Option<SecurityEventMeta>,
+    would_status: StatusCode,
+}
+
+/// Response extension carrying a [`DetectedCause`] recorded in a nested helper
+/// (`dispatch_site_cached`, `dispatch_internal_rewrite`, `dispatch_fastcgi_route`, `SiblingPolicy`).
+#[derive(Debug, Clone)]
+struct FirstDetected(Box<DetectedCause>);
+
+fn preset_deny_cause(rule: &'static str) -> DenyCause {
+    match rule {
+        "WP_PATH_TRAVERSAL" => DenyCause::Static("preset:WP_PATH_TRAVERSAL"),
+        "WP_DENY_DOTFILES" => DenyCause::Static("preset:WP_DENY_DOTFILES"),
+        "WP_BLOCK_XMLRPC" => DenyCause::Static("preset:WP_BLOCK_XMLRPC"),
+        "WP_BLOCK_SENSITIVE_FILES" => DenyCause::Static("preset:WP_BLOCK_SENSITIVE_FILES"),
+        "WP_BLOCK_UPLOADS_PHP" => DenyCause::Static("preset:WP_BLOCK_UPLOADS_PHP"),
+        "STATIC_READ_ONLY_METHODS" => DenyCause::Static("preset:STATIC_READ_ONLY_METHODS"),
+        "STATIC_PATH_TRAVERSAL" => DenyCause::Static("preset:STATIC_PATH_TRAVERSAL"),
+        "STATIC_DENY_DOTFILES" => DenyCause::Static("preset:STATIC_DENY_DOTFILES"),
+        "STATIC_BLOCK_BACKUPS" => DenyCause::Static("preset:STATIC_BLOCK_BACKUPS"),
+        "API_PATH_TRAVERSAL" => DenyCause::Static("preset:API_PATH_TRAVERSAL"),
+        "API_DENY_DOTFILES" => DenyCause::Static("preset:API_DENY_DOTFILES"),
+        other => DenyCause::Shared(Arc::from(format!("preset:{other}"))),
+    }
+}
+
+fn record_first_detected(
+    slot: &mut Option<Box<DetectedCause>>,
+    make: impl FnOnce() -> DetectedCause,
+) {
+    if slot.is_none() {
+        *slot = Some(Box::new(make()));
+    }
+}
+
+fn attach_earlier_detected<B>(resp: &mut Response<B>, earlier: Option<Box<DetectedCause>>) {
+    if let Some(d) = earlier {
+        // An earlier would-block cause takes precedence over any deeper detect already attached.
+        resp.extensions_mut().insert(FirstDetected(d));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_security_event(
+    security_log: &SecurityLogHandle,
+    request_id: &str,
+    kind: SecurityEventKind,
+    action: SecurityEventAction,
+    rule: &str,
+    variable: &str,
+    site: &str,
+    log_tag: Option<&str>,
+    policy_ip: Option<IpAddr>,
+    peer_ip: Option<IpAddr>,
+    method: &Method,
+    raw_path: &str,
+    status: u16,
+) {
+    let client_buf = policy_ip.map(|ip| ip.to_string());
+    let peer_buf = peer_ip.map(|ip| ip.to_string());
+    let ev = SecurityEvent {
+        ts: std::time::SystemTime::now(),
+        request_id,
+        kind,
+        action,
+        rule,
+        variable,
+        site,
+        log_tag,
+        client: client_buf.as_deref().unwrap_or(""),
+        peer: peer_buf.as_deref().unwrap_or(""),
+        method: method.as_str(),
+        raw_path,
+        status,
+    };
+    security_log.record_event(&ev);
 }
 
 /// Pre-looked-up in-memory ACME HTTP-01 challenge result carried from `classify_h2_stream_exec`
@@ -1058,7 +1433,14 @@ fn build_site_deny_list_response(
     resp.extensions_mut().insert(DenyListResponse);
     resp.extensions_mut().insert(DenyOutcome {
         cause,
+        event_meta: build_security_event_meta(
+            err_meta.security_log_enabled,
+            SecurityEventKind::DenyList,
+            || SecurityVariable::Static("client-ip"),
+        ),
         policy_ip,
+        override_access_client_ip: true,
+        emit_access_deny: true,
         validated_host: None,
     });
     without_route_headers(resp)
@@ -1802,17 +2184,20 @@ fn redirect_response(
     error_pages: &SiteErrorPages,
 ) -> Response<PipeRespBody> {
     let Some(location) = location else {
-        return err_meta.render_error(StatusCode::URI_TOO_LONG, None, Some(error_pages));
+        let mut resp = err_meta.render_error(StatusCode::URI_TOO_LONG, None, Some(error_pages));
+        err_meta.mark_enforced_refusal(&mut resp);
+        return resp;
     };
-    match HeaderValue::from_str(&location) {
-        Ok(value) => {
-            let mut resp = Response::new(PipeRespBody::empty());
-            *resp.status_mut() = status;
-            resp.headers_mut().reserve(8);
-            resp.headers_mut().insert(http::header::LOCATION, value);
-            resp
-        }
-        Err(_) => err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(error_pages)),
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        let mut resp = Response::new(PipeRespBody::empty());
+        *resp.status_mut() = status;
+        resp.headers_mut().reserve(8);
+        resp.headers_mut().insert(http::header::LOCATION, value);
+        resp
+    } else {
+        let mut resp = err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(error_pages));
+        err_meta.mark_enforced_refusal(&mut resp);
+        resp
     }
 }
 
@@ -1831,22 +2216,19 @@ fn redirect_response_with_security(
     error_pages: &SiteErrorPages,
 ) -> (Response<PipeRespBody>, bool) {
     let Some(location) = location else {
-        return (
-            err_meta.render_error(StatusCode::URI_TOO_LONG, None, Some(error_pages)),
-            false,
-        );
+        let mut resp = err_meta.render_error(StatusCode::URI_TOO_LONG, None, Some(error_pages));
+        err_meta.mark_enforced_refusal(&mut resp);
+        return (resp, false);
     };
-    match HeaderValue::from_str(&location) {
-        Ok(value) => {
-            let mut resp = Response::new(PipeRespBody::empty());
-            *resp.status_mut() = status;
-            *resp.headers_mut() = redirect_headers(value, policy, is_https, alt_svc, version);
-            (resp, true)
-        }
-        Err(_) => (
-            err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(error_pages)),
-            false,
-        ),
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        let mut resp = Response::new(PipeRespBody::empty());
+        *resp.status_mut() = status;
+        *resp.headers_mut() = redirect_headers(value, policy, is_https, alt_svc, version);
+        (resp, true)
+    } else {
+        let mut resp = err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(error_pages));
+        err_meta.mark_enforced_refusal(&mut resp);
+        (resp, false)
     }
 }
 
@@ -2556,6 +2938,7 @@ impl CompiledRouter {
                 acme_challenges,
                 alt_svc.as_ref(),
                 telemetry,
+                None,
                 request_id.as_str(),
                 "Not enabled",
             )
@@ -2575,12 +2958,13 @@ impl CompiledRouter {
         acme_challenges: &AcmeChallengeStore,
         alt_svc_h3_port: Option<&HeaderValue>,
         telemetry: &TelemetryRegistry,
+        security_log: Option<&SecurityLogHandle>,
         request_id: &str,
         sandbox_state: &str,
     ) -> (
         Response<PipeRespBody>,
         Option<Arc<str>>,
-        Option<DenyOutcome>,
+        Option<AccessLogOutcome>,
     ) {
         let Some(req_ref) = req_slot.as_ref() else {
             let mut r = Response::new(PipeRespBody::empty());
@@ -2636,6 +3020,7 @@ impl CompiledRouter {
             req_host.map(Cow::Borrowed),
             request_id,
         );
+        err_meta.security_log_enabled = security_log.is_some();
 
         let acme_candidate =
             classify_acme_candidate(req_ref.method(), orig_canonical_path.as_ref(), path_flags);
@@ -2762,6 +3147,26 @@ impl CompiledRouter {
                 }
                 if let Some(cause) = self.evaluate_server_deny_lists(policy_ip) {
                     telemetry.record_security_block(SecurityBlockReason::DenyList);
+                    if let Some(sec_log) = security_log {
+                        let raw_path = req_uri
+                            .path_and_query()
+                            .map_or_else(|| req_uri.path(), http::uri::PathAndQuery::as_str);
+                        emit_security_event(
+                            sec_log,
+                            request_id,
+                            SecurityEventKind::DenyList,
+                            SecurityEventAction::Blocked,
+                            cause.as_str(),
+                            "client-ip",
+                            "",
+                            None,
+                            policy_ip,
+                            ctx.client_ip,
+                            &err_meta.method,
+                            raw_path,
+                            StatusCode::FORBIDDEN.as_u16(),
+                        );
+                    }
                     let mut resp = err_meta.render_error(StatusCode::FORBIDDEN, None, None);
                     apply_security_headers(
                         resp.headers_mut(),
@@ -2775,9 +3180,9 @@ impl CompiledRouter {
                     return (
                         resp,
                         None,
-                        Some(DenyOutcome {
-                            cause,
-                            policy_ip,
+                        Some(AccessLogOutcome {
+                            tag: AccessLogOutcomeTag::Deny(cause),
+                            client_ip_override: AccessClientIpOverride::Policy(policy_ip),
                             validated_host: Some(req_host.unwrap_or("").to_owned()),
                         }),
                     );
@@ -2874,6 +3279,11 @@ impl CompiledRouter {
 
         err_meta.host = Some(canonical_host_for_site(site, req_host));
         let host_for_site = err_meta.host.as_deref().unwrap_or("localhost");
+        let security_log_enabled = security_log.is_some();
+        err_meta.detection_active =
+            security_log_enabled || site.security_mode == SiteSecurityMode::Detect;
+        let mut first_detect: Option<Box<DetectedCause>> = None;
+        let mut site_policy_ip: Option<IpAddr> = None;
         // Everything below answers for this site; its `headers { ... }` (and the matched
         // route's) apply to whatever it returns, error responses included.
         // Flattened labeled block avoids a nested `async { ... }.await` state machine and its
@@ -2896,13 +3306,14 @@ impl CompiledRouter {
                     &self.trusted_proxies,
                 );
                 // Allow/deny lists, deny-list files, `client-ip` conditions, login throttling,
-                // and any rewrite rule that can refuse a request (A6) resolve the strict policy
-                // address from this router snapshot.
+                // any rewrite rule that can refuse a request (A6), and security-log event
+                // emission resolve the strict policy address from this router snapshot.
                 let policy = if !site.access.is_empty()
                     || site.basic_auth.is_some()
                     || site.rewrites.uses_client_ip()
                     || site.rewrites.may_refuse()
                     || site.lists_active
+                    || security_log_enabled
                 {
                     policy_client_ip(ctx.client_ip, &self.trusted_proxies, req_ref.headers())
                 } else {
@@ -2911,9 +3322,12 @@ impl CompiledRouter {
                 let migrated = req_ref.extensions().get::<crate::PeerMigrated>().is_some();
                 (effective, policy, migrated)
             };
-            // Sites whose handlers re-check visitor policy or may refuse via rewrites carry the
-            // strict policy address from this deciding router snapshot (A6).
-            if (site.rewrites.uses_client_ip() || site.rewrites.may_refuse())
+            site_policy_ip = policy_ip;
+            // Sites whose handlers re-check visitor policy, may refuse via rewrites (A6), or
+            // emit security events carry the strict policy address from this router snapshot.
+            if (site.rewrites.uses_client_ip()
+                || site.rewrites.may_refuse()
+                || security_log_enabled)
                 && let Some(req_mut) = req_slot.as_mut()
             {
                 req_mut.extensions_mut().insert(PolicyClientIp(policy_ip));
@@ -3060,7 +3474,14 @@ impl CompiledRouter {
                     resp.extensions_mut().insert(ProtectedResponse);
                     resp.extensions_mut().insert(DenyOutcome {
                         cause,
+                        event_meta: build_security_event_meta(
+                            security_log_enabled,
+                            SecurityEventKind::Access,
+                            || SecurityVariable::Static("client-ip"),
+                        ),
                         policy_ip,
+                        override_access_client_ip: true,
+                        emit_access_deny: true,
                         validated_host: None,
                     });
                     apply_security_headers(
@@ -3125,7 +3546,10 @@ impl CompiledRouter {
                     req_mut,
                     orig_canonical_path.as_ref(),
                     effective_client_ip,
+                    policy_ip,
                     telemetry,
+                    security_log_enabled,
+                    &mut first_detect,
                     request_id,
                     &err_meta,
                     ctx,
@@ -3181,6 +3605,7 @@ impl CompiledRouter {
                             0,
                             Some(&site.error_pages),
                         );
+                        err_meta.mark_enforced_refusal(&mut resp);
                         apply_security_headers(
                             resp.headers_mut(),
                             site.security_headers,
@@ -3210,6 +3635,7 @@ impl CompiledRouter {
                         }
                         telemetry.record_security_block(SecurityBlockReason::BotAuth);
                         let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+                        err_meta.mark_enforced_refusal(&mut resp);
                         if challenge {
                             resp.headers_mut().insert(
                                 HeaderName::from_static("x-miraserve-bot-challenge"),
@@ -3254,10 +3680,11 @@ impl CompiledRouter {
                         break 'site deny_resp;
                     }
                     telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                    let mut resp = err_meta.rate_limit_error(
-                        decision.retry_after_secs,
-                        decision.limit,
-                        decision.remaining,
+                    let mut resp = err_meta.gcra_rate_limit_error(
+                        RateLimitLevel::Site,
+                        limiter,
+                        &decision,
+                        policy_ip,
                         Some(&site.error_pages),
                     );
                     apply_security_headers(
@@ -3300,6 +3727,8 @@ impl CompiledRouter {
                     acme_probed_fs,
                     limits,
                     telemetry,
+                    security_log_enabled,
+                    first_detect.take(),
                     request_id,
                     &err_meta,
                 ))
@@ -3311,7 +3740,7 @@ impl CompiledRouter {
             let mut path_flags = path_flags;
             let mut rewritten_uri: Option<http::Uri> = None;
             if !site.rewrites.is_empty() {
-                let outcome = {
+                let (outcome, detected_rewrite) = {
                     let Some(req_ref) = req_slot.as_ref() else {
                         break 'site err_meta.render_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3327,9 +3756,21 @@ impl CompiledRouter {
                         req_ref.headers(),
                         policy_ip,
                         site.default_static.as_ref(),
+                        site.security_mode,
                     ))
                     .await
                 };
+                if let Some(d) = detected_rewrite {
+                    record_first_detected(&mut first_detect, || DetectedCause {
+                        cause: DenyCause::Shared(d.cause),
+                        event_meta: build_security_event_meta(
+                            security_log_enabled,
+                            SecurityEventKind::Rewrite,
+                            || SecurityVariable::from_rewrite(d.variable),
+                        ),
+                        would_status: d.status,
+                    });
+                }
                 #[cfg(test)]
                 if let Some(hook) = AFTER_REWRITES_TEST_HOOK
                     .read()
@@ -3340,7 +3781,11 @@ impl CompiledRouter {
                 }
                 let early = match outcome {
                     crate::rewrite::RewriteOutcome::Unchanged => None,
-                    crate::rewrite::RewriteOutcome::Deny { status, cause } => {
+                    crate::rewrite::RewriteOutcome::Deny {
+                        status,
+                        cause,
+                        variable,
+                    } => {
                         if let Some(req_mut) = req_slot.as_mut()
                             && let Some(deny_resp) =
                                 maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
@@ -3352,9 +3797,23 @@ impl CompiledRouter {
                             if let Some(cause) = cause {
                                 resp.extensions_mut().insert(DenyOutcome {
                                     cause: DenyCause::Shared(cause),
+                                    event_meta: build_security_event_meta(
+                                        security_log_enabled,
+                                        SecurityEventKind::Rewrite,
+                                        || {
+                                            variable.map_or(
+                                                SecurityVariable::Static("path"),
+                                                SecurityVariable::from_rewrite,
+                                            )
+                                        },
+                                    ),
                                     policy_ip,
+                                    override_access_client_ip: true,
+                                    emit_access_deny: true,
                                     validated_host: None,
                                 });
+                            } else {
+                                err_meta.mark_enforced_refusal(&mut resp);
                             }
                             Some((resp, false))
                         }
@@ -3427,47 +3886,85 @@ impl CompiledRouter {
                                             req_ref.headers(),
                                             policy_ip,
                                             site.default_static.as_ref(),
+                                            site.security_mode,
                                         ))
                                         .await
                                     };
-                                    if let Some((status, cause)) = denied {
-                                        if let Some(req_mut) = req_slot.as_mut()
-                                            && let Some(deny_resp) = maybe_deny_deferred_acme(
-                                                site, req_mut, &err_meta, telemetry,
-                                            )
-                                        {
-                                            Some((deny_resp, false))
-                                        } else {
-                                            let mut resp = err_meta.render_error(
-                                                status,
-                                                None,
-                                                Some(&site.error_pages),
-                                            );
-                                            resp.extensions_mut().insert(DenyOutcome {
-                                                cause: DenyCause::Shared(cause),
-                                                policy_ip,
-                                                validated_host: None,
-                                            });
-                                            Some((resp, false))
+                                    match denied {
+                                        crate::rewrite::DeniedStatusOutcome::Enforced {
+                                            status,
+                                            cause,
+                                            variable,
+                                        } => {
+                                            if let Some(req_mut) = req_slot.as_mut()
+                                                && let Some(deny_resp) = maybe_deny_deferred_acme(
+                                                    site, req_mut, &err_meta, telemetry,
+                                                )
+                                            {
+                                                Some((deny_resp, false))
+                                            } else {
+                                                let mut resp = err_meta.render_error(
+                                                    status,
+                                                    None,
+                                                    Some(&site.error_pages),
+                                                );
+                                                resp.extensions_mut().insert(DenyOutcome {
+                                                    cause: DenyCause::Shared(cause),
+                                                    event_meta: build_security_event_meta(
+                                                        security_log_enabled,
+                                                        SecurityEventKind::Rewrite,
+                                                        || SecurityVariable::from_rewrite(variable),
+                                                    ),
+                                                    policy_ip,
+                                                    override_access_client_ip: true,
+                                                    emit_access_deny: true,
+                                                    validated_host: None,
+                                                });
+                                                Some((resp, false))
+                                            }
                                         }
-                                    } else if path_changed
-                                        && let Some(req_mut) = req_slot.as_mut()
-                                        && let Some(resp) = preset_guard_response(
-                                            site,
-                                            req_mut,
-                                            &canonical_path,
-                                            effective_client_ip,
-                                            telemetry,
-                                            request_id,
-                                            &err_meta,
-                                            ctx,
-                                            alt_svc_h3_port,
-                                            req_version,
-                                        )
-                                    {
-                                        break 'site resp;
-                                    } else {
-                                        None
+                                        crate::rewrite::DeniedStatusOutcome::Allowed {
+                                            detected,
+                                        } => {
+                                            if let Some(d) = detected {
+                                                record_first_detected(&mut first_detect, || {
+                                                    DetectedCause {
+                                                        cause: DenyCause::Shared(d.cause),
+                                                        event_meta: build_security_event_meta(
+                                                            security_log_enabled,
+                                                            SecurityEventKind::Rewrite,
+                                                            || {
+                                                                SecurityVariable::from_rewrite(
+                                                                    d.variable,
+                                                                )
+                                                            },
+                                                        ),
+                                                        would_status: d.status,
+                                                    }
+                                                });
+                                            }
+                                            if path_changed
+                                                && let Some(req_mut) = req_slot.as_mut()
+                                                && let Some(resp) = preset_guard_response(
+                                                    site,
+                                                    req_mut,
+                                                    &canonical_path,
+                                                    effective_client_ip,
+                                                    policy_ip,
+                                                    telemetry,
+                                                    security_log_enabled,
+                                                    &mut first_detect,
+                                                    request_id,
+                                                    &err_meta,
+                                                    ctx,
+                                                    alt_svc_h3_port,
+                                                    req_version,
+                                                )
+                                            {
+                                                break 'site resp;
+                                            }
+                                            None
+                                        }
                                     }
                                 }
                             }
@@ -3479,7 +3976,9 @@ impl CompiledRouter {
                                 {
                                     Some((deny_resp, false))
                                 } else {
-                                    Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false))
+                                    let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                                    err_meta.mark_enforced_refusal(&mut resp);
+                                    Some((resp, false))
                                 }
                             }
                         }
@@ -3558,7 +4057,9 @@ impl CompiledRouter {
                 }
                 if path_flags.has_strict_fs_violation() {
                     telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                    break 'site err_meta.framing_error(StatusCode::BAD_REQUEST);
+                    let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                    err_meta.mark_enforced_refusal(&mut resp);
+                    break 'site resp;
                 }
                 let Some(req) = req_slot.take() else {
                     break 'site err_meta.render_error(
@@ -3609,7 +4110,9 @@ impl CompiledRouter {
                         )
                     {
                         telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                        break 'site err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        break 'site resp;
                     }
                     let sec = route.security_headers.unwrap_or(site.security_headers);
                     let is_wasm = matches!(route.handler, CompiledHandler::WasmPlugin(_));
@@ -3620,9 +4123,9 @@ impl CompiledRouter {
                             req_ref.headers(),
                             verified_agent_id.as_deref(),
                         );
-                        (!decision.allowed).then_some(decision)
+                        (!decision.allowed).then_some((rl, decision))
                     });
-                    if let Some(decision) = throttled {
+                    if let Some((rl, decision)) = throttled {
                         if let Some(req_mut) = req_slot.as_mut()
                             && let Some(deny_resp) =
                                 maybe_deny_deferred_acme(site, req_mut, &err_meta, telemetry)
@@ -3634,10 +4137,11 @@ impl CompiledRouter {
                             )
                         } else {
                             telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                            let mut r = err_meta.rate_limit_error(
-                                decision.retry_after_secs,
-                                decision.limit,
-                                decision.remaining,
+                            let mut r = err_meta.gcra_rate_limit_error(
+                                RateLimitLevel::Route,
+                                rl,
+                                &decision,
+                                policy_ip,
                                 Some(&site.error_pages),
                             );
                             if !route.headers.is_empty() {
@@ -3668,6 +4172,7 @@ impl CompiledRouter {
                             want_md,
                             agent_serve_markdown,
                             telemetry,
+                            security_log_enabled,
                             &err_meta,
                         )
                         .await;
@@ -3687,7 +4192,9 @@ impl CompiledRouter {
                 } else if let Some(pub_site) = site.ai_publish.as_ref() {
                     if path_flags.has_strict_fs_violation() {
                         telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                        break 'site err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        break 'site resp;
                     }
                     if let Some(sync_guard) = try_claim_disk_sync(&pub_site.store) {
                         tokio::task::spawn_blocking(move || {
@@ -3759,7 +4266,9 @@ impl CompiledRouter {
                 } else if let Some(static_srv) = &site.default_static {
                     if path_flags.has_strict_fs_violation() {
                         telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                        break 'site err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        break 'site resp;
                     }
                     let Some(req) = req_slot.take() else {
                         break 'site err_meta.render_error(
@@ -3789,6 +4298,7 @@ impl CompiledRouter {
                         want_md,
                         agent_serve_markdown,
                         telemetry,
+                        security_log_enabled,
                         &err_meta,
                     )
                     .await;
@@ -3854,10 +4364,9 @@ impl CompiledRouter {
             // 401 and the advertised HTTP/3 endpoint.
             let challenge = resp.headers().get(http::header::WWW_AUTHENTICATE).cloned();
             let alt_svc = resp.headers().get(http::header::ALT_SVC).cloned();
-            let retry_after = resp
-                .extensions()
-                .get::<ServerThrottle>()
-                .and_then(|_| resp.headers().get(http::header::RETRY_AFTER).cloned());
+            let retry_after = is_server_throttle(resp.extensions())
+                .then(|| resp.headers().get(http::header::RETRY_AFTER).cloned())
+                .flatten();
             let status = resp.status();
             if !site.headers.is_empty() {
                 apply_header_rules(resp.headers_mut(), status, &site.headers);
@@ -3930,7 +4439,135 @@ impl CompiledRouter {
             apply_deny_list_headers(resp.headers_mut());
         }
         let deny_outcome = resp.extensions_mut().remove::<DenyOutcome>();
-        (resp, site.log_tag.clone(), deny_outcome)
+        let gcra_level = if resp
+            .extensions_mut()
+            .remove::<RateLimitSiteRefusal>()
+            .is_some()
+        {
+            Some(RateLimitLevel::Site)
+        } else if resp
+            .extensions_mut()
+            .remove::<RateLimitRouteRefusal>()
+            .is_some()
+        {
+            Some(RateLimitLevel::Route)
+        } else if resp
+            .extensions_mut()
+            .remove::<RateLimitServerRefusal>()
+            .is_some()
+        {
+            Some(RateLimitLevel::Server)
+        } else {
+            None
+        };
+        let enforced_refusal = deny_outcome.is_some()
+            || gcra_level.is_some()
+            || (err_meta.detection_active
+                && resp.extensions_mut().remove::<EnforcedRefusal>().is_some());
+        let bad_basic_auth = if err_meta.security_log_enabled {
+            resp.extensions_mut().remove::<BasicAuthBadCredentials>()
+        } else {
+            None
+        };
+        let resp_detected = if site.security_mode == SiteSecurityMode::Detect {
+            resp.extensions_mut().remove::<FirstDetected>().map(|d| d.0)
+        } else {
+            None
+        };
+        let final_detect = if enforced_refusal {
+            None
+        } else {
+            first_detect.or(resp_detected)
+        };
+
+        let access_outcome = if let Some(outcome) = deny_outcome {
+            if let (Some(sec_log), Some(meta)) = (security_log, outcome.event_meta) {
+                let raw_path = req_uri
+                    .path_and_query()
+                    .map_or_else(|| req_uri.path(), http::uri::PathAndQuery::as_str);
+                emit_security_event(
+                    sec_log,
+                    request_id,
+                    meta.kind,
+                    SecurityEventAction::Blocked,
+                    outcome.cause.as_str(),
+                    meta.variable.as_str(),
+                    site.primary_host(),
+                    site.log_tag.as_deref(),
+                    outcome.policy_ip,
+                    ctx.client_ip,
+                    &err_meta.method,
+                    raw_path,
+                    resp.status().as_u16(),
+                );
+            }
+            outcome.emit_access_deny.then_some(AccessLogOutcome {
+                tag: AccessLogOutcomeTag::Deny(outcome.cause),
+                client_ip_override: if outcome.override_access_client_ip {
+                    AccessClientIpOverride::Policy(outcome.policy_ip)
+                } else {
+                    AccessClientIpOverride::KeepEffective
+                },
+                validated_host: outcome.validated_host,
+            })
+        } else if let Some(level) = gcra_level {
+            Some(AccessLogOutcome {
+                tag: AccessLogOutcomeTag::Deny(DenyCause::RateLimit(level)),
+                client_ip_override: AccessClientIpOverride::KeepEffective,
+                validated_host: None,
+            })
+        } else if let Some(bad_auth) = bad_basic_auth {
+            if let Some(sec_log) = security_log {
+                let raw_path = req_uri
+                    .path_and_query()
+                    .map_or_else(|| req_uri.path(), http::uri::PathAndQuery::as_str);
+                emit_security_event(
+                    sec_log,
+                    request_id,
+                    SecurityEventKind::BasicAuth,
+                    SecurityEventAction::Blocked,
+                    "basic-auth:bad-credentials",
+                    "header:authorization",
+                    site.primary_host(),
+                    site.log_tag.as_deref(),
+                    bad_auth.policy_ip,
+                    ctx.client_ip,
+                    &err_meta.method,
+                    raw_path,
+                    resp.status().as_u16(),
+                );
+            }
+            None
+        } else if let Some(detected) = final_detect {
+            if let (Some(sec_log), Some(meta)) = (security_log, detected.event_meta) {
+                let raw_path = req_uri
+                    .path_and_query()
+                    .map_or_else(|| req_uri.path(), http::uri::PathAndQuery::as_str);
+                emit_security_event(
+                    sec_log,
+                    request_id,
+                    meta.kind,
+                    SecurityEventAction::Detected,
+                    detected.cause.as_str(),
+                    meta.variable.as_str(),
+                    site.primary_host(),
+                    site.log_tag.as_deref(),
+                    site_policy_ip,
+                    ctx.client_ip,
+                    &err_meta.method,
+                    raw_path,
+                    detected.would_status.as_u16(),
+                );
+            }
+            Some(AccessLogOutcome {
+                tag: AccessLogOutcomeTag::Detect(detected.cause),
+                client_ip_override: AccessClientIpOverride::KeepEffective,
+                validated_host: None,
+            })
+        } else {
+            None
+        };
+        (resp, site.log_tag.clone(), access_outcome)
     }
 
     /// Boxed post-guards site dispatch for sites with `site.has_file_cache == true` (never
@@ -3958,6 +4595,8 @@ impl CompiledRouter {
         acme_probed_fs: bool,
         limits: &LimitsConfig,
         telemetry: &TelemetryRegistry,
+        security_log_enabled: bool,
+        mut first_detect: Option<Box<DetectedCause>>,
         request_id: &str,
         err_meta: &ErrorMeta<'_>,
     ) -> Response<PipeRespBody> {
@@ -3979,7 +4618,7 @@ impl CompiledRouter {
             }
         }
         if !site.rewrites.is_empty() {
-            let outcome = site
+            let (outcome, detected_rewrite) = site
                 .rewrites
                 .apply(
                     &canonical_path,
@@ -3989,8 +4628,20 @@ impl CompiledRouter {
                     req.headers(),
                     policy_ip,
                     site.default_static.as_ref(),
+                    site.security_mode,
                 )
                 .await;
+            if let Some(d) = detected_rewrite {
+                record_first_detected(&mut first_detect, || DetectedCause {
+                    cause: DenyCause::Shared(d.cause),
+                    event_meta: build_security_event_meta(
+                        security_log_enabled,
+                        SecurityEventKind::Rewrite,
+                        || SecurityVariable::from_rewrite(d.variable),
+                    ),
+                    would_status: d.status,
+                });
+            }
             #[cfg(test)]
             if let Some(hook) = AFTER_REWRITES_TEST_HOOK
                 .read()
@@ -4001,7 +4652,11 @@ impl CompiledRouter {
             }
             let early = match outcome {
                 crate::rewrite::RewriteOutcome::Unchanged => None,
-                crate::rewrite::RewriteOutcome::Deny { status, cause } => {
+                crate::rewrite::RewriteOutcome::Deny {
+                    status,
+                    cause,
+                    variable,
+                } => {
                     if let Some(deny_resp) =
                         maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
                     {
@@ -4011,9 +4666,23 @@ impl CompiledRouter {
                         if let Some(cause) = cause {
                             resp.extensions_mut().insert(DenyOutcome {
                                 cause: DenyCause::Shared(cause),
+                                event_meta: build_security_event_meta(
+                                    security_log_enabled,
+                                    SecurityEventKind::Rewrite,
+                                    || {
+                                        variable.map_or(
+                                            SecurityVariable::Static("path"),
+                                            SecurityVariable::from_rewrite,
+                                        )
+                                    },
+                                ),
                                 policy_ip,
+                                override_access_client_ip: true,
+                                emit_access_deny: true,
                                 validated_host: None,
                             });
+                        } else {
+                            err_meta.mark_enforced_refusal(&mut resp);
                         }
                         Some((resp, false))
                     }
@@ -4065,43 +4734,79 @@ impl CompiledRouter {
                                         req.headers(),
                                         policy_ip,
                                         site.default_static.as_ref(),
+                                        site.security_mode,
                                     )
                                     .await;
-                                if let Some((status, cause)) = denied {
-                                    if let Some(deny_resp) = maybe_deny_deferred_acme(
-                                        site, &mut req, err_meta, telemetry,
-                                    ) {
-                                        Some((deny_resp, false))
-                                    } else {
-                                        let mut resp = err_meta.render_error(
-                                            status,
-                                            None,
-                                            Some(&site.error_pages),
-                                        );
-                                        resp.extensions_mut().insert(DenyOutcome {
-                                            cause: DenyCause::Shared(cause),
-                                            policy_ip,
-                                            validated_host: None,
-                                        });
-                                        Some((resp, false))
+                                match denied {
+                                    crate::rewrite::DeniedStatusOutcome::Enforced {
+                                        status,
+                                        cause,
+                                        variable,
+                                    } => {
+                                        if let Some(deny_resp) = maybe_deny_deferred_acme(
+                                            site, &mut req, err_meta, telemetry,
+                                        ) {
+                                            Some((deny_resp, false))
+                                        } else {
+                                            let mut resp = err_meta.render_error(
+                                                status,
+                                                None,
+                                                Some(&site.error_pages),
+                                            );
+                                            resp.extensions_mut().insert(DenyOutcome {
+                                                cause: DenyCause::Shared(cause),
+                                                event_meta: build_security_event_meta(
+                                                    security_log_enabled,
+                                                    SecurityEventKind::Rewrite,
+                                                    || SecurityVariable::from_rewrite(variable),
+                                                ),
+                                                policy_ip,
+                                                override_access_client_ip: true,
+                                                emit_access_deny: true,
+                                                validated_host: None,
+                                            });
+                                            Some((resp, false))
+                                        }
                                     }
-                                } else if path_changed
-                                    && let Some(resp) = preset_guard_response(
-                                        site,
-                                        &mut req,
-                                        &canonical_path,
-                                        effective_client_ip,
-                                        telemetry,
-                                        request_id,
-                                        err_meta,
-                                        ctx,
-                                        alt_svc_h3_port,
-                                        req_version,
-                                    )
-                                {
-                                    return resp;
-                                } else {
-                                    None
+                                    crate::rewrite::DeniedStatusOutcome::Allowed { detected } => {
+                                        if let Some(d) = detected {
+                                            record_first_detected(&mut first_detect, || {
+                                                DetectedCause {
+                                                    cause: DenyCause::Shared(d.cause),
+                                                    event_meta: build_security_event_meta(
+                                                        security_log_enabled,
+                                                        SecurityEventKind::Rewrite,
+                                                        || {
+                                                            SecurityVariable::from_rewrite(
+                                                                d.variable,
+                                                            )
+                                                        },
+                                                    ),
+                                                    would_status: d.status,
+                                                }
+                                            });
+                                        }
+                                        if path_changed
+                                            && let Some(resp) = preset_guard_response(
+                                                site,
+                                                &mut req,
+                                                &canonical_path,
+                                                effective_client_ip,
+                                                policy_ip,
+                                                telemetry,
+                                                security_log_enabled,
+                                                &mut first_detect,
+                                                request_id,
+                                                err_meta,
+                                                ctx,
+                                                alt_svc_h3_port,
+                                                req_version,
+                                            )
+                                        {
+                                            return resp;
+                                        }
+                                        None
+                                    }
                                 }
                             }
                         }
@@ -4111,7 +4816,9 @@ impl CompiledRouter {
                             {
                                 Some((deny_resp, false))
                             } else {
-                                Some((err_meta.framing_error(StatusCode::BAD_REQUEST), false))
+                                let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                                err_meta.mark_enforced_refusal(&mut resp);
+                                Some((resp, false))
                             }
                         }
                     }
@@ -4128,6 +4835,7 @@ impl CompiledRouter {
                         false,
                     );
                 }
+                attach_earlier_detected(&mut resp, first_detect);
                 return resp;
             }
         }
@@ -4165,6 +4873,7 @@ impl CompiledRouter {
                 req_version,
                 false,
             );
+            attach_earlier_detected(&mut resp, first_detect);
             return resp;
         }
 
@@ -4184,16 +4893,18 @@ impl CompiledRouter {
                 )
             {
                 telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                return err_meta.framing_error(StatusCode::BAD_REQUEST);
+                let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             let sec = route.security_headers.unwrap_or(site.security_headers);
             let is_wasm = matches!(route.handler, CompiledHandler::WasmPlugin(_));
             let throttled = route.rate_limit.as_ref().and_then(|rl| {
                 let decision =
                     rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
-                (!decision.allowed).then_some(decision)
+                (!decision.allowed).then_some((rl, decision))
             });
-            if let Some(decision) = throttled {
+            if let Some((rl, decision)) = throttled {
                 if let Some(deny_resp) =
                     maybe_deny_deferred_acme(site, &mut req, err_meta, telemetry)
                 {
@@ -4204,10 +4915,11 @@ impl CompiledRouter {
                     )
                 } else {
                     telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                    let mut r = err_meta.rate_limit_error(
-                        decision.retry_after_secs,
-                        decision.limit,
-                        decision.remaining,
+                    let mut r = err_meta.gcra_rate_limit_error(
+                        RateLimitLevel::Route,
+                        rl,
+                        &decision,
+                        policy_ip,
                         Some(&site.error_pages),
                     );
                     if !route.headers.is_empty() {
@@ -4239,6 +4951,7 @@ impl CompiledRouter {
                     want_md,
                     agent_serve_markdown,
                     telemetry,
+                    security_log_enabled,
                     err_meta,
                 )
                 .await;
@@ -4256,7 +4969,9 @@ impl CompiledRouter {
         } else if let Some(static_srv) = &site.default_static {
             if path_flags.has_strict_fs_violation() {
                 telemetry.record_security_block(SecurityBlockReason::AntiSmuggling);
-                return err_meta.framing_error(StatusCode::BAD_REQUEST);
+                let mut resp = err_meta.framing_error(StatusCode::BAD_REQUEST);
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             let is_trusted_peer = ctx.client_ip.is_some_and(|ip| {
                 self.trusted_proxies
@@ -4279,6 +4994,7 @@ impl CompiledRouter {
                 want_md,
                 agent_serve_markdown,
                 telemetry,
+                security_log_enabled,
                 err_meta,
             )
             .await;
@@ -4330,6 +5046,7 @@ impl CompiledRouter {
                 );
             }
         }
+        attach_earlier_detected(&mut resp, first_detect);
         resp
     }
 
@@ -4426,7 +5143,10 @@ fn preset_guard_response(
     req: &mut Request<PipeReqBody>,
     canonical_path: &str,
     effective_client_ip: Option<IpAddr>,
+    policy_ip: Option<IpAddr>,
     telemetry: &TelemetryRegistry,
+    security_log_enabled: bool,
+    first_detect: &mut Option<Box<DetectedCause>>,
     request_id: &str,
     err_meta: &ErrorMeta<'_>,
     ctx: &RequestContext,
@@ -4434,14 +5154,31 @@ fn preset_guard_response(
     req_version: http::Version,
 ) -> Option<Response<PipeRespBody>> {
     let preset_guard = site.preset_guard.as_ref()?;
-    let verdict = preset_guard.evaluate(
+    let enforce_blocks = site.security_mode == SiteSecurityMode::On;
+    let verdict = preset_guard.evaluate_for_mode(
         req.method(),
         canonical_path,
         req.headers(),
         effective_client_ip,
+        enforce_blocks,
     );
-    if matches!(verdict, PresetVerdict::Allow) {
-        return None;
+    match verdict {
+        PresetVerdict::Allow => return None,
+        PresetVerdict::Block { status, rule, .. } if !enforce_blocks => {
+            if site.security_mode == SiteSecurityMode::Detect {
+                record_first_detected(first_detect, || DetectedCause {
+                    cause: preset_deny_cause(rule),
+                    event_meta: build_security_event_meta(
+                        security_log_enabled,
+                        SecurityEventKind::Preset,
+                        || SecurityVariable::Static(preset_rule_variable(rule)),
+                    ),
+                    would_status: status,
+                });
+            }
+            return None;
+        }
+        PresetVerdict::Block { .. } | PresetVerdict::RateLimited { .. } => {}
     }
     if let Some(mut deny_resp) = maybe_deny_deferred_acme(site, req, err_meta, telemetry) {
         apply_security_headers(
@@ -4465,7 +5202,25 @@ fn preset_guard_response(
                 client_ip = %display_opt_ip(effective_client_ip),
                 "blocked request by site preset"
             );
-            err_meta.render_error(status, None, Some(&site.error_pages))
+            let mut r = err_meta.render_error(status, None, Some(&site.error_pages));
+            let emit_access_deny = site.emit_preset_deny_label(security_log_enabled);
+            if security_log_enabled || emit_access_deny {
+                r.extensions_mut().insert(DenyOutcome {
+                    cause: preset_deny_cause(rule),
+                    event_meta: build_security_event_meta(
+                        security_log_enabled,
+                        SecurityEventKind::Preset,
+                        || SecurityVariable::Static(preset_rule_variable(rule)),
+                    ),
+                    policy_ip,
+                    override_access_client_ip: false,
+                    emit_access_deny,
+                    validated_host: None,
+                });
+            } else {
+                err_meta.mark_enforced_refusal(&mut r);
+            }
+            r
         }
         PresetVerdict::RateLimited {
             rule,
@@ -4479,7 +5234,9 @@ fn preset_guard_response(
                 client_ip = %display_opt_ip(effective_client_ip),
                 "rate-limited request by site preset"
             );
-            err_meta.rate_limit_error(retry_after_secs, 10, 0, Some(&site.error_pages))
+            let mut r = err_meta.rate_limit_error(retry_after_secs, 10, 0, Some(&site.error_pages));
+            err_meta.mark_enforced_refusal(&mut r);
+            r
         }
     };
     apply_security_headers(
@@ -4696,7 +5453,7 @@ pub fn serve_https_redirect(
     router: &CompiledRouter,
     acme_challenges: &AcmeChallengeStore,
 ) -> Response<HttpBody> {
-    serve_https_redirect_impl(req, https_port, limits, router, acme_challenges, None)
+    serve_https_redirect_impl(req, https_port, limits, router, acme_challenges, None, None)
 }
 
 /// Registry-aware counterpart to [`serve_https_redirect`] that also records the
@@ -4717,6 +5474,27 @@ pub fn serve_https_redirect_with_telemetry(
         router,
         acme_challenges,
         Some(telemetry),
+        None,
+    )
+}
+
+pub(crate) fn serve_https_redirect_with_telemetry_and_security_log(
+    req: &Request<HttpBody>,
+    https_port: u16,
+    limits: &LimitsConfig,
+    router: &CompiledRouter,
+    acme_challenges: &AcmeChallengeStore,
+    telemetry: &Arc<TelemetryRegistry>,
+    security_log: Option<&SecurityLogHandle>,
+) -> Response<HttpBody> {
+    serve_https_redirect_impl(
+        req,
+        https_port,
+        limits,
+        router,
+        acme_challenges,
+        Some(telemetry),
+        security_log,
     )
 }
 
@@ -4727,6 +5505,7 @@ fn serve_https_redirect_impl(
     router: &CompiledRouter,
     acme_challenges: &AcmeChallengeStore,
     telemetry: Option<&Arc<TelemetryRegistry>>,
+    security_log: Option<&SecurityLogHandle>,
 ) -> Response<HttpBody> {
     let started =
         (router.server_lists_active() || router.log_redirects()).then(std::time::Instant::now);
@@ -4742,6 +5521,33 @@ fn serve_https_redirect_impl(
         telemetry.map(Arc::as_ref),
     );
     if let Some(log_info) = log_info {
+        if let (
+            Some(sec_log),
+            RedirectLogInfo::Deny {
+                cause, policy_ip, ..
+            },
+        ) = (security_log, &log_info)
+        {
+            let raw_path = req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| req.uri().path(), http::uri::PathAndQuery::as_str);
+            emit_security_event(
+                sec_log,
+                request_id.as_str(),
+                SecurityEventKind::DenyList,
+                SecurityEventAction::Blocked,
+                cause.as_str(),
+                "client-ip",
+                "",
+                None,
+                *policy_ip,
+                None,
+                req.method(),
+                raw_path,
+                resp.status().as_u16(),
+            );
+        }
         return crate::wrap_redirect_logged_response(
             req,
             resp,
@@ -5133,11 +5939,16 @@ struct SiblingPolicy<'a> {
 }
 
 impl SiblingPolicy<'_> {
-    async fn allows<B>(&self, md_path: &str, req: &Request<B>) -> bool {
+    async fn allows<B>(
+        &self,
+        md_path: &str,
+        req: &Request<B>,
+        security_log_enabled: bool,
+    ) -> Option<Option<Box<DetectedCause>>> {
         if let Some(deferred) = req.extensions().get::<DeferredAcmeDenyCheck>()
             && self.site.evaluate_deny_lists(deferred.policy_ip).is_some()
         {
-            return false;
+            return None;
         }
         let route = self.site.routes.iter().find(|r| r.matches_path(md_path));
         let same_owner = match (route, self.owner) {
@@ -5146,39 +5957,69 @@ impl SiblingPolicy<'_> {
             _ => false,
         };
         if !same_owner {
-            return false;
+            return None;
         }
+        let mut first_detect: Option<Box<DetectedCause>> = None;
         // A rule that would refuse, redirect or rewrite the sibling's own path decides what
         // that path is: it is not served in the page's place.
-        let untouched = self.site.rewrites.is_empty()
-            || matches!(
-                self.site
-                    .rewrites
-                    .apply(
-                        md_path,
-                        req.uri().query(),
-                        self.host,
-                        req.method(),
-                        req.headers(),
-                        policy_ip_of(req),
-                        self.site.default_static.as_ref(),
-                    )
-                    .await,
-                crate::rewrite::RewriteOutcome::Unchanged
-            );
-        untouched
-            && self.site.preset_guard.as_ref().is_none_or(|guard| {
-                // The request itself has been evaluated (and counted) already.
-                matches!(
-                    guard.evaluate_uncounted(
-                        req.method(),
-                        md_path,
-                        req.headers(),
-                        self.effective_client_ip
-                    ),
-                    PresetVerdict::Allow
+        if !self.site.rewrites.is_empty() {
+            let (outcome, detected) = self
+                .site
+                .rewrites
+                .apply(
+                    md_path,
+                    req.uri().query(),
+                    self.host,
+                    req.method(),
+                    req.headers(),
+                    policy_ip_of(req),
+                    self.site.default_static.as_ref(),
+                    self.site.security_mode,
                 )
-            })
+                .await;
+            if !matches!(outcome, crate::rewrite::RewriteOutcome::Unchanged) {
+                return None;
+            }
+            if let Some(d) = detected {
+                record_first_detected(&mut first_detect, || DetectedCause {
+                    cause: DenyCause::Shared(d.cause),
+                    event_meta: build_security_event_meta(
+                        security_log_enabled,
+                        SecurityEventKind::Rewrite,
+                        || SecurityVariable::from_rewrite(d.variable),
+                    ),
+                    would_status: d.status,
+                });
+            }
+        }
+        if let Some(guard) = self.site.preset_guard.as_ref() {
+            // The request itself has been evaluated (and counted) already.
+            match guard.evaluate_uncounted(
+                req.method(),
+                md_path,
+                req.headers(),
+                self.effective_client_ip,
+            ) {
+                PresetVerdict::Allow => {}
+                PresetVerdict::Block { status, rule, .. } => match self.site.security_mode {
+                    SiteSecurityMode::On => return None,
+                    SiteSecurityMode::Detect => {
+                        record_first_detected(&mut first_detect, || DetectedCause {
+                            cause: preset_deny_cause(rule),
+                            event_meta: build_security_event_meta(
+                                security_log_enabled,
+                                SecurityEventKind::Preset,
+                                || SecurityVariable::Static(preset_rule_variable(rule)),
+                            ),
+                            would_status: status,
+                        });
+                    }
+                    SiteSecurityMode::Off => {}
+                },
+                PresetVerdict::RateLimited { .. } => return None,
+            }
+        }
+        Some(first_detect)
     }
 }
 
@@ -5331,7 +6172,9 @@ async fn markdown_or_file(
     //    Not Modified`) and +1 more when `agent_selected` adds `Cache-Control: private, no-transform`,
     //    keeping ordinary non-Markdown `304` responses in their smaller 16-slot bucket.
     if let Some(md_path) = markdown_sibling_path(canonical_path)
-        && sibling_policy.allows(&md_path, req).await
+        && let Some(sibling_detect) = sibling_policy
+            .allows(&md_path, req, err_meta.security_log_enabled)
+            .await
     {
         let md_extra_headers = 1 + usize::from(agent_selected);
         let md_resp = static_srv
@@ -5360,6 +6203,7 @@ async fn markdown_or_file(
                 let mut mapped = md_resp.map(map_static_body);
                 mapped = err_meta.upgrade_generated_error(mapped, Some(site_pages));
                 mapped.headers_mut().insert(VARY, vary);
+                attach_earlier_detected(&mut mapped, sibling_detect);
                 return (mapped, false);
             }
             let mut mapped = md_resp.map(map_static_body);
@@ -5377,6 +6221,7 @@ async fn markdown_or_file(
                     HeaderValue::from_static("private, no-transform"),
                 );
             }
+            attach_earlier_detected(&mut mapped, sibling_detect);
             return (mapped, false);
         }
     }
@@ -5809,7 +6654,9 @@ async fn handle_ai_publish_mcp(
         if let Some(unauth_resp) =
             precheck_mcp_publish_auth(&store, auth_mode, req.headers(), &auth_ctx)
         {
-            return unauth_resp.map(|bytes| PipeRespBody::full(Bytes::from(bytes)));
+            let mut resp = unauth_resp.map(|bytes| PipeRespBody::full(Bytes::from(bytes)));
+            err_meta.mark_enforced_refusal(&mut resp);
+            return resp;
         }
     }
 
@@ -5820,21 +6667,22 @@ async fn handle_ai_publish_mcp(
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
                     if (raw.len() as u64).saturating_add(data.len() as u64) > max_body_bytes {
-                        return err_meta.render_error(
+                        let mut resp = err_meta.render_error(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             None,
                             Some(site_pages),
                         );
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        return resp;
                     }
                     raw.extend_from_slice(&data);
                 }
             }
             Err(HttpError::PayloadTooLarge(_)) => {
-                return err_meta.render_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    None,
-                    Some(site_pages),
-                );
+                let mut resp =
+                    err_meta.render_error(StatusCode::PAYLOAD_TOO_LARGE, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(HttpError::SlowBodyRate(min_rate_bps)) => {
                 warn!(
@@ -5843,10 +6691,16 @@ async fn handle_ai_publish_mcp(
                     min_rate_bps,
                     "closing slow publish request body upload (Slowloris guard)"
                 );
-                return err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(_) => {
-                return err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
         }
     }
@@ -5860,11 +6714,20 @@ async fn handle_ai_publish_mcp(
             is_https,
             verified_client_cert_dn: verified_client_cert_dn.as_deref(),
         };
-        handle_mcp_publish_http(&store, auth_mode, &headers, &raw, &auth_ctx)
+        handle_mcp_publish_http_with_outcome(&store, auth_mode, &headers, &raw, &auth_ctx)
     })
     .await
     {
-        Ok(resp) => resp.map(|bytes| PipeRespBody::full(Bytes::from(bytes))),
+        Ok(outcome) => {
+            let refused = outcome.is_refused();
+            let mut resp = outcome
+                .into_response()
+                .map(|bytes| PipeRespBody::full(Bytes::from(bytes)));
+            if refused {
+                err_meta.mark_enforced_refusal(&mut resp);
+            }
+            resp
+        }
         Err(_) => err_meta.render_error(StatusCode::INTERNAL_SERVER_ERROR, None, Some(site_pages)),
     }
 }
@@ -6808,6 +7671,8 @@ fn compile_site(
             .collect(),
         allows_tls_1_2,
         security_headers: site.security_headers,
+        security_mode: site.effective_security_mode(),
+        security_mode_explicit: site.security_mode.is_some(),
         http_mode: site.http,
         http_credentials: site.http_credentials,
         precompressed: site.precompressed,
@@ -7019,7 +7884,11 @@ async fn serve_canonical_or_script_index_cached_step(
     out
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
     site: &CompiledSite,
     origin: Option<&CompiledRoute>,
@@ -7036,6 +7905,7 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
     want_markdown: bool,
     agent_selected_markdown: bool,
     telemetry: &TelemetryRegistry,
+    security_log_enabled: bool,
     err_meta: &ErrorMeta<'_>,
 ) -> (Response<PipeRespBody>, Option<SecurityHeadersPolicy>) {
     #[cfg(target_os = "linux")]
@@ -7127,6 +7997,7 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
                     verified_agent_id,
                     max_body_bytes,
                     telemetry,
+                    security_log_enabled,
                     err_meta,
                 ))
                 .await;
@@ -7234,6 +8105,7 @@ async fn serve_static_or_script_index<const CACHE_ATTACHED: bool>(
                         verified_agent_id,
                         max_body_bytes,
                         telemetry,
+                        security_log_enabled,
                         err_meta,
                     ))
                     .await;
@@ -7321,11 +8193,12 @@ async fn dispatch_fastcgi_route(
     let mut effective_root = script_root;
     let mut override_sec = route.security_headers;
 
+    let mut first_detect: Option<Box<DetectedCause>> = None;
+    let policy_ip = policy_ip_of(&req);
     // A rewrite `deny` aimed at the script applies when it is reached with PATH_INFO too,
     // evaluated with the same file view as a direct request (the site's root).
-    if !path_info.is_empty()
-        && site.rewrites.may_refuse()
-        && let Some((status, cause)) = site
+    if !path_info.is_empty() && site.rewrites.may_refuse() {
+        match site
             .rewrites
             .denied_status(
                 script_path,
@@ -7333,18 +8206,46 @@ async fn dispatch_fastcgi_route(
                 server_name,
                 req.method(),
                 req.headers(),
-                policy_ip_of(&req),
+                policy_ip,
                 site.default_static.as_ref(),
+                site.security_mode,
             )
             .await
-    {
-        let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
-        resp.extensions_mut().insert(DenyOutcome {
-            cause: DenyCause::Shared(cause),
-            policy_ip: policy_ip_of(&req),
-            validated_host: None,
-        });
-        return (resp, route.security_headers);
+        {
+            crate::rewrite::DeniedStatusOutcome::Enforced {
+                status,
+                cause,
+                variable,
+            } => {
+                let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+                resp.extensions_mut().insert(DenyOutcome {
+                    cause: DenyCause::Shared(cause),
+                    event_meta: build_security_event_meta(
+                        err_meta.security_log_enabled,
+                        SecurityEventKind::Rewrite,
+                        || SecurityVariable::from_rewrite(variable),
+                    ),
+                    policy_ip,
+                    override_access_client_ip: true,
+                    emit_access_deny: true,
+                    validated_host: None,
+                });
+                return (resp, route.security_headers);
+            }
+            crate::rewrite::DeniedStatusOutcome::Allowed { detected } => {
+                if let Some(d) = detected {
+                    record_first_detected(&mut first_detect, || DetectedCause {
+                        cause: DenyCause::Shared(d.cause),
+                        event_meta: build_security_event_meta(
+                            err_meta.security_log_enabled,
+                            SecurityEventKind::Rewrite,
+                            || SecurityVariable::from_rewrite(d.variable),
+                        ),
+                        would_status: d.status,
+                    });
+                }
+            }
+        }
     }
 
     // Enforce the matched FastCGI route's rate limit independently
@@ -7355,15 +8256,14 @@ async fn dispatch_fastcgi_route(
         let decision = rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
         if !decision.allowed {
             telemetry.record_security_block(SecurityBlockReason::RateLimit);
-            return (
-                err_meta.rate_limit_error(
-                    decision.retry_after_secs,
-                    decision.limit,
-                    decision.remaining,
-                    Some(&site.error_pages),
-                ),
-                override_sec,
+            let resp = err_meta.gcra_rate_limit_error(
+                RateLimitLevel::Route,
+                rl,
+                &decision,
+                policy_ip,
+                Some(&site.error_pages),
             );
+            return (resp, override_sec);
         }
     }
 
@@ -7382,18 +8282,14 @@ async fn dispatch_fastcgi_route(
             let decision = rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
             if !decision.allowed {
                 telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                return (
-                    with_route_headers(
-                        err_meta.rate_limit_error(
-                            decision.retry_after_secs,
-                            decision.limit,
-                            decision.remaining,
-                            Some(&site.error_pages),
-                        ),
-                        header_owner,
-                    ),
-                    override_sec,
+                let resp = err_meta.gcra_rate_limit_error(
+                    RateLimitLevel::Route,
+                    rl,
+                    &decision,
+                    policy_ip,
+                    Some(&site.error_pages),
                 );
+                return (with_route_headers(resp, header_owner), override_sec);
             }
         }
         if let CompiledHandler::FastCgi {
@@ -7404,13 +8300,12 @@ async fn dispatch_fastcgi_route(
             effective_client = owner_client;
             effective_root = owner_root.as_ref();
         } else {
-            return (
-                with_route_headers(
-                    err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
-                    header_owner,
-                ),
-                override_sec,
+            let mut resp = with_route_headers(
+                err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
+                header_owner,
             );
+            attach_earlier_detected(&mut resp, first_detect);
+            return (resp, override_sec);
         }
     }
 
@@ -7420,16 +8315,15 @@ async fn dispatch_fastcgi_route(
     if let Some(root_srv) = effective_root
         && !root_srv.exists_regular_file_async(script_path).await
     {
-        return (
-            with_route_headers(
-                err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
-                header_owner,
-            ),
-            override_sec,
+        let mut resp = with_route_headers(
+            err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
+            header_owner,
         );
+        attach_earlier_detected(&mut resp, first_detect);
+        return (resp, override_sec);
     }
 
-    let resp = execute_fastcgi(
+    let mut resp = execute_fastcgi(
         effective_client,
         req,
         script_path,
@@ -7444,6 +8338,7 @@ async fn dispatch_fastcgi_route(
         &site.error_pages,
     )
     .await;
+    attach_earlier_detected(&mut resp, first_detect);
     (with_route_headers(resp, header_owner), override_sec)
 }
 
@@ -7645,6 +8540,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
     verified_agent_id: Option<&str>,
     max_body_bytes: u64,
     telemetry: &TelemetryRegistry,
+    security_log_enabled: bool,
     err_meta: &ErrorMeta<'_>,
 ) -> (Response<PipeRespBody>, Option<SecurityHeadersPolicy>) {
     // A3 / A14 item 1: any index, script rewrite, or internal destination that leaves an
@@ -7659,12 +8555,14 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
     };
     let decoded_path = miraserve_static::decode_rewrite_path(encoded_path);
     let target_path = decoded_path.as_str();
+    let policy_ip = policy_ip_of(&req);
+    let mut first_detect: Option<Box<DetectedCause>> = None;
     // The site's rewrite `deny` rules protect a path under every name, including the name the
     // server itself selects: a directory index (`/dir/` -> `/dir/index.php`) or a `try-files`
     // fallback. A direct request for the selected path would be refused, so this one is too,
     // before any backend is contacted. Only `deny` is applied; the target is not transformed.
-    if !site.rewrites.is_empty()
-        && let Some((status, cause)) = site
+    if !site.rewrites.is_empty() {
+        match site
             .rewrites
             .denied_status(
                 target_path,
@@ -7672,43 +8570,102 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                 server_name,
                 req.method(),
                 req.headers(),
-                policy_ip_of(&req),
+                policy_ip,
                 site.default_static.as_ref(),
+                site.security_mode,
             )
             .await
-    {
-        let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
-        resp.extensions_mut().insert(DenyOutcome {
-            cause: DenyCause::Shared(cause),
-            policy_ip: policy_ip_of(&req),
-            validated_host: None,
-        });
-        return (resp, None);
+        {
+            crate::rewrite::DeniedStatusOutcome::Enforced {
+                status,
+                cause,
+                variable,
+            } => {
+                let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+                resp.extensions_mut().insert(DenyOutcome {
+                    cause: DenyCause::Shared(cause),
+                    event_meta: build_security_event_meta(
+                        security_log_enabled,
+                        SecurityEventKind::Rewrite,
+                        || SecurityVariable::from_rewrite(variable),
+                    ),
+                    policy_ip,
+                    override_access_client_ip: true,
+                    emit_access_deny: true,
+                    validated_host: None,
+                });
+                return (resp, None);
+            }
+            crate::rewrite::DeniedStatusOutcome::Allowed { detected } => {
+                if let Some(d) = detected {
+                    record_first_detected(&mut first_detect, || DetectedCause {
+                        cause: DenyCause::Shared(d.cause),
+                        event_meta: build_security_event_meta(
+                            security_log_enabled,
+                            SecurityEventKind::Rewrite,
+                            || SecurityVariable::from_rewrite(d.variable),
+                        ),
+                        would_status: d.status,
+                    });
+                }
+            }
+        }
     }
     // Re-evaluate site preset on rewritten target path.
     if let Some(preset_guard) = &site.preset_guard {
-        match preset_guard.evaluate(
+        let enforce_blocks = site.security_mode == SiteSecurityMode::On;
+        match preset_guard.evaluate_for_mode(
             req.method(),
             target_path,
             req.headers(),
             effective_client_ip,
+            enforce_blocks,
         ) {
             PresetVerdict::Allow => {}
-            PresetVerdict::Block { status, .. } => {
-                telemetry.record_security_block(SecurityBlockReason::SitePreset);
-                return (
-                    err_meta.render_error(status, None, Some(&site.error_pages)),
-                    None,
-                );
-            }
+            PresetVerdict::Block { status, rule, .. } => match site.security_mode {
+                SiteSecurityMode::On => {
+                    telemetry.record_security_block(SecurityBlockReason::SitePreset);
+                    let mut resp = err_meta.render_error(status, None, Some(&site.error_pages));
+                    let emit_access_deny = site.emit_preset_deny_label(security_log_enabled);
+                    if security_log_enabled || emit_access_deny {
+                        resp.extensions_mut().insert(DenyOutcome {
+                            cause: preset_deny_cause(rule),
+                            event_meta: build_security_event_meta(
+                                security_log_enabled,
+                                SecurityEventKind::Preset,
+                                || SecurityVariable::Static(preset_rule_variable(rule)),
+                            ),
+                            policy_ip,
+                            override_access_client_ip: false,
+                            emit_access_deny,
+                            validated_host: None,
+                        });
+                    } else {
+                        err_meta.mark_enforced_refusal(&mut resp);
+                    }
+                    return (resp, None);
+                }
+                SiteSecurityMode::Detect => {
+                    record_first_detected(&mut first_detect, || DetectedCause {
+                        cause: preset_deny_cause(rule),
+                        event_meta: build_security_event_meta(
+                            security_log_enabled,
+                            SecurityEventKind::Preset,
+                            || SecurityVariable::Static(preset_rule_variable(rule)),
+                        ),
+                        would_status: status,
+                    });
+                }
+                SiteSecurityMode::Off => {}
+            },
             PresetVerdict::RateLimited {
                 retry_after_secs, ..
             } => {
                 telemetry.record_security_block(SecurityBlockReason::RateLimit);
-                return (
-                    err_meta.rate_limit_error(retry_after_secs, 10, 0, Some(&site.error_pages)),
-                    None,
-                );
+                let mut resp =
+                    err_meta.rate_limit_error(retry_after_secs, 10, 0, Some(&site.error_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return (resp, None);
             }
         }
     }
@@ -7722,7 +8679,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                 client,
                 script_root,
             } => {
-                let (resp, sec) = dispatch_fastcgi_route(
+                let (mut resp, sec) = dispatch_fastcgi_route(
                     site,
                     owner_route,
                     client,
@@ -7741,6 +8698,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                     err_meta,
                 )
                 .await;
+                attach_earlier_detected(&mut resp, first_detect);
                 // The script's own route header rules apply, not those of the route that
                 // rewrote to it (or those of the route owning the script itself, if attached).
                 return (
@@ -7760,16 +8718,15 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                         rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
                     if !decision.allowed {
                         telemetry.record_security_block(SecurityBlockReason::RateLimit);
+                        let resp = err_meta.gcra_rate_limit_error(
+                            RateLimitLevel::Route,
+                            rl,
+                            &decision,
+                            policy_ip,
+                            Some(&site.error_pages),
+                        );
                         return (
-                            with_route_headers(
-                                err_meta.rate_limit_error(
-                                    decision.retry_after_secs,
-                                    decision.limit,
-                                    decision.remaining,
-                                    Some(&site.error_pages),
-                                ),
-                                owner_route,
-                            ),
+                            with_route_headers(resp, owner_route),
                             Some(effective_security(owner_route, site)),
                         );
                     }
@@ -7781,7 +8738,8 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                     &percent_encode_target(target_path, false),
                     (!target_query.is_empty()).then_some(target_query),
                 );
-                let resp = redirect_response(loc, *status, err_meta, &site.error_pages);
+                let mut resp = redirect_response(loc, *status, err_meta, &site.error_pages);
+                attach_earlier_detected(&mut resp, first_detect);
                 return (
                     with_route_headers(resp, owner_route),
                     Some(effective_security(owner_route, site)),
@@ -7796,25 +8754,24 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                         rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
                     if !decision.allowed {
                         telemetry.record_security_block(SecurityBlockReason::RateLimit);
+                        let resp = err_meta.gcra_rate_limit_error(
+                            RateLimitLevel::Route,
+                            rl,
+                            &decision,
+                            policy_ip,
+                            Some(&site.error_pages),
+                        );
                         return (
-                            with_route_headers(
-                                err_meta.rate_limit_error(
-                                    decision.retry_after_secs,
-                                    decision.limit,
-                                    decision.remaining,
-                                    Some(&site.error_pages),
-                                ),
-                                owner_route,
-                            ),
+                            with_route_headers(resp, owner_route),
                             Some(effective_security(owner_route, site)),
                         );
                     }
                 }
+                let mut resp =
+                    err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages));
+                attach_earlier_detected(&mut resp, first_detect);
                 return (
-                    with_route_headers(
-                        err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
-                        owner_route,
-                    ),
+                    with_route_headers(resp, owner_route),
                     Some(effective_security(owner_route, site)),
                 );
             }
@@ -7834,40 +8791,37 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                         rl.check_request(effective_client_ip, req.headers(), verified_agent_id);
                     if !decision.allowed {
                         telemetry.record_security_block(SecurityBlockReason::RateLimit);
+                        let resp = err_meta.gcra_rate_limit_error(
+                            RateLimitLevel::Route,
+                            rl,
+                            &decision,
+                            policy_ip,
+                            Some(&site.error_pages),
+                        );
                         return (
-                            with_route_headers(
-                                err_meta.rate_limit_error(
-                                    decision.retry_after_secs,
-                                    decision.limit,
-                                    decision.remaining,
-                                    Some(&site.error_pages),
-                                ),
-                                owner_route,
-                            ),
+                            with_route_headers(resp, owner_route),
                             Some(effective_security(owner_route, site)),
                         );
                     }
                 }
                 let depth = req.extensions().get::<RewriteDepth>().map_or(0, |d| d.0);
                 if depth >= MAX_INTERNAL_REWRITES {
-                    return (
-                        err_meta.render_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            None,
-                            Some(&site.error_pages),
-                        ),
+                    let mut resp = err_meta.render_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
                         None,
+                        Some(&site.error_pages),
                     );
+                    attach_earlier_detected(&mut resp, first_detect);
+                    return (resp, None);
                 }
                 let Some(req) = retarget(req, target_path, target_query, depth) else {
-                    return (
-                        err_meta.render_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            None,
-                            Some(&site.error_pages),
-                        ),
+                    let mut resp = err_meta.render_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
                         None,
+                        Some(&site.error_pages),
                     );
+                    attach_earlier_detected(&mut resp, first_detect);
+                    return (resp, None);
                 };
                 let is_wasm = matches!(owner_route.handler, CompiledHandler::WasmPlugin(_));
                 let mut req_slot = Some(req);
@@ -7887,6 +8841,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                     markdown.0,
                     markdown.1,
                     telemetry,
+                    security_log_enabled,
                     err_meta,
                 ))
                 .await;
@@ -7895,6 +8850,7 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
                     // A WebAssembly destination's security headers are always enforced.
                     resp.extensions_mut().insert(WasmResponse);
                 }
+                attach_earlier_detected(&mut resp, first_detect);
                 let sec_override = match sec {
                     SecurityStep::Override(policy) => Some(policy),
                     SecurityStep::Default | SecurityStep::AlreadyApplied => {
@@ -7917,14 +8873,13 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
             };
             let retry =
                 (status == StatusCode::SERVICE_UNAVAILABLE).then_some(DEFAULT_RETRY_AFTER_SECS);
-            return (
-                without_route_headers(err_meta.render_error(
-                    status,
-                    retry,
-                    Some(&site.error_pages),
-                )),
-                Some(site.security_headers),
-            );
+            let mut resp = without_route_headers(err_meta.render_error(
+                status,
+                retry,
+                Some(&site.error_pages),
+            ));
+            attach_earlier_detected(&mut resp, first_detect);
+            return (resp, Some(site.security_headers));
         };
         let depth = req.extensions().get::<RewriteDepth>().map_or(0, |d| d.0);
         let retargeted = if depth >= MAX_INTERNAL_REWRITES {
@@ -7933,16 +8888,15 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
             retarget(req, target_path, target_query, depth)
         };
         let Some(req) = retargeted else {
-            return (
-                err_meta.render_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    None,
-                    Some(&site.error_pages),
-                ),
+            let mut resp = err_meta.render_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
                 None,
+                Some(&site.error_pages),
             );
+            attach_earlier_detected(&mut resp, first_detect);
+            return (resp, None);
         };
-        let (resp, sec) = Box::pin(serve_static_or_script_index::<CACHE_ATTACHED>(
+        let (mut resp, sec) = Box::pin(serve_static_or_script_index::<CACHE_ATTACHED>(
             site,
             None,
             default_srv,
@@ -7958,19 +8912,20 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
             markdown.0,
             markdown.1,
             telemetry,
+            security_log_enabled,
             err_meta,
         ))
         .await;
+        attach_earlier_detected(&mut resp, first_detect);
         return (
             without_route_headers(resp),
             sec.or(Some(site.security_headers)),
         );
     }
     if is_forbidden_static_extension(target_path, &site.fastcgi_extensions) {
-        return (
-            err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages)),
-            None,
-        );
+        let mut resp = err_meta.render_error(StatusCode::NOT_FOUND, None, Some(&site.error_pages));
+        attach_earlier_detected(&mut resp, first_detect);
+        return (resp, None);
     }
     let raw = if CACHE_ATTACHED {
         Box::pin(serve_terminal_rewrite_cached(
@@ -7991,10 +8946,9 @@ async fn dispatch_internal_rewrite<const CACHE_ATTACHED: bool>(
             .await
     }
     .map(map_static_body);
-    (
-        err_meta.upgrade_generated_error(raw, Some(&site.error_pages)),
-        None,
-    )
+    let mut resp = err_meta.upgrade_generated_error(raw, Some(&site.error_pages));
+    attach_earlier_detected(&mut resp, first_detect);
+    (resp, None)
 }
 
 async fn serve_terminal_rewrite_cached(
@@ -8120,8 +9074,11 @@ async fn execute_try_files_cached(
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 async fn execute_route<const CACHE_ATTACHED: bool>(
     site: &CompiledSite,
     route: &CompiledRoute,
@@ -8138,6 +9095,7 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
     want_markdown: bool,
     agent_selected_markdown: bool,
     telemetry: &TelemetryRegistry,
+    security_log_enabled: bool,
     err_meta: &ErrorMeta<'_>,
 ) -> (Response<PipeRespBody>, SecurityStep) {
     let to_step = |override_sec: Option<SecurityHeadersPolicy>| match override_sec {
@@ -8177,6 +9135,7 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                 want_markdown,
                 agent_selected_markdown,
                 telemetry,
+                security_log_enabled,
                 err_meta,
             )
             .await;
@@ -8291,6 +9250,7 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                             verified_agent_id,
                             max_body_bytes,
                             telemetry,
+                            security_log_enabled,
                             err_meta,
                         ))
                         .await;
@@ -8361,14 +9321,13 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                     // The route matched a normalised form of the path, but the path as
                     // sent does not literally start with the prefix: refuse it instead of
                     // forwarding something the backend would read differently.
-                    return (
-                        err_meta.render_error(
-                            StatusCode::BAD_REQUEST,
-                            None,
-                            Some(&site.error_pages),
-                        ),
-                        SecurityStep::Default,
+                    let mut resp = err_meta.render_error(
+                        StatusCode::BAD_REQUEST,
+                        None,
+                        Some(&site.error_pages),
                     );
+                    err_meta.mark_enforced_refusal(&mut resp);
+                    return (resp, SecurityStep::Default);
                 }
             }
             let req_method = req_mut.method().clone();
@@ -8398,16 +9357,24 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                 )
                 .await
                 .map(PipeRespBody::Proxy);
-            // ONLY replace MiraServe-synthesized proxy gateway failures (`ProxyGeneratedError`),
-            // never overwriting real upstream HTTP error responses!
+            // ONLY replace MiraServe-synthesized proxy gateway failures (`ProxyGeneratedError`)
+            // and locally generated proxy refusals (`ProxyLocalRefusal`), never overwriting real
+            // upstream HTTP error responses!
             // Finding #1: run deferred ACME deny-list check BEFORE tenant gateway-error substitution.
-            let final_resp = if resp.extensions().get::<ProxyGeneratedError>().is_some() {
+            let is_local_refusal = resp.extensions().get::<ProxyLocalRefusal>().is_some();
+            let final_resp = if is_local_refusal
+                || resp.extensions().get::<ProxyGeneratedError>().is_some()
+            {
                 if let Some(deny_resp) =
                     maybe_deny_deferred_acme_marker(site, deferred_acme, err_meta, telemetry)
                 {
                     return (deny_resp, SecurityStep::Override(site.security_headers));
                 }
-                err_meta.upgrade_generated_error(resp, Some(&site.error_pages))
+                let mut upgraded = err_meta.upgrade_generated_error(resp, Some(&site.error_pages));
+                if is_local_refusal {
+                    err_meta.mark_enforced_refusal(&mut upgraded);
+                }
+                upgraded
             } else {
                 match try_compress_proxied_response_sync(
                     req_accept_encoding.as_deref(),
@@ -8461,6 +9428,9 @@ async fn execute_route<const CACHE_ATTACHED: bool>(
                 telemetry.record_security_block(SecurityBlockReason::McpRbac);
             }
             let mut resp = resp.map(map_proxy_body_pipe);
+            if blocked_by_gateway {
+                err_meta.mark_enforced_refusal(&mut resp);
+            }
             if gateway.requires_jwt() && !allow_plaintext_credentials {
                 resp.extensions_mut().insert(ProtectedResponse);
                 resp.extensions_mut().insert(StripWwwAuthenticate);
@@ -8635,11 +9605,13 @@ async fn execute_wasm_plugin(
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
                     if (raw.len() as u64).saturating_add(data.len() as u64) > max_body_bytes {
-                        return err_meta.render_error(
+                        let mut resp = err_meta.render_error(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             None,
                             Some(site_pages),
                         );
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        return resp;
                     }
                     if !held.grow(data.len()) {
                         return no_room_to_buffer(err_meta, site_pages);
@@ -8648,11 +9620,10 @@ async fn execute_wasm_plugin(
                 }
             }
             Err(HttpError::PayloadTooLarge(_)) => {
-                return err_meta.render_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    None,
-                    Some(site_pages),
-                );
+                let mut resp =
+                    err_meta.render_error(StatusCode::PAYLOAD_TOO_LARGE, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(HttpError::SlowBodyRate(min_rate_bps)) => {
                 warn!(
@@ -8661,10 +9632,16 @@ async fn execute_wasm_plugin(
                     min_rate_bps,
                     "closing slow client request body upload (Slowloris guard)"
                 );
-                return err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(_) => {
-                return err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
         }
     }
@@ -8706,7 +9683,11 @@ async fn execute_wasm_plugin(
                 outcome = label,
                 "WASM plugin execution rejected"
             );
-            err_meta.render_error(status, None, Some(site_pages))
+            let mut resp = err_meta.render_error(status, None, Some(site_pages));
+            if err.is_security_violation() {
+                err_meta.mark_enforced_refusal(&mut resp);
+            }
+            resp
         }
     }
 }
@@ -8720,11 +9701,13 @@ fn no_room_to_buffer(
         request_id = %err_meta.request_id,
         "no room to buffer a request or its answer: too much is held for this address or in all"
     );
-    err_meta.render_error(
+    let mut resp = err_meta.render_error(
         StatusCode::SERVICE_UNAVAILABLE,
         Some(DEFAULT_RETRY_AFTER_SECS),
         Some(site_pages),
-    )
+    );
+    err_meta.mark_enforced_refusal(&mut resp);
+    resp
 }
 
 /// A buffered answer handed over in pieces, counted until the last piece has been taken (or it
@@ -9059,11 +10042,13 @@ async fn execute_fastcgi(
                 if let Ok(data) = frame.into_data() {
                     if (body_bytes.len() as u64).saturating_add(data.len() as u64) > max_body_bytes
                     {
-                        return err_meta.render_error(
+                        let mut resp = err_meta.render_error(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             None,
                             Some(site_pages),
                         );
+                        err_meta.mark_enforced_refusal(&mut resp);
+                        return resp;
                     }
                     if !held.grow(data.len()) {
                         return no_room_to_buffer(err_meta, site_pages);
@@ -9072,11 +10057,10 @@ async fn execute_fastcgi(
                 }
             }
             Err(HttpError::PayloadTooLarge(_)) => {
-                return err_meta.render_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    None,
-                    Some(site_pages),
-                );
+                let mut resp =
+                    err_meta.render_error(StatusCode::PAYLOAD_TOO_LARGE, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(HttpError::SlowBodyRate(min_rate_bps)) => {
                 warn!(
@@ -9085,7 +10069,10 @@ async fn execute_fastcgi(
                     min_rate_bps,
                     "closing slow client request body upload (Slowloris guard)"
                 );
-                return err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::REQUEST_TIMEOUT, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
             Err(err) => {
                 warn!(
@@ -9093,7 +10080,10 @@ async fn execute_fastcgi(
                     error = %err,
                     "error reading request body for FastCGI"
                 );
-                return err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                let mut resp =
+                    err_meta.render_error(StatusCode::BAD_REQUEST, None, Some(site_pages));
+                err_meta.mark_enforced_refusal(&mut resp);
+                return resp;
             }
         }
     }
@@ -19918,12 +20908,16 @@ site "wp-preset.test" {{
             Some(Cow::Borrowed("wp-preset.test")),
             "req-preset-blk",
         );
+        let mut first_detect = None;
         let resp = preset_guard_response(
             site,
             &mut req_blk,
             "/xmlrpc.php",
             Some(blocked_ip),
+            Some(blocked_ip),
             &telemetry,
+            false,
+            &mut first_detect,
             "req-preset-blk",
             &err_meta,
             &ctx,
@@ -19950,7 +20944,10 @@ site "wp-preset.test" {{
             &mut req_ok,
             "/xmlrpc.php",
             Some(allowed_ip),
+            Some(allowed_ip),
             &telemetry,
+            false,
+            &mut first_detect,
             "req-preset-ok",
             &err_meta,
             &ctx,
@@ -19982,7 +20979,10 @@ site "wp-preset.test" {{
                     &mut warm,
                     "/wp-login.php",
                     Some(blocked_ip),
+                    Some(blocked_ip),
                     &telemetry,
+                    false,
+                    &mut first_detect,
                     "req-warm",
                     &em,
                     &ctx,
@@ -20012,7 +21012,10 @@ site "wp-preset.test" {{
             &mut req_rl,
             "/wp-login.php",
             Some(blocked_ip),
+            Some(blocked_ip),
             &telemetry,
+            false,
+            &mut first_detect,
             "req-preset-rl",
             &em_rl,
             &ctx,
@@ -20029,6 +21032,782 @@ site "wp-preset.test" {{
             0,
             "listed preset rate-limit refusal must not select a 429 page"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn test_counter_lock() -> &'static tokio::sync::Mutex<()> {
+        static COUNTER_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        COUNTER_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn absent_security_log_never_builds_event_metadata_on_allowed_or_refused_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{HOST, TEST_LIMITER_SECURITY_VARIABLE_CALLS, TEST_SECURITY_EVENT_META_BUILDS};
+        use http::Request;
+        use miraserve_telemetry::{SecurityLogHandle, SecurityLogTarget, SecurityLogWriteOutcome};
+        use std::net::IpAddr;
+        use std::sync::Mutex;
+
+        struct CollectingTarget(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl SecurityLogTarget for CollectingTarget {
+            fn write_record(&mut self, line: &[u8]) -> SecurityLogWriteOutcome {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.to_vec());
+                SecurityLogWriteOutcome::Written
+            }
+        }
+
+        // Serialize access to the process-global test counters with an async mutex so parallel
+        // tests in this module cannot interfere with each other.
+        let _counter_guard = test_counter_lock().lock().await;
+
+        let dir =
+            std::env::temp_dir().join(format!("miraserve-no-meta-alloc-{}", std::process::id()));
+        let root = dir.join("www");
+        std::fs::create_dir_all(root.join("api"))?;
+        std::fs::write(root.join("index.html"), b"hello\n")?;
+        std::fs::write(root.join("api/ping"), b"pong\n")?;
+        let root_str = root.to_string_lossy().replace('\\', "/");
+
+        let kdl = format!(
+            r#"
+server {{
+    listen "127.0.0.1:8443"
+    limits {{
+        file-cache-bytes "1 MiB"
+    }}
+}}
+site "uncached.test" {{
+    root "{root_str}"
+    rewrite {{
+        rule "^/blocked$" deny=403 label="block-path"
+    }}
+    route "/api/*" {{
+        rate-limit requests=1 per="1m" burst=1 key="header:X-Api-Key"
+        static {{}}
+    }}
+}}
+site "cached.test" {{
+    file-cache "60s"
+    root "{root_str}"
+    rewrite {{
+        rule "^/blocked$" deny=403 label="block-path"
+    }}
+    route "/api/*" {{
+        rate-limit requests=1 per="1m" burst=1 key="header:X-Api-Key"
+        static {{}}
+    }}
+}}
+"#
+        );
+
+        let (cfg, _) = miraserve_config::parse_kdl("test.kdl", &kdl)?;
+        let engine_plain = crate::HttpEngine::from_config(
+            &cfg,
+            Arc::new(miraserve_tls::AcmeChallengeStore::new()),
+            Some(8443),
+            8443,
+        )?;
+        let ctx_for = |host: &str| crate::RequestContext {
+            client_ip: Some(
+                "203.0.113.10"
+                    .parse()
+                    .ok()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            ),
+            remote_port: Some(40_201),
+            server_addr: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            server_port: 8443,
+            is_https: true,
+            tls: Some(crate::TlsConnectionInfo {
+                sni: Some(Arc::from(host)),
+                is_tls13: true,
+                is_pqc: false,
+                peer_cert_chain_der: None,
+                verified_client_cert_dn: None,
+            }),
+        };
+
+        // 1. With security_log == None: allowed AND refused requests (header rate limit + rewrite
+        //    deny) on BOTH cached and uncached paths must perform ZERO event-metadata builds and
+        //    ZERO Limiter::security_variable calls.
+        TEST_SECURITY_EVENT_META_BUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_LIMITER_SECURITY_VARIABLE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        for host in ["uncached.test", "cached.test"] {
+            let req_ok = Request::builder()
+                .uri("/api/ping")
+                .header(HOST, host)
+                .header("x-api-key", "k1")
+                .body(crate::empty_http_body())?;
+            let resp_ok = engine_plain.handle_request(req_ok, &ctx_for(host)).await;
+            assert_eq!(resp_ok.status(), StatusCode::OK, "host={host}");
+
+            let req_429 = Request::builder()
+                .uri("/api/ping")
+                .header(HOST, host)
+                .header("x-api-key", "k1")
+                .body(crate::empty_http_body())?;
+            let resp_429 = engine_plain.handle_request(req_429, &ctx_for(host)).await;
+            assert_eq!(
+                resp_429.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "host={host}"
+            );
+
+            let req_rw = Request::builder()
+                .uri("/blocked")
+                .header(HOST, host)
+                .body(crate::empty_http_body())?;
+            let resp_rw = engine_plain.handle_request(req_rw, &ctx_for(host)).await;
+            assert_eq!(resp_rw.status(), StatusCode::FORBIDDEN, "host={host}");
+        }
+
+        assert_eq!(
+            TEST_SECURITY_EVENT_META_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "security event metadata must not be built when security_log is None"
+        );
+        assert_eq!(
+            TEST_LIMITER_SECURITY_VARIABLE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Limiter::security_variable must not be called when security_log is None"
+        );
+
+        // 2. With security_log == Some: an ALLOWED request still does NOT build metadata or call
+        //    Limiter::security_variable; a REFUSED request DOES build metadata once.
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let sec_handle = Arc::new(SecurityLogHandle::start(
+            Box::new(CollectingTarget(Arc::clone(&collected))),
+            None,
+        )?);
+        let engine_logged = crate::HttpEngine::from_config(
+            &cfg,
+            Arc::new(miraserve_tls::AcmeChallengeStore::new()),
+            Some(8443),
+            8443,
+        )?
+        .with_security_log(Arc::clone(&sec_handle))?;
+
+        let req_ok2 = Request::builder()
+            .uri("/api/ping")
+            .header(HOST, "uncached.test")
+            .header("x-api-key", "k2")
+            .body(crate::empty_http_body())?;
+        let resp_ok2 = engine_logged
+            .handle_request(req_ok2, &ctx_for("uncached.test"))
+            .await;
+        assert_eq!(resp_ok2.status(), StatusCode::OK);
+        assert_eq!(
+            TEST_SECURITY_EVENT_META_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "allowed request must not build security event metadata even with --security-log"
+        );
+        assert_eq!(
+            TEST_LIMITER_SECURITY_VARIABLE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "allowed request must not call Limiter::security_variable even with --security-log"
+        );
+
+        let req_429_2 = Request::builder()
+            .uri("/api/ping")
+            .header(HOST, "uncached.test")
+            .header("x-api-key", "k2")
+            .body(crate::empty_http_body())?;
+        let resp_429_2 = engine_logged
+            .handle_request(req_429_2, &ctx_for("uncached.test"))
+            .await;
+        assert_eq!(resp_429_2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            TEST_SECURITY_EVENT_META_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            TEST_LIMITER_SECURITY_VARIABLE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(sec_handle.flush(std::time::Duration::from_secs(2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn unconfigured_refusals_do_not_insert_enforced_refusal_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{HOST, TEST_ENFORCED_REFUSAL_INSERTIONS, TEST_SECURITY_EVENT_META_BUILDS};
+        use super::{
+            RateLimitRouteRefusal, RateLimitServerRefusal, RateLimitSiteRefusal,
+            TEST_GCRA_DENY_OUTCOME_INSERTIONS, TEST_LIMITER_SECURITY_VARIABLE_CALLS,
+        };
+        use base64::Engine as _;
+        use http::header::CONTENT_TYPE;
+        use http::{Method, Request};
+        use miraserve_publish::{Ed25519SigningKey, canonical_mcp_request_signing_input};
+        use miraserve_telemetry::{SecurityLogHandle, SecurityLogTarget, SecurityLogWriteOutcome};
+        use std::net::IpAddr;
+
+        struct NoopLogTarget;
+        impl SecurityLogTarget for NoopLogTarget {
+            fn write_record(&mut self, _line: &[u8]) -> SecurityLogWriteOutcome {
+                SecurityLogWriteOutcome::Written
+            }
+        }
+
+        struct SingleErrorBody(Option<crate::HttpError>);
+        impl http_body::Body for SingleErrorBody {
+            type Data = bytes::Bytes;
+            type Error = crate::HttpError;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.take() {
+                    Some(err) => std::task::Poll::Ready(Some(Err(err))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+
+        let _counter_guard = test_counter_lock().lock().await;
+
+        let dir =
+            std::env::temp_dir().join(format!("miraserve-no-marker-alloc-{}", std::process::id()));
+        let root = dir.join("www");
+        let pub_storage = dir.join("publish-store");
+        let pub_storage_detect = dir.join("publish-store-detect");
+        let keys_dir = dir.join("keys");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&pub_storage)?;
+        std::fs::create_dir_all(&pub_storage_detect)?;
+        std::fs::create_dir_all(&keys_dir)?;
+        std::fs::write(root.join("index.html"), b"hello\n")?;
+        let custom_413 = root.join("custom-413.html");
+        let custom_413_bytes = b"<!doctype html><html><body>custom-proxy-413-page</body></html>\n";
+        std::fs::write(&custom_413, custom_413_bytes)?;
+
+        let ed_key = Ed25519SigningKey::generate()?;
+        let ed_pub = keys_dir.join("ed25519.pub");
+        std::fs::write(&ed_pub, ed_key.verifying_key().to_encoded().as_bytes())?;
+
+        let htpasswd = dir.join("users.htpasswd");
+        let hash = bcrypt::hash("secret", 4)?;
+        std::fs::write(&htpasswd, format!("alice:{hash}\n"))?;
+
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        let custom_413_str = custom_413.to_string_lossy().replace('\\', "/");
+        let storage_str = pub_storage.to_string_lossy().replace('\\', "/");
+        let storage_detect_str = pub_storage_detect.to_string_lossy().replace('\\', "/");
+        let ed_pub_str = ed_pub.to_string_lossy().replace('\\', "/");
+        let htpasswd_str = htpasswd.to_string_lossy().replace('\\', "/");
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = proxy_listener.local_addr()?;
+        let proxy_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut drain = [0_u8; 512];
+                    while let Ok(n) = sock.read(&mut drain).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let kdl = format!(
+            r#"
+server {{
+    listen "127.0.0.1:8443"
+    limits {{
+        max-body-bytes "128 B"
+        file-cache-bytes "1 MiB"
+    }}
+}}
+site "pub.test" {{
+    root "{root_str}"
+    error-pages {{
+        page 413 "{custom_413_str}"
+    }}
+    ai-publish {{
+        storage "{storage_str}"
+        require-signature "ed25519:{ed_pub_str}"
+        mcp-endpoint "/_publish" auth="ed25519"
+    }}
+    rewrite {{
+        rule "^/expand/(.+)$" redirect="/out/$1$1$1$1$1$1$1$1$1$1" status=302
+    }}
+    route "/strip/*" {{
+        reverse-proxy {{
+            upstream "http://127.0.0.1:1"
+            strip-prefix #true
+        }}
+    }}
+    route "/proxy-upload" {{
+        reverse-proxy {{
+            upstream "http://{proxy_addr}"
+        }}
+    }}
+}}
+site "auth.test" {{
+    root "{root_str}"
+    basic-auth "{htpasswd_str}" realm="admin"
+}}
+site "wp.test" {{
+    file-cache "60s"
+    root "{root_str}"
+    preset "wordpress-hardened"
+}}
+site "gcra-site.test" {{
+    root "{root_str}"
+    rate-limit requests=1 per="1m" burst=1
+}}
+site "gcra-route.test" {{
+    root "{root_str}"
+    route "/limited" {{
+        rate-limit requests=1 per="1m" burst=1
+        static
+    }}
+}}
+site "detect.test" {{
+    security-mode "detect"
+    root "{root_str}"
+    ai-publish {{
+        storage "{storage_detect_str}"
+        require-signature "ed25519:{ed_pub_str}"
+        mcp-endpoint "/_publish" auth="ed25519"
+    }}
+}}
+"#
+        );
+
+        let (cfg, _) = miraserve_config::parse_kdl("test.kdl", &kdl)?;
+        let engine_plain = crate::HttpEngine::from_config(
+            &cfg,
+            Arc::new(miraserve_tls::AcmeChallengeStore::new()),
+            Some(8443),
+            8443,
+        )?;
+        let ctx_for = |host: &str, is_https: bool| crate::RequestContext {
+            client_ip: Some(
+                "203.0.113.55"
+                    .parse()
+                    .ok()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            ),
+            remote_port: Some(41_001),
+            server_addr: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            server_port: 8443,
+            is_https,
+            tls: is_https.then(|| crate::TlsConnectionInfo {
+                sni: Some(Arc::from(host)),
+                is_tls13: true,
+                is_pqc: false,
+                peer_cert_chain_der: None,
+                verified_client_cert_dn: None,
+            }),
+        };
+
+        assert_eq!(std::mem::size_of::<RateLimitSiteRefusal>(), 0);
+        assert_eq!(std::mem::size_of::<RateLimitRouteRefusal>(), 0);
+        assert_eq!(std::mem::size_of::<RateLimitServerRefusal>(), 0);
+
+        TEST_ENFORCED_REFUSAL_INSERTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_SECURITY_EVENT_META_BUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_LIMITER_SECURITY_VARIABLE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_GCRA_DENY_OUTCOME_INSERTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 1. Unconfigured publish 401 (missing auth headers -> precheck).
+        let req_pub_precheck = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "pub.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_pub_precheck, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Unconfigured publish 401 (well-formed headers, invalid Ed25519 signature -> dispatch).
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let bad_sig = base64::engine::general_purpose::STANDARD.encode([0_u8; 64]);
+        let req_pub_bad_sig = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "pub.test")
+            .header("x-miraserve-timestamp", now_unix.to_string())
+            .header("x-miraserve-signature", &bad_sig)
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_pub_bad_sig, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Unconfigured publish 503 (valid Ed25519 signature, corrupt replay cache -> dispatch).
+        std::fs::write(pub_storage.join("replay-cache.json"), b"{corrupt")?;
+        let body_bytes = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let canonical = canonical_mcp_request_signing_input(
+            "pub.test",
+            "/_publish",
+            now_unix,
+            Some("unconf-503"),
+            body_bytes,
+        );
+        let good_sig =
+            base64::engine::general_purpose::STANDARD.encode(ed_key.sign(canonical.as_bytes()));
+        let req_pub_503 = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "pub.test")
+            .header("x-miraserve-timestamp", now_unix.to_string())
+            .header("x-miraserve-nonce", "unconf-503")
+            .header("x-miraserve-signature", &good_sig)
+            .body(crate::full_http_body(bytes::Bytes::from_static(body_bytes)))?;
+        let resp = engine_plain
+            .handle_request(req_pub_503, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 4. Unconfigured publish 413 (body exceeds max-body-bytes).
+        let big_body = bytes::Bytes::from(vec![b'a'; 256]);
+        let req_pub_413 = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "pub.test")
+            .header("x-miraserve-timestamp", now_unix.to_string())
+            .header("x-miraserve-signature", &bad_sig)
+            .body(crate::full_http_body(big_body))?;
+        let resp = engine_plain
+            .handle_request(req_pub_413, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. Unconfigured ai-publish static strict-path 400 (`%2F`).
+        let req_pub_strict = Request::builder()
+            .uri("/a%2Fb")
+            .header(HOST, "pub.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_pub_strict, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Unconfigured redirect expansion 414 (`URI_TOO_LONG`).
+        let long_seg = "z".repeat(900);
+        let req_long_redir = Request::builder()
+            .uri(format!("/expand/{long_seg}"))
+            .header(HOST, "pub.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_long_redir, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::URI_TOO_LONG);
+
+        // 7. Unconfigured reverse-proxy strip-prefix mismatch 400 and local upload-limit 413:
+        //    ReverseProxy inserts exactly ONE zero-sized marker (`ProxyLocalRefusal`, never also
+        //    `ProxyGeneratedError`), the router upgrades it to the configured custom 413 page
+        //    (exact bytes and content type, distinct from the proxy's raw plain-text 413), and no
+        //    EnforcedRefusal is inserted when Phase A is unconfigured.
+        let req_strip = Request::builder()
+            .uri("/%73trip/item")
+            .header(HOST, "pub.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_strip, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            std::mem::size_of::<miraserve_proxy::ProxyGeneratedError>(),
+            0
+        );
+        assert_eq!(std::mem::size_of::<miraserve_proxy::ProxyLocalRefusal>(), 0);
+        let direct_proxy =
+            miraserve_proxy::ReverseProxy::new(&miraserve_config::ReverseProxyConfig {
+                upstreams: vec![miraserve_config::UpstreamConfig {
+                    url: format!("http://{proxy_addr}"),
+                    weight: 1,
+                }],
+                streaming_flush: miraserve_config::StreamingFlushMode::Buffered,
+                lb_policy: miraserve_config::LoadBalancePolicy::RoundRobin,
+                health_check: None,
+                upstream_tls: None,
+                upstream_connect_timeout: None,
+                upstream_response_timeout: None,
+                upstream_body_idle_timeout: None,
+                preserve_host: false,
+                allow_upgrades: false,
+                strip_prefix: false,
+            })?;
+        let direct_body = SingleErrorBody(Some(crate::HttpError::PayloadTooLarge(128)))
+            .map_err(super::map_http_err_to_proxy_err)
+            .boxed();
+        let (direct_parts, ()) = Request::builder()
+            .method(Method::POST)
+            .uri("/proxy-upload")
+            .header(HOST, "pub.test")
+            .body(())?
+            .into_parts();
+        let direct_resp = direct_proxy
+            .forward_parts(
+                direct_parts,
+                miraserve_proxy::ProxyRequestBody::from(direct_body),
+                ctx_for("pub.test", true).client_ip,
+                "https",
+                None,
+            )
+            .await;
+        assert_eq!(direct_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            direct_resp.extensions().len(),
+            1,
+            "unconfigured local proxy refusal must insert exactly one extension"
+        );
+        assert!(
+            direct_resp
+                .extensions()
+                .get::<miraserve_proxy::ProxyLocalRefusal>()
+                .is_some()
+        );
+        assert!(
+            direct_resp
+                .extensions()
+                .get::<miraserve_proxy::ProxyGeneratedError>()
+                .is_none()
+        );
+
+        let req_proxy_413 = Request::builder()
+            .method(Method::POST)
+            .uri("/proxy-upload")
+            .header(HOST, "pub.test")
+            .body(SingleErrorBody(Some(crate::HttpError::PayloadTooLarge(128))).boxed())?;
+        let resp_proxy_413 = engine_plain
+            .handle_request(req_proxy_413, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp_proxy_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp_proxy_413
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8"),
+            "router must upgrade ProxyLocalRefusal to the configured custom 413 HTML content type"
+        );
+        let proxy_413_body = resp_proxy_413.into_body().collect().await?.to_bytes();
+        assert_eq!(
+            proxy_413_body.as_ref(),
+            custom_413_bytes,
+            "router must upgrade ProxyLocalRefusal to the exact configured custom 413 page bytes"
+        );
+
+        // 8. Unconfigured basic-auth 401 (HTTPS) and 403 (plaintext HTTP).
+        let req_ba_401 = Request::builder()
+            .uri("/")
+            .header(HOST, "auth.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_ba_401, &ctx_for("auth.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let req_ba_403 = Request::builder()
+            .uri("/")
+            .header(HOST, "auth.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_ba_403, &ctx_for("auth.test", false))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 9. Unconfigured cached static strict-path 400, preset block 403, and preset login 429.
+        let req_cached_strict = Request::builder()
+            .uri("/a%2Fb")
+            .header(HOST, "wp.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_cached_strict, &ctx_for("wp.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let req_preset_block = Request::builder()
+            .uri("/xmlrpc.php")
+            .header(HOST, "wp.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_preset_block, &ctx_for("wp.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut saw_wp_429 = false;
+        for _ in 0..25 {
+            let req_login = Request::builder()
+                .method(Method::POST)
+                .uri("/wp-login.php")
+                .header(HOST, "wp.test")
+                .body(crate::empty_http_body())?;
+            let resp = engine_plain
+                .handle_request(req_login, &ctx_for("wp.test", true))
+                .await;
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_wp_429 = true;
+                break;
+            }
+        }
+        assert!(saw_wp_429, "expected preset wp-login.php throttle 429");
+
+        // 9b. Plain configured site-level and route-level GCRA 429 refusals with neither Phase A
+        //     option set: must use zero-sized refusal markers (zero DenyOutcome / EnforcedRefusal /
+        //     metadata allocations) while preserving exact `deny="rate-limit:site|route"` bytes.
+        let access_lines = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let access_lines_writer = Arc::clone(&access_lines);
+        let sub = tracing_subscriber::fmt()
+            .with_target(false)
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || {
+                struct BufWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+                impl std::io::Write for BufWriter {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        if let Ok(mut g) = self.0.lock() {
+                            g.extend_from_slice(buf);
+                        }
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                BufWriter(Arc::clone(&access_lines_writer))
+            })
+            .finish();
+        let sub_guard = tracing::subscriber::set_default(sub);
+
+        for attempt in 0..2 {
+            let req_gcra_site = Request::builder()
+                .uri("/")
+                .header(HOST, "gcra-site.test")
+                .body(crate::empty_http_body())?;
+            let resp = engine_plain
+                .handle_request(req_gcra_site, &ctx_for("gcra-site.test", true))
+                .await;
+            let expected = if attempt == 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(resp.status(), expected);
+            let _ = resp.into_body().collect().await;
+        }
+
+        for attempt in 0..2 {
+            let req_gcra_route = Request::builder()
+                .uri("/limited")
+                .header(HOST, "gcra-route.test")
+                .body(crate::empty_http_body())?;
+            let resp = engine_plain
+                .handle_request(req_gcra_route, &ctx_for("gcra-route.test", true))
+                .await;
+            let expected = if attempt == 0 {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(resp.status(), expected);
+            let _ = resp.into_body().collect().await;
+        }
+        drop(sub_guard);
+        let logged_text = String::from_utf8(
+            access_lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )?;
+        assert!(
+            logged_text.contains("deny=\"rate-limit:site\""),
+            "site GCRA 429 must emit exact deny=\"rate-limit:site\":\n{logged_text}"
+        );
+        assert!(
+            logged_text.contains("deny=\"rate-limit:route\""),
+            "route GCRA 429 must emit exact deny=\"rate-limit:route\":\n{logged_text}"
+        );
+
+        assert_eq!(
+            TEST_GCRA_DENY_OUTCOME_INSERTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "plain configured GCRA 429 must never insert heap-sized DenyOutcome"
+        );
+        assert_eq!(
+            TEST_LIMITER_SECURITY_VARIABLE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "plain configured GCRA 429 must never compute security_variable"
+        );
+        assert_eq!(
+            TEST_ENFORCED_REFUSAL_INSERTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unconfigured refusals must never insert EnforcedRefusal"
+        );
+        assert_eq!(
+            TEST_SECURITY_EVENT_META_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unconfigured refusals must never build security event metadata"
+        );
+
+        // 10. With site.security-mode "detect" (no --security-log), the gate activates.
+        let req_detect_pub = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "detect.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_plain
+            .handle_request(req_detect_pub, &ctx_for("detect.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            TEST_ENFORCED_REFUSAL_INSERTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "detect-mode site must insert EnforcedRefusal on publish refusal"
+        );
+
+        // 11. With --security-log attached (even on a non-detect site), the gate activates.
+        TEST_ENFORCED_REFUSAL_INSERTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let sec_handle = Arc::new(SecurityLogHandle::start(Box::new(NoopLogTarget), None)?);
+        let engine_logged = crate::HttpEngine::from_config(
+            &cfg,
+            Arc::new(miraserve_tls::AcmeChallengeStore::new()),
+            Some(8443),
+            8443,
+        )?
+        .with_security_log(Arc::clone(&sec_handle))?;
+        let req_logged_pub = Request::builder()
+            .method(Method::POST)
+            .uri("/_publish")
+            .header(HOST, "pub.test")
+            .body(crate::empty_http_body())?;
+        let resp = engine_logged
+            .handle_request(req_logged_pub, &ctx_for("pub.test", true))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            TEST_ENFORCED_REFUSAL_INSERTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "site with --security-log attached must insert EnforcedRefusal on publish refusal"
+        );
+        let _ = sec_handle.shutdown_and_flush(std::time::Duration::from_secs(2));
+        proxy_task.abort();
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
